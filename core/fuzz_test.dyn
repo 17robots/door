@@ -1,0 +1,11 @@
+// Mutation fuzz targets for door's untrusted-input parsers (DCF config, dial access certs, RBAC CSV).
+
+use "heap/mem"
+
+fn fuzz_door_parsers(data: []const u8) {
+  arena := mem.arena_alloc(0)
+  defer mem.arena_release(arena)
+  _ = parse_door_config_source(arena, data)
+  _ = verify_dial_access_cert(arena, data, "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=", 1700000000)
+  _ = roles_csv_allows(data, "dba,sre")
+}

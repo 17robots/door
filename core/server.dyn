@@ -1,0 +1,624 @@
+// High-Speed Evented Control Plane + Zero-Trust Tunnel Server for door (`door server`).
+
+use "core/bytes"
+use "core/io"
+use "heap/container/array"
+use "heap/encoding/base64"
+use json "heap/encoding/json"
+use "heap/mem"
+use "heap/strings"
+use "std/console"
+use "std/net/http"
+use "std/net/http/evented"
+use "std/net/socket"
+use "std/sync"
+use "std/thread/posix"
+
+pub struct DoorServerConfig {
+  bind_addr: str,
+  port: u16,
+  tunnel_port: u16,
+  enable_ui: bool,
+  dial_ca_pubkey: str,
+}
+
+struct DoorAuthSubject {
+  ok: bool,
+  subject: str,
+  roles: str,
+  cert_targets: []str,
+  via_cert: bool,
+}
+
+struct DoorServerState {
+  store: *DoorStore,
+  tunnel: *TunnelServer,
+  tunnel_port: u16,
+  enable_ui: bool,
+  dial_ca_pubkey: str,
+  lock: sync.Mutex,
+}
+
+door_routes: [18]http.Route<DoorServerState> = [
+  http.get("/ui", d_web_ui),
+  http.get("/ui/", d_web_ui),
+  http.get("/v1/health", d_health),
+  http.get("/metrics", d_metrics),
+  http.get("/v1/targets", d_targets_list),
+  http.post("/v1/targets", d_targets_upsert),
+  http.post("/v1/targets/delete", d_targets_delete),
+  http.post("/v1/sessions/authorize", d_session_authorize),
+  http.get("/v1/sessions", d_sessions_list),
+  http.post("/v1/sessions/:id/terminate", d_session_terminate),
+  http.get("/v1/sessions/:id/recording", d_session_recording),
+  http.get("/v1/requests", d_requests_list),
+  http.post("/v1/requests/:id/approve", d_request_approve),
+  http.post("/v1/requests/:id/deny", d_request_deny),
+  http.get("/v1/tokens", d_tokens_list),
+  http.post("/v1/tokens", d_token_create),
+  http.get("/v1/audit", d_audit_list),
+  http.get("/v1/audit/verify", d_audit_verify),
+]
+
+fn send_json(res: *http.Response, status: u16, body: []const u8) !io.IoErr {
+  try http.respond(res, body, http.ResponseOptions{ status: status, content_type: "application/json" })
+}
+
+fn json_err(arena: *mem.Arena, msg: str) str {
+  return strings.format(arena, "{{\"error\":{}}}", json.write_string(arena, msg))
+}
+
+fn door_authenticate(arena: *mem.Arena, req: *const http.Request, st: *DoorServerState) DoorAuthSubject {
+  // 1. Check short-lived Ed25519 `dial-access-cert-v1` header (`X-Door-Cert: <base64(cert_json)>`)
+  cert_hdr := http.header(req.raw, "X-Door-Cert") catch ""
+  if cert_hdr.len > 0 && st.dial_ca_pubkey.len > 0 {
+    empty_b: []u8
+    raw_cert := base64.decode(arena, trim_ascii(cert_hdr)) catch empty_b
+    if raw_cert.len > 0 {
+      vc := verify_dial_access_cert(arena, raw_cert, st.dial_ca_pubkey, now_unix_secs())
+      if vc.ok {
+        return DoorAuthSubject{
+          ok: true,
+          subject: vc.subject,
+          roles: "",
+          cert_targets: vc.targets,
+          via_cert: true,
+        }
+      }
+    }
+  }
+  // 2. Bearer token (or X-Door-Token) lookup in SQLite
+  auth := http.header(req.raw, "Authorization") catch ""
+  raw_tok: str = ""
+  if bytes.starts_with(auth, "Bearer ") || bytes.starts_with(auth, "bearer ") {
+    raw_tok = trim_ascii(auth[7..])
+  }
+  if raw_tok.len == 0 {
+    raw_tok = trim_ascii(http.header(req.raw, "X-Door-Token") catch "")
+  }
+  if raw_tok.len == 0 { return DoorAuthSubject{ ok: false } }
+  sync.lock(&st.lock)
+  empty_t := DoorTokenRecord{}
+  tok := lookup_door_token(arena, st.store, raw_tok) catch empty_t
+  sync.unlock(&st.lock)
+  if tok.id.len == 0 { return DoorAuthSubject{ ok: false } }
+  return DoorAuthSubject{ ok: true, subject: tok.subject, roles: tok.roles, via_cert: false }
+}
+
+fn subject_is_admin(s: *const DoorAuthSubject) bool {
+  return !s.via_cert && roles_csv_allows(s.roles, "admin")
+}
+
+fn d_web_ui(res: *http.Response, _req: *const http.Request, st: *DoorServerState) !io.IoErr {
+  if !st.enable_ui {
+    try http.respond(res, "Door Web UI disabled (pass --ui)\n", http.ResponseOptions{ status: 404, content_type: "text/plain" })
+    return
+  }
+  hdrs: [4]http.Header = [
+    http.Header{ name: "X-Content-Type-Options", value: "nosniff" },
+    http.Header{ name: "X-Frame-Options", value: "DENY" },
+    http.Header{ name: "Referrer-Policy", value: "no-referrer" },
+    http.Header{ name: "Content-Security-Policy", value: "default-src 'self'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; connect-src 'self'; frame-ancestors 'none'" },
+  ]
+  try http.respond(res, DoorWebUiHtml, http.ResponseOptions{ status: 200, content_type: "text/html; charset=utf-8", headers: hdrs[..] })
+}
+
+fn d_health(res: *http.Response, _req: *const http.Request, st: *DoorServerState) !io.IoErr {
+  arena := mem.arena_alloc(0)
+  defer mem.arena_release(arena)
+  has_ca: str = "false"
+  if st.dial_ca_pubkey.len > 0 { has_ca = "true" }
+  try send_json(res, 200, strings.format(arena, "{{\"status\":\"ok\",\"tunnel_port\":{},\"dial_ca_configured\":{}}}", st.tunnel_port, has_ca))
+}
+
+fn d_metrics(res: *http.Response, _req: *const http.Request, st: *DoorServerState) !io.IoErr {
+  arena := mem.arena_alloc(0)
+  defer mem.arena_release(arena)
+  sync.lock(&st.lock)
+  tgts := list_targets(arena, st.store) catch []
+  sess := list_sessions(arena, st.store, 1000) catch []
+  sync.unlock(&st.lock)
+  active_n: usize = 0
+  for s in sess {
+    if bytes.equal(s.status, "active") { active_n += 1 }
+  }
+  body := strings.format(arena, "# TYPE door_targets_total gauge\ndoor_targets_total {}\n# TYPE door_sessions_total gauge\ndoor_sessions_total {}\n# TYPE door_sessions_active gauge\ndoor_sessions_active {}\n", tgts.len, sess.len, active_n)
+  try http.respond(res, body, http.ResponseOptions{ status: 200, content_type: "text/plain; version=0.0.4" })
+}
+
+fn d_targets_list(res: *http.Response, req: *const http.Request, st: *DoorServerState) !io.IoErr {
+  arena := mem.arena_alloc(0)
+  defer mem.arena_release(arena)
+  sub := door_authenticate(arena, req, st)
+  if !sub.ok {
+    try send_json(res, 401, json_err(arena, "unauthorized"))
+    return
+  }
+  sync.lock(&st.lock)
+  tgts := list_targets(arena, st.store) catch []
+  sync.unlock(&st.lock)
+  b := strings.Builder{}
+  strings.append(arena, &b, "{\"targets\":[")
+  for i in 0..tgts.len {
+    if i > 0 { strings.append(arena, &b, ",") }
+    t := &tgts[i]
+    ra: str = "false"
+    if t.require_approval { ra = "true" }
+    rs: str = "false"
+    if t.record_session { rs = "true" }
+    strings.append(
+      arena,
+      &b,
+      strings.format(
+      arena,
+      "{{\"name\":{},\"protocol\":{},\"address\":{},\"description\":{},\"max_session_secs\":{},\"require_approval\":{},\"record_session\":{},\"allowed_roles\":{}}}",
+      json.write_string(arena, t.name),
+      json.write_string(arena, t.protocol),
+      json.write_string(arena, t.address),
+      json.write_string(arena, t.description),
+      t.max_session_secs,
+      ra,
+      rs,
+      json.write_string(arena, t.allowed_roles),
+    ),
+    )
+  }
+  strings.append(arena, &b, "]}")
+  try send_json(res, 200, strings.bytes(&b))
+}
+
+fn d_targets_upsert(res: *http.Response, req: *const http.Request, st: *DoorServerState) !io.IoErr {
+  arena := mem.arena_alloc(0)
+  defer mem.arena_release(arena)
+  sub := door_authenticate(arena, req, st)
+  if !sub.ok || !subject_is_admin(&sub) {
+    try send_json(res, 403, json_err(arena, "admin role required"))
+    return
+  }
+  parsed := json.parse(arena, req.body) catch {
+    try send_json(res, 400, json_err(arena, "invalid JSON"))
+    return
+  }
+  rec := TargetRecord{
+    name: json.get<str>(parsed, "name") catch "",
+    protocol: json.get<str>(parsed, "protocol") catch "tcp",
+    address: json.get<str>(parsed, "address") catch "",
+    description: json.get<str>(parsed, "description") catch "",
+    max_session_secs: json.get<i64>(parsed, "max_session_secs") catch 3600,
+    require_approval: json.get<bool>(parsed, "require_approval") catch false,
+    record_session: json.get<bool>(parsed, "record_session") catch true,
+    allowed_roles: json.get<str>(parsed, "allowed_roles") catch "admin",
+  }
+  if rec.name.len == 0 || rec.address.len == 0 {
+    try send_json(res, 400, json_err(arena, "missing target name or address"))
+    return
+  }
+  sync.lock(&st.lock)
+  _ = upsert_target(st.store, &rec) catch {}
+  _ = record_door_audit(st.store, sub.subject, "target_upsert", rec.name, "ok", rec.address) catch {}
+  sync.unlock(&st.lock)
+  try send_json(res, 200, "{\"ok\":true}")
+}
+
+fn d_targets_delete(res: *http.Response, req: *const http.Request, st: *DoorServerState) !io.IoErr {
+  arena := mem.arena_alloc(0)
+  defer mem.arena_release(arena)
+  sub := door_authenticate(arena, req, st)
+  if !sub.ok || !subject_is_admin(&sub) {
+    try send_json(res, 403, json_err(arena, "admin role required"))
+    return
+  }
+  parsed := json.parse(arena, req.body) catch {
+    try send_json(res, 400, json_err(arena, "invalid JSON"))
+    return
+  }
+  name := json.get<str>(parsed, "name") catch ""
+  sync.lock(&st.lock)
+  _ = delete_target(st.store, name) catch {}
+  _ = record_door_audit(st.store, sub.subject, "target_delete", name, "ok", "deleted") catch {}
+  sync.unlock(&st.lock)
+  try send_json(res, 200, "{\"ok\":true}")
+}
+
+fn issue_session_locked(arena: *mem.Arena, st: *DoorServerState, subject: str, tgt: *const TargetRecord, reason: str) struct_grant {
+  sid := strings.format(arena, "sess_{}", random_hex(arena, 8))
+  grant := strings.format(arena, "gr_{}", random_hex(arena, 16))
+  now := now_unix_secs()
+  ttl := tgt.max_session_secs
+  if ttl <= 0 { ttl = 3600 }
+  rec := SessionRecord{
+    id: sid,
+    subject: subject,
+    target_name: tgt.name,
+    target_address: tgt.address,
+    protocol: tgt.protocol,
+    grant_hash: sha256_hex(arena, grant),
+    status: "authorized",
+    reason: reason,
+    expires_at: now + ttl,
+    created_at: now,
+  }
+  _ = create_session(st.store, &rec) catch {}
+  _ = record_door_audit(st.store, subject, "session_authorize", tgt.name, "ok", strings.format(arena, "sid={}", sid)) catch {}
+  return struct_grant{ session_id: sid, grant_token: grant, expires_at: rec.expires_at }
+}
+
+struct struct_grant {
+  session_id: str,
+  grant_token: str,
+  expires_at: i64,
+}
+
+fn d_session_authorize(res: *http.Response, req: *const http.Request, st: *DoorServerState) !io.IoErr {
+  arena := mem.arena_alloc(0)
+  defer mem.arena_release(arena)
+  sub := door_authenticate(arena, req, st)
+  if !sub.ok {
+    try send_json(res, 401, json_err(arena, "unauthorized"))
+    return
+  }
+  parsed := json.parse(arena, req.body) catch {
+    try send_json(res, 400, json_err(arena, "invalid JSON"))
+    return
+  }
+  tname := json.get<str>(parsed, "target") catch ""
+  reason := json.get<str>(parsed, "reason") catch ""
+  if tname.len == 0 {
+    try send_json(res, 400, json_err(arena, "missing target"))
+    return
+  }
+
+  sync.lock(&st.lock)
+  empty_t := TargetRecord{}
+  tgt := get_target(arena, st.store, tname) catch empty_t
+  if tgt.name.len == 0 {
+    sync.unlock(&st.lock)
+    try send_json(res, 404, json_err(arena, strings.format(arena, "target '{}' not found", tname)))
+    return
+  }
+
+  // Enforce identity policy: either `dial-access-cert-v1` target scope OR RBAC role match!
+  allowed := false
+  if sub.via_cert {
+    allowed = cert_allows_target(sub.cert_targets, tgt.name)
+  } else {
+    allowed = roles_csv_allows(sub.roles, tgt.allowed_roles)
+  }
+  if !allowed {
+    _ = record_door_audit(st.store, sub.subject, "session_authorize", tgt.name, "denied", "RBAC/cert target scope denied") catch {}
+    sync.unlock(&st.lock)
+    try send_json(res, 403, json_err(arena, strings.format(arena, "access denied to target '{}'", tgt.name)))
+    return
+  }
+
+  // Just-In-Time (JIT) Break-Glass Approval Gate
+  if tgt.require_approval && !subject_is_admin(&sub) {
+    rid := strings.format(arena, "req_{}", random_hex(arena, 6))
+    ar := AccessRequestRecord{
+      id: rid,
+      subject: sub.subject,
+      target_name: tgt.name,
+      reason: reason,
+      status: "pending",
+      created_at: now_unix_secs(),
+    }
+    _ = create_access_request(st.store, &ar) catch {}
+    _ = record_door_audit(st.store, sub.subject, "jit_request", tgt.name, "pending", rid) catch {}
+    sync.unlock(&st.lock)
+    try send_json(res, 202, strings.format(arena, "{{\"pending_approval\":true,\"request_id\":{},\"target\":{}}}", json.write_string(arena, rid), json.write_string(arena, tgt.name)))
+    return
+  }
+
+  g := issue_session_locked(arena, st, sub.subject, &tgt, reason)
+  sync.unlock(&st.lock)
+  try send_json(
+    res,
+    200,
+    strings.format(
+    arena,
+    "{{\"authorized\":true,\"session_id\":{},\"grant_token\":{},\"tunnel_port\":{},\"protocol\":{},\"expires_at\":{}}}",
+    json.write_string(arena, g.session_id),
+    json.write_string(arena, g.grant_token),
+    st.tunnel_port,
+    json.write_string(arena, tgt.protocol),
+    g.expires_at,
+  ),
+  )
+}
+
+fn d_sessions_list(res: *http.Response, req: *const http.Request, st: *DoorServerState) !io.IoErr {
+  arena := mem.arena_alloc(0)
+  defer mem.arena_release(arena)
+  sub := door_authenticate(arena, req, st)
+  if !sub.ok {
+    try send_json(res, 401, json_err(arena, "unauthorized"))
+    return
+  }
+  sync.lock(&st.lock)
+  sess := list_sessions(arena, st.store, 100) catch []
+  sync.unlock(&st.lock)
+  b := strings.Builder{}
+  strings.append(arena, &b, "{\"sessions\":[")
+  for i in 0..sess.len {
+    if i > 0 { strings.append(arena, &b, ",") }
+    s := &sess[i]
+    strings.append(
+      arena,
+      &b,
+      strings.format(
+      arena,
+      "{{\"id\":{},\"subject\":{},\"target_name\":{},\"protocol\":{},\"status\":{},\"bytes_in\":{},\"bytes_out\":{},\"created_at\":{},\"ended_at\":{}}}",
+      json.write_string(arena, s.id),
+      json.write_string(arena, s.subject),
+      json.write_string(arena, s.target_name),
+      json.write_string(arena, s.protocol),
+      json.write_string(arena, s.status),
+      s.bytes_in,
+      s.bytes_out,
+      s.created_at,
+      s.ended_at,
+    ),
+    )
+  }
+  strings.append(arena, &b, "]}")
+  try send_json(res, 200, strings.bytes(&b))
+}
+
+fn d_session_terminate(res: *http.Response, req: *const http.Request, st: *DoorServerState) !io.IoErr {
+  arena := mem.arena_alloc(0)
+  defer mem.arena_release(arena)
+  sub := door_authenticate(arena, req, st)
+  if !sub.ok || !subject_is_admin(&sub) {
+    try send_json(res, 403, json_err(arena, "admin role required"))
+    return
+  }
+  sid := http.param(req, "id") catch ""
+  sync.lock(&st.lock)
+  empty_s := SessionRecord{}
+  s := get_session(arena, st.store, sid) catch empty_s
+  if s.id.len == 0 {
+    sync.unlock(&st.lock)
+    try send_json(res, 404, json_err(arena, "session not found"))
+    return
+  }
+  _ = update_session_state(st.store, sid, "terminated", s.bytes_in, s.bytes_out, "", now_unix_secs()) catch {}
+  _ = record_door_audit(st.store, sub.subject, "session_terminate", s.target_name, "ok", sid) catch {}
+  sync.unlock(&st.lock)
+  _ = tunnel_kill_session(st.tunnel, sid)
+  try send_json(res, 200, strings.format(arena, "{{\"terminated\":true,\"id\":{}}}", json.write_string(arena, sid)))
+}
+
+fn d_session_recording(res: *http.Response, req: *const http.Request, st: *DoorServerState) !io.IoErr {
+  arena := mem.arena_alloc(0)
+  defer mem.arena_release(arena)
+  sub := door_authenticate(arena, req, st)
+  if !sub.ok {
+    try send_json(res, 401, json_err(arena, "unauthorized"))
+    return
+  }
+  sid := http.param(req, "id") catch ""
+  sync.lock(&st.lock)
+  empty_s := SessionRecord{}
+  s := get_session(arena, st.store, sid) catch empty_s
+  sync.unlock(&st.lock)
+  if s.id.len == 0 {
+    try send_json(res, 404, json_err(arena, "session not found"))
+    return
+  }
+  try send_json(res, 200, strings.format(arena, "{{\"id\":{},\"target\":{},\"bytes_in\":{},\"bytes_out\":{},\"recording\":{}}}", json.write_string(arena, s.id), json.write_string(arena, s.target_name), s.bytes_in, s.bytes_out, json.write_string(arena, s.recording)))
+}
+
+fn d_requests_list(res: *http.Response, req: *const http.Request, st: *DoorServerState) !io.IoErr {
+  arena := mem.arena_alloc(0)
+  defer mem.arena_release(arena)
+  sub := door_authenticate(arena, req, st)
+  if !sub.ok {
+    try send_json(res, 401, json_err(arena, "unauthorized"))
+    return
+  }
+  sync.lock(&st.lock)
+  reqs := list_access_requests(arena, st.store) catch []
+  sync.unlock(&st.lock)
+  b := strings.Builder{}
+  strings.append(arena, &b, "{\"requests\":[")
+  for i in 0..reqs.len {
+    if i > 0 { strings.append(arena, &b, ",") }
+    r := &reqs[i]
+    strings.append(arena, &b, strings.format(arena, "{{\"id\":{},\"subject\":{},\"target_name\":{},\"reason\":{},\"status\":{},\"reviewer\":{},\"session_id\":{},\"created_at\":{}}}", json.write_string(arena, r.id), json.write_string(arena, r.subject), json.write_string(arena, r.target_name), json.write_string(arena, r.reason), json.write_string(arena, r.status), json.write_string(arena, r.reviewer), json.write_string(arena, r.session_id), r.created_at))
+  }
+  strings.append(arena, &b, "]}")
+  try send_json(res, 200, strings.bytes(&b))
+}
+
+fn d_request_approve(res: *http.Response, req: *const http.Request, st: *DoorServerState) !io.IoErr {
+  arena := mem.arena_alloc(0)
+  defer mem.arena_release(arena)
+  sub := door_authenticate(arena, req, st)
+  if !sub.ok || !subject_is_admin(&sub) {
+    try send_json(res, 403, json_err(arena, "admin role required"))
+    return
+  }
+  rid := http.param(req, "id") catch ""
+  sync.lock(&st.lock)
+  empty_r := AccessRequestRecord{}
+  ar := get_access_request(arena, st.store, rid) catch empty_r
+  if ar.id.len == 0 {
+    sync.unlock(&st.lock)
+    try send_json(res, 404, json_err(arena, "request not found"))
+    return
+  }
+  empty_t := TargetRecord{}
+  tgt := get_target(arena, st.store, ar.target_name) catch empty_t
+  g := issue_session_locked(arena, st, ar.subject, &tgt, ar.reason)
+  _ = decide_access_request(st.store, rid, "approved", sub.subject, g.session_id) catch {}
+  _ = record_door_audit(st.store, sub.subject, "jit_approve", ar.target_name, "ok", strings.format(arena, "req={} sid={}", rid, g.session_id)) catch {}
+  sync.unlock(&st.lock)
+  try send_json(res, 200, strings.format(arena, "{{\"approved\":true,\"request_id\":{},\"session_id\":{},\"grant_token\":{},\"tunnel_port\":{}}}", json.write_string(arena, rid), json.write_string(arena, g.session_id), json.write_string(arena, g.grant_token), st.tunnel_port))
+}
+
+fn d_request_deny(res: *http.Response, req: *const http.Request, st: *DoorServerState) !io.IoErr {
+  arena := mem.arena_alloc(0)
+  defer mem.arena_release(arena)
+  sub := door_authenticate(arena, req, st)
+  if !sub.ok || !subject_is_admin(&sub) {
+    try send_json(res, 403, json_err(arena, "admin role required"))
+    return
+  }
+  rid := http.param(req, "id") catch ""
+  sync.lock(&st.lock)
+  _ = decide_access_request(st.store, rid, "denied", sub.subject, "") catch {}
+  _ = record_door_audit(st.store, sub.subject, "jit_deny", rid, "denied", "denied") catch {}
+  sync.unlock(&st.lock)
+  try send_json(res, 200, "{\"denied\":true}")
+}
+
+fn d_tokens_list(res: *http.Response, req: *const http.Request, st: *DoorServerState) !io.IoErr {
+  arena := mem.arena_alloc(0)
+  defer mem.arena_release(arena)
+  sub := door_authenticate(arena, req, st)
+  if !sub.ok || !subject_is_admin(&sub) {
+    try send_json(res, 403, json_err(arena, "admin role required"))
+    return
+  }
+  sync.lock(&st.lock)
+  toks := list_door_tokens(arena, st.store) catch []
+  sync.unlock(&st.lock)
+  b := strings.Builder{}
+  strings.append(arena, &b, "{\"tokens\":[")
+  for i in 0..toks.len {
+    if i > 0 { strings.append(arena, &b, ",") }
+    t := &toks[i]
+    strings.append(arena, &b, strings.format(arena, "{{\"id\":{},\"subject\":{},\"roles\":{},\"expires_at\":{}}}", json.write_string(arena, t.id), json.write_string(arena, t.subject), json.write_string(arena, t.roles), t.expires_at))
+  }
+  strings.append(arena, &b, "]}")
+  try send_json(res, 200, strings.bytes(&b))
+}
+
+fn d_token_create(res: *http.Response, req: *const http.Request, st: *DoorServerState) !io.IoErr {
+  arena := mem.arena_alloc(0)
+  defer mem.arena_release(arena)
+  sub := door_authenticate(arena, req, st)
+  if !sub.ok || !subject_is_admin(&sub) {
+    try send_json(res, 403, json_err(arena, "admin role required"))
+    return
+  }
+  parsed := json.parse(arena, req.body) catch {
+    try send_json(res, 400, json_err(arena, "invalid JSON"))
+    return
+  }
+  subject := json.get<str>(parsed, "subject") catch "user"
+  roles := json.get<str>(parsed, "roles") catch "viewer"
+  ttl := json.get<i64>(parsed, "ttl_secs") catch 86400
+  tid := strings.format(arena, "dtok_{}", random_hex(arena, 6))
+  sync.lock(&st.lock)
+  raw := mint_door_token(arena, &st.store.signing_key, tid, subject)
+  _ = upsert_door_token(arena, st.store, tid, subject, roles, raw, ttl) catch {}
+  _ = record_door_audit(st.store, sub.subject, "token_create", subject, "ok", roles) catch {}
+  sync.unlock(&st.lock)
+  try send_json(res, 200, strings.format(arena, "{{\"id\":{},\"subject\":{},\"roles\":{},\"token\":{}}}", json.write_string(arena, tid), json.write_string(arena, subject), json.write_string(arena, roles), json.write_string(arena, raw)))
+}
+
+fn d_audit_list(res: *http.Response, req: *const http.Request, st: *DoorServerState) !io.IoErr {
+  arena := mem.arena_alloc(0)
+  defer mem.arena_release(arena)
+  sub := door_authenticate(arena, req, st)
+  if !sub.ok {
+    try send_json(res, 401, json_err(arena, "unauthorized"))
+    return
+  }
+  sync.lock(&st.lock)
+  recs := list_door_audit(arena, st.store, 100) catch []
+  sync.unlock(&st.lock)
+  b := strings.Builder{}
+  strings.append(arena, &b, "{\"audit\":[")
+  for i in 0..recs.len {
+    if i > 0 { strings.append(arena, &b, ",") }
+    a := &recs[i]
+    strings.append(arena, &b, strings.format(arena, "{{\"id\":{},\"subject\":{},\"action\":{},\"target\":{},\"outcome\":{},\"detail\":{},\"created_at\":{},\"entry_hash\":{}}}", a.id, json.write_string(arena, a.subject), json.write_string(arena, a.action), json.write_string(arena, a.target), json.write_string(arena, a.outcome), json.write_string(arena, a.detail), a.created_at, json.write_string(arena, a.entry_hash)))
+  }
+  strings.append(arena, &b, "]}")
+  try send_json(res, 200, strings.bytes(&b))
+}
+
+fn d_audit_verify(res: *http.Response, req: *const http.Request, st: *DoorServerState) !io.IoErr {
+  arena := mem.arena_alloc(0)
+  defer mem.arena_release(arena)
+  sub := door_authenticate(arena, req, st)
+  if !sub.ok {
+    try send_json(res, 401, json_err(arena, "unauthorized"))
+    return
+  }
+  sync.lock(&st.lock)
+  vr := verify_door_audit_chain(arena, st.store)
+  sync.unlock(&st.lock)
+  if !vr.ok {
+    try send_json(res, 409, strings.format(arena, "{{\"ok\":false,\"checked\":{},\"broken_id\":{},\"error\":{}}}", vr.checked, vr.broken_id, json.write_string(arena, vr.error)))
+    return
+  }
+  try send_json(res, 200, strings.format(arena, "{{\"ok\":true,\"checked\":{},\"head_hash\":{}}}", vr.checked, json.write_string(arena, vr.head_hash)))
+}
+
+fn d_fallback(res: *http.Response, _req: *const http.Request, _st: *DoorServerState) !io.IoErr {
+  try send_json(res, 404, "{\"error\":\"not found\"}")
+}
+
+fn door_dispatch(res: *http.Response, req: *const http.Request, table: *http.Router<DoorServerState>) !io.IoErr {
+  try http.dispatch(table, res, req)
+}
+
+pub fn serve_door(store: *DoorStore, cfg: *const DoorServerConfig) !io.IoErr {
+  t_arena := mem.arena_alloc(0)
+  defer mem.arena_release(t_arena)
+  st := DoorServerState{
+    store: store,
+    tunnel_port: cfg.tunnel_port,
+    enable_ui: cfg.enable_ui,
+    dial_ca_pubkey: cfg.dial_ca_pubkey,
+    lock: sync.mutex(),
+  }
+  ts := try start_tunnel_server(t_arena, store, &st.lock, cfg.bind_addr, cfg.tunnel_port)
+  defer stop_tunnel_server(ts)
+  st.tunnel = ts
+
+  spawner := posix.spawner()
+  router := http.router(door_routes[..], &st)
+  router.fallback = d_fallback
+
+  ecfg := evented.default_config()
+  ecfg.spawner = &spawner
+  ecfg.connections_per_worker = 128
+  ecfg.send_size = 16 * mem.KiB
+  ecfg.overflow_send_size = 2 * mem.MiB
+  ecfg.overflow_send_count = 8
+  ecfg.upload_size = 2 * mem.MiB
+  ecfg.upload_count = 8
+
+  addr := socket.ipv4(127, 0, 0, 1, cfg.port)
+  if bytes.equal(cfg.bind_addr, "0.0.0.0") { addr = socket.ipv4(0, 0, 0, 0, cfg.port) }
+  workers: [4]evented.Worker
+  srv_arena := mem.arena_alloc(evented.storage_size(ecfg, workers.len) + 4 * mem.MiB)
+  defer mem.arena_release(srv_arena)
+  console.println("door gateway listening on http://{}:{} (tunnel=:{}, ui={})", cfg.bind_addr, cfg.port, cfg.tunnel_port, cfg.enable_ui)
+  if router.failed { fail router.failure }
+  try evented.serve(srv_arena, workers[..], addr, ecfg, door_dispatch, &router)
+}

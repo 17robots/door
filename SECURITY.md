@@ -1,0 +1,14 @@
+# Security Policy (`door`)
+
+## Cryptographic & Zero-Trust Architecture
+
+1. **No Standing Network Access**: Private backend services (SSH, PostgreSQL, Redis, HTTP, RDP, internal TCP) never need public ports or static bastions. Every session requires an authenticated identity (Ed25519 `dial-access-cert-v1` or revocable `drt1` token), RBAC target authorization, and a **single-use, time-bounded session grant** (`SHA-256` hashed at rest in SQLite).
+2. **Cryptographic Integration with `dial`**: `door` natively verifies short-lived Ed25519 `dial-access-cert-v1` certificates signed by `dial`'s Internal PKI Root CA (`--dial-addr` auto-fetches `/v1/pki/ca`), validating Ed25519 signature, expiration (`exp`), and target scope without ever sharing private keys.
+3. **Just-in-Time (JIT) Break-Glass Approvals**: Sensitive targets (`require_approval = true`) block immediate session creation, creating a pending approval request that an authorized reviewer must approve (with time-bounded grant TTL) before the session can be authorized.
+4. **Live Kill-Switch & Bounded Transcript Recording**: Active TCP tunnels are tracked in real time so administrators can immediately sever both client and backend sockets (`door sessions kill <id>` or Web UI). Session recording (`record_session = true`) stores printable transcripts for forensic audit.
+5. **Tamper-Evident Audit Chain**: Every target change, authorization, deny, JIT approval, session connect/close, and kill-switch event is written to a SHA-256 hash-chained `audit_log` verifiable via `door audit verify`.
+6. **Zero-`curl` Pure-Dyn Native Binary**: Compiled directly with Dyn (`--check-lifetimes`, `--check-overflow`, `--race`, `dyn fuzz`), using native `std/net/http` with zero external shell dependencies (`PATH=/nonexistent` safe).
+
+## Reporting a Vulnerability
+
+Please report security issues privately via GitHub Security Advisories on `https://github.com/17robots/door/security/advisories/new`.

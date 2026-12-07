@@ -1,0 +1,338 @@
+// door CLI: zero-trust target management, audited TCP/SSH/DB tunnel connection,
+// JIT break-glass approvals, dial access-cert auth, and tamper-evident audit verification.
+
+use "core/bytes"
+use "core/parse"
+use "heap/encoding/base64"
+use json "heap/encoding/json"
+use "heap/mem"
+use "heap/strings"
+use "std/console"
+use "std/fs"
+use "std/process"
+use core "../core"
+
+pub const Version: str = "0.1.0"
+
+fn find_flag(args: [][]const u8, flag: str, fallback: str) str {
+  i: usize = 0
+  for i < args.len {
+    if bytes.equal(args[i], flag) && i + 1 < args.len { return args[i + 1] }
+    i += 1
+  }
+  return fallback
+}
+
+fn has_flag(args: [][]const u8, flag: str) bool {
+  for a in args {
+    if bytes.equal(a, flag) { return true }
+  }
+  return false
+}
+
+fn env_or(arena: *mem.Arena, key: str, fallback: str) str {
+  empty_e: []u8
+  v := process.environment(arena, key) catch empty_e
+  if v.len > 0 { return core.trim_ascii(v) }
+  return fallback
+}
+
+fn resolve_server(arena: *mem.Arena, args: [][]const u8) str {
+  s := find_flag(args, "--server", "")
+  if s.len > 0 { return s }
+  return env_or(arena, "DOOR_ADDR", "http://127.0.0.1:9200")
+}
+
+fn resolve_token(arena: *mem.Arena, args: [][]const u8) str {
+  t := find_flag(args, "--token", "")
+  if t.len > 0 { return t }
+  return env_or(arena, "DOOR_TOKEN", "")
+}
+
+fn resolve_cert_b64(arena: *mem.Arena, args: [][]const u8) str {
+  cf := find_flag(args, "--cert", "")
+  if cf.len == 0 { cf = env_or(arena, "DOOR_CERT", "") }
+  if cf.len == 0 { return "" }
+  if fs.exists(cf) {
+    empty_b: []u8
+    raw := fs.read_all(arena, cf, 64 * 1024) catch empty_b
+    if raw.len > 0 { return base64.encode(arena, raw) }
+  }
+  return base64.encode(arena, cf)
+}
+
+pub fn run(arena: *mem.Arena, args: [][]const u8) i32 {
+  if args.len < 2 {
+    print_usage()
+    return 0
+  }
+  cmd := args[1]
+  rest := args[2..]
+  if bytes.equal(cmd, "help") || bytes.equal(cmd, "-h") || bytes.equal(cmd, "--help") {
+    print_usage()
+    return 0
+  }
+  if bytes.equal(cmd, "version") || bytes.equal(cmd, "--version") {
+    console.println("door {}", Version)
+    return 0
+  }
+  if bytes.equal(cmd, "server") { return cmd_server(arena, rest) }
+  if bytes.equal(cmd, "targets") { return cmd_targets(arena, rest) }
+  if bytes.equal(cmd, "connect") { return cmd_connect(arena, rest) }
+  if bytes.equal(cmd, "sessions") { return cmd_sessions(arena, rest) }
+  if bytes.equal(cmd, "requests") { return cmd_requests(arena, rest) }
+  if bytes.equal(cmd, "token") { return cmd_token(arena, rest) }
+  if bytes.equal(cmd, "audit") { return cmd_audit(arena, rest) }
+
+  console.eprintln("error: unknown command '{}'", cmd)
+  print_usage()
+  return 2
+}
+
+fn print_usage() {
+  console.println("door {} — Zero-Trust Identity-Aware Access Gateway (SSH/DB/TCP/HTTP)", Version)
+  console.println("")
+  console.println("Usage:")
+  console.println("  door server   [--config door.dcf] [--port 9200] [--tunnel-port 9202] [--dial-addr URL] [--dev] [--ui]")
+  console.println("  door targets  list|add|rm ...")
+  console.println("  door connect  <target> [--listen-port 15432] [--reason TEXT] [--cert FILE]")
+  console.println("  door sessions list|kill|recording <id>")
+  console.println("  door requests list|approve|deny <id>")
+  console.println("  door token    create|list")
+  console.println("  door audit    [--verify]")
+}
+
+fn cmd_server(arena: *mem.Arena, args: [][]const u8) i32 {
+  port := parse.value<u16>(find_flag(args, "--port", "9200")) catch 9200
+  tport := parse.value<u16>(find_flag(args, "--tunnel-port", "9202")) catch 9202
+  bind_addr := find_flag(args, "--bind", "127.0.0.1")
+  state_path := find_flag(args, "--state", ".door/gateway.db")
+  cfg_file := find_flag(args, "--config", "")
+  dev_mode := has_flag(args, "--dev")
+  ui_on := has_flag(args, "--ui") || dev_mode
+  admin_tok := find_flag(args, "--admin-token", "")
+  if admin_tok.len == 0 && dev_mode { admin_tok = "door-dev-admin" }
+  dial_addr := find_flag(args, "--dial-addr", "")
+  dial_pub := find_flag(args, "--dial-ca-pubkey", "")
+  if dial_pub.len == 0 && dial_addr.len > 0 {
+    dial_pub = core.fetch_dial_ca_pubkey(arena, dial_addr)
+    if dial_pub.len > 0 {
+      console.println("door: loaded Ed25519 Root CA public key from dial ({})", dial_addr)
+    }
+  }
+
+  store := core.open_door_store(arena, state_path) catch {
+    console.eprintln("error: failed to open door store '{}'", state_path)
+    return 1
+  }
+  defer core.close_door_store(&store)
+
+  if admin_tok.len > 0 {
+    _ = core.upsert_door_token(arena, &store, "admin", "root", "admin", admin_tok, 0) catch {}
+    console.println("door admin token ready (ui=http://{}:{}/ui)", bind_addr, port)
+  }
+
+  if cfg_file.len > 0 {
+    loaded := core.load_door_config_file(arena, cfg_file)
+    if !loaded.ok {
+      console.eprintln("error: invalid config '{}': {}", cfg_file, loaded.error)
+      return 1
+    }
+    for t in loaded.config.targets {
+      rb := strings.Builder{}
+      for i in 0..t.allowed_roles.len {
+        if i > 0 { strings.append(arena, &rb, ",") }
+        strings.append(arena, &rb, t.allowed_roles[i])
+      }
+      rec := core.TargetRecord{
+        name: t.name,
+        protocol: t.protocol,
+        address: t.address,
+        description: t.description,
+        max_session_secs: t.max_session_secs,
+        require_approval: t.require_approval,
+        record_session: t.record_session,
+        allowed_roles: strings.bytes(&rb),
+      }
+      _ = core.upsert_target(&store, &rec) catch {}
+    }
+    console.println("door: loaded {} target(s) from '{}'", loaded.config.targets.len, cfg_file)
+  }
+
+  scfg := core.DoorServerConfig{
+    bind_addr: bind_addr,
+    port: port,
+    tunnel_port: tport,
+    enable_ui: ui_on,
+    dial_ca_pubkey: dial_pub,
+  }
+  core.serve_door(&store, &scfg) catch { return 1 }
+  return 0
+}
+
+fn cmd_targets(arena: *mem.Arena, args: [][]const u8) i32 {
+  sub: str = "list"
+  if args.len > 0 { sub = args[0] }
+  srv := resolve_server(arena, args)
+  tok := resolve_token(arena, args)
+  cert := resolve_cert_b64(arena, args)
+  if bytes.equal(sub, "list") {
+    resp := core.door_api_request(arena, srv, tok, cert, "GET", "/v1/targets", "") catch { return 1 }
+    console.println("{}", resp.body)
+    if !resp.ok { return 1 }
+    return 0
+  }
+  if bytes.equal(sub, "add") {
+    if args.len < 3 {
+      console.eprintln("usage: door targets add <name> <host:port> [--protocol tcp|ssh|postgres|http] [--roles admin,dba] [--require-approval]")
+      return 2
+    }
+    proto := find_flag(args, "--protocol", "tcp")
+    roles := find_flag(args, "--roles", "admin")
+    ra: str = "false"
+    if has_flag(args, "--require-approval") { ra = "true" }
+    body := strings.format(arena, "{{\"name\":{},\"protocol\":{},\"address\":{},\"allowed_roles\":{},\"require_approval\":{},\"record_session\":true}}", json.write_string(arena, args[1]), json.write_string(arena, proto), json.write_string(arena, args[2]), json.write_string(arena, roles), ra)
+    resp := core.door_api_request(arena, srv, tok, cert, "POST", "/v1/targets", body) catch { return 1 }
+    console.println("{}", resp.body)
+    if !resp.ok { return 1 }
+    return 0
+  }
+  if bytes.equal(sub, "rm") && args.len >= 2 {
+    body := strings.format(arena, "{{\"name\":{}}}", json.write_string(arena, args[1]))
+    resp := core.door_api_request(arena, srv, tok, cert, "POST", "/v1/targets/delete", body) catch { return 1 }
+    console.println("{}", resp.body)
+    if !resp.ok { return 1 }
+    return 0
+  }
+  return 2
+}
+
+fn extract_host_from_url(url: str) str {
+  s := url
+  if bytes.starts_with(s, "https://") { s = s[8..] } else if bytes.starts_with(s, "http://") { s = s[7..] }
+  sl := core.find_byte(s, '/')
+  s = s[..sl]
+  col := core.find_byte(s, ':')
+  return s[..col]
+}
+
+fn cmd_connect(arena: *mem.Arena, args: [][]const u8) i32 {
+  if args.len < 1 {
+    console.eprintln("usage: door connect <target> [--listen-port 15432] [--reason TEXT] [--cert FILE]")
+    return 2
+  }
+  target := args[0]
+  srv := resolve_server(arena, args)
+  tok := resolve_token(arena, args)
+  cert := resolve_cert_b64(arena, args)
+  reason := find_flag(args, "--reason", "cli connect")
+  lport := parse.value<u16>(find_flag(args, "--listen-port", "19222")) catch 19222
+
+  body := strings.format(arena, "{{\"target\":{},\"reason\":{}}}", json.write_string(arena, target), json.write_string(arena, reason))
+  resp := core.door_api_request(arena, srv, tok, cert, "POST", "/v1/sessions/authorize", body) catch {
+    console.eprintln("error: cannot reach door gateway at {}", srv)
+    return 1
+  }
+  if resp.status == 202 {
+    console.println("JIT approval required: {}", resp.body)
+    return 0
+  }
+  if !resp.ok {
+    console.eprintln("authorization failed (HTTP {}): {}", resp.status, resp.body)
+    return 1
+  }
+  parsed := json.parse(arena, resp.body) catch { return 1 }
+  sid := json.get<str>(parsed, "session_id") catch ""
+  grant := json.get<str>(parsed, "grant_token") catch ""
+  tport := json.get<i64>(parsed, "tunnel_port") catch 9202
+  host := extract_host_from_url(srv)
+  if host.len == 0 { host = "127.0.0.1" }
+  taddr := strings.format(arena, "{}:{}", host, tport)
+
+  core.run_local_tunnel_once(arena, lport, taddr, sid, grant) catch {
+    console.eprintln("door tunnel ended with error")
+    return 1
+  }
+  return 0
+}
+
+fn cmd_sessions(arena: *mem.Arena, args: [][]const u8) i32 {
+  sub: str = "list"
+  if args.len > 0 { sub = args[0] }
+  srv := resolve_server(arena, args)
+  tok := resolve_token(arena, args)
+  if bytes.equal(sub, "list") {
+    resp := core.door_api_request(arena, srv, tok, "", "GET", "/v1/sessions", "") catch { return 1 }
+    console.println("{}", resp.body)
+    if !resp.ok { return 1 }
+    return 0
+  }
+  if bytes.equal(sub, "kill") && args.len >= 2 {
+    resp := core.door_api_request(arena, srv, tok, "", "POST", strings.format(arena, "/v1/sessions/{}/terminate", args[1]), "{}") catch { return 1 }
+    console.println("{}", resp.body)
+    if !resp.ok { return 1 }
+    return 0
+  }
+  if bytes.equal(sub, "recording") && args.len >= 2 {
+    resp := core.door_api_request(arena, srv, tok, "", "GET", strings.format(arena, "/v1/sessions/{}/recording", args[1]), "") catch { return 1 }
+    console.println("{}", resp.body)
+    if !resp.ok { return 1 }
+    return 0
+  }
+  return 2
+}
+
+fn cmd_requests(arena: *mem.Arena, args: [][]const u8) i32 {
+  sub: str = "list"
+  if args.len > 0 { sub = args[0] }
+  srv := resolve_server(arena, args)
+  tok := resolve_token(arena, args)
+  if bytes.equal(sub, "list") {
+    resp := core.door_api_request(arena, srv, tok, "", "GET", "/v1/requests", "") catch { return 1 }
+    console.println("{}", resp.body)
+    if !resp.ok { return 1 }
+    return 0
+  }
+  if (bytes.equal(sub, "approve") || bytes.equal(sub, "deny")) && args.len >= 2 {
+    resp := core.door_api_request(arena, srv, tok, "", "POST", strings.format(arena, "/v1/requests/{}/{}", args[1], sub), "{}") catch { return 1 }
+    console.println("{}", resp.body)
+    if !resp.ok { return 1 }
+    return 0
+  }
+  return 2
+}
+
+fn cmd_token(arena: *mem.Arena, args: [][]const u8) i32 {
+  sub: str = "list"
+  if args.len > 0 { sub = args[0] }
+  srv := resolve_server(arena, args)
+  tok := resolve_token(arena, args)
+  if bytes.equal(sub, "create") {
+    subj := find_flag(args, "--subject", "user")
+    roles := find_flag(args, "--roles", "dba")
+    ttl := parse.value<i64>(find_flag(args, "--ttl", "86400")) catch 86400
+    body := strings.format(arena, "{{\"subject\":{},\"roles\":{},\"ttl_secs\":{}}}", json.write_string(arena, subj), json.write_string(arena, roles), ttl)
+    resp := core.door_api_request(arena, srv, tok, "", "POST", "/v1/tokens", body) catch { return 1 }
+    console.println("{}", resp.body)
+    if !resp.ok { return 1 }
+    return 0
+  }
+  if bytes.equal(sub, "list") {
+    resp := core.door_api_request(arena, srv, tok, "", "GET", "/v1/tokens", "") catch { return 1 }
+    console.println("{}", resp.body)
+    if !resp.ok { return 1 }
+    return 0
+  }
+  return 2
+}
+
+fn cmd_audit(arena: *mem.Arena, args: [][]const u8) i32 {
+  srv := resolve_server(arena, args)
+  tok := resolve_token(arena, args)
+  path: str = "/v1/audit"
+  if has_flag(args, "--verify") { path = "/v1/audit/verify" }
+  resp := core.door_api_request(arena, srv, tok, "", "GET", path, "") catch { return 1 }
+  console.println("{}", resp.body)
+  if !resp.ok { return 1 }
+  return 0
+}

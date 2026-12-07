@@ -1,0 +1,136 @@
+name: release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-24.04
+            label: linux-x86_64
+            dyn_asset: dyn-0.1.0-preview.68-linux-x86_64-glibc2.39.tar.gz
+          - os: macos-15
+            label: macos-aarch64
+            dyn_asset: dyn-0.1.0-preview.68-macos-aarch64.tar.gz
+    runs-on: ${{ matrix.os }}
+    env:
+      DYN_VERSION: 0.1.0-preview.68
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install system dependencies (Linux)
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libsqlite3-dev
+
+      - name: Install system dependencies (macOS)
+        if: runner.os == 'macOS'
+        run: |
+          brew install sqlite
+          SQLITE_LIB="$(brew --prefix sqlite)/lib"
+          echo "DYN_LIBRARY_PATH=${SQLITE_LIB}" >> "$GITHUB_ENV"
+          echo "LIBRARY_PATH=${SQLITE_LIB}:${LIBRARY_PATH:-}" >> "$GITHUB_ENV"
+          echo "DYLD_LIBRARY_PATH=${SQLITE_LIB}:${DYLD_LIBRARY_PATH:-}" >> "$GITHUB_ENV"
+
+      - name: Install Dyn
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release download "v$DYN_VERSION" -R 17robots/dyn \
+            -p "${{ matrix.dyn_asset }}" -D "$RUNNER_TEMP"
+          mkdir -p "$RUNNER_TEMP/dyn"
+          tar -xzf "$RUNNER_TEMP/${{ matrix.dyn_asset }}" \
+            -C "$RUNNER_TEMP/dyn" --strip-components 1
+          echo "$RUNNER_TEMP/dyn/bin" >> "$GITHUB_PATH"
+
+      - name: Verify and build release binary
+        run: |
+          dyn check .
+          dyn test core
+          mkdir -p build
+          dyn build . --release --output build/door
+
+      - name: Run smoke suite (Linux)
+        if: runner.os == 'Linux'
+        run: ./scripts/smoke.sh ./build/door
+
+      - name: Package release archive
+        run: |
+          VERSION="${GITHUB_REF_NAME#v}"
+          if [ -z "$VERSION" ] || [ "$VERSION" = "$GITHUB_REF_NAME" ]; then VERSION="0.1.0"; fi
+          mkdir -p dist
+          stage="dist/door-${VERSION}-${{ matrix.label }}"
+          mkdir -p "$stage/bin"
+          cp build/door "$stage/bin/door"
+          cp LICENSE README.md SECURITY.md "$stage/"
+          tar -C dist -czf "dist/door-${VERSION}-${{ matrix.label }}.tar.gz" "door-${VERSION}-${{ matrix.label }}"
+          rm -rf "$stage"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: door-${{ matrix.label }}
+          path: dist/door-*.tar.gz
+
+  publish:
+    needs: build
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+
+      - name: Generate checksums, CycloneDX 1.5 SBOM, and publish GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          VERSION="${GITHUB_REF_NAME#v}"
+          (cd dist && sha256sum door-* > SHA256SUMS.txt)
+          python3 - "$VERSION" <<'PY'
+          import datetime, glob, hashlib, json, os, sys
+          ver = sys.argv[1]
+          comps = []
+          for path in sorted(glob.glob("dist/door-*.tar.gz")):
+              h = hashlib.sha256(open(path, "rb").read()).hexdigest()
+              name = os.path.basename(path)
+              comps.append({
+                  "type": "application",
+                  "name": name,
+                  "version": ver,
+                  "purl": f"pkg:github/17robots/door@{ver}?artifact={name}",
+                  "hashes": [{"alg": "SHA-256", "content": h}],
+              })
+          sbom = {
+              "bomFormat": "CycloneDX",
+              "specVersion": "1.5",
+              "version": 1,
+              "metadata": {
+                  "timestamp": datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+                  "component": {
+                      "type": "application",
+                      "name": "door",
+                      "version": ver,
+                      "purl": f"pkg:github/17robots/door@{ver}",
+                      "licenses": [{"license": {"id": "MIT"}}],
+                  },
+              },
+              "components": comps,
+          }
+          with open(f"dist/door-{ver}-sbom.cdx.json", "w") as f:
+              json.dump(sbom, f, indent=2)
+          PY
+          gh release create "$GITHUB_REF_NAME" dist/* \
+            -R "$GITHUB_REPOSITORY" \
+            --title "door $GITHUB_REF_NAME" \
+            --generate-notes

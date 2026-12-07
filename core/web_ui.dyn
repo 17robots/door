@@ -1,0 +1,2 @@
+// Embedded Zero-Dependency Door Zero-Trust Access Gateway Console.
+pub const DoorWebUiHtml: []const u8 = #load("web_ui.html")

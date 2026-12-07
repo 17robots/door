@@ -1,0 +1,488 @@
+// SQLite State Store for door: targets, zero-trust sessions (grants, bytes, transcripts),
+// JIT break-glass access approval requests, revocable tokens, and SHA-256 tamper-evident audit chain.
+
+use "core/bytes"
+use "core/io"
+use "heap/container/array"
+use "heap/mem"
+use "heap/strings"
+use "std/fs"
+use sq "vendor/sqlite"
+
+const DoorSchemaSql: str = "CREATE TABLE IF NOT EXISTS targets (name TEXT PRIMARY KEY, protocol TEXT NOT NULL, address TEXT NOT NULL, description TEXT NOT NULL DEFAULT '', max_session_secs INTEGER NOT NULL DEFAULT 3600, require_approval INTEGER NOT NULL DEFAULT 0, record_session INTEGER NOT NULL DEFAULT 1, allowed_roles TEXT NOT NULL DEFAULT '', updated_at INTEGER NOT NULL); CREATE TABLE IF NOT EXISTS sessions (id TEXT PRIMARY KEY, subject TEXT NOT NULL, target_name TEXT NOT NULL, target_address TEXT NOT NULL, protocol TEXT NOT NULL, grant_hash TEXT NOT NULL, status TEXT NOT NULL, reason TEXT NOT NULL DEFAULT '', bytes_in INTEGER NOT NULL DEFAULT 0, bytes_out INTEGER NOT NULL DEFAULT 0, recording TEXT NOT NULL DEFAULT '', expires_at INTEGER NOT NULL, created_at INTEGER NOT NULL, ended_at INTEGER NOT NULL DEFAULT 0); CREATE TABLE IF NOT EXISTS access_requests (id TEXT PRIMARY KEY, subject TEXT NOT NULL, target_name TEXT NOT NULL, reason TEXT NOT NULL DEFAULT '', status TEXT NOT NULL, reviewer TEXT NOT NULL DEFAULT '', session_id TEXT NOT NULL DEFAULT '', created_at INTEGER NOT NULL, decided_at INTEGER NOT NULL DEFAULT 0); CREATE TABLE IF NOT EXISTS tokens (id TEXT PRIMARY KEY, subject TEXT NOT NULL, roles TEXT NOT NULL, token_hash TEXT NOT NULL UNIQUE, expires_at INTEGER NOT NULL DEFAULT 0, revoked INTEGER NOT NULL DEFAULT 0, created_at INTEGER NOT NULL); CREATE TABLE IF NOT EXISTS audit_log (id INTEGER PRIMARY KEY AUTOINCREMENT, subject TEXT NOT NULL, action TEXT NOT NULL, target TEXT NOT NULL, outcome TEXT NOT NULL, detail TEXT NOT NULL, created_at INTEGER NOT NULL, prev_hash TEXT NOT NULL DEFAULT '', entry_hash TEXT NOT NULL DEFAULT '');"
+
+pub struct DoorStore {
+  db: sq.Database,
+  db_path: str,
+  signing_key: [32]u8,
+  open: bool,
+}
+
+pub struct TargetRecord {
+  name: str,
+  protocol: str,
+  address: str,
+  description: str,
+  max_session_secs: i64,
+  require_approval: bool,
+  record_session: bool,
+  allowed_roles: str,
+  updated_at: i64,
+}
+
+pub struct SessionRecord {
+  id: str,
+  subject: str,
+  target_name: str,
+  target_address: str,
+  protocol: str,
+  grant_hash: str,
+  status: str,
+  reason: str,
+  bytes_in: i64,
+  bytes_out: i64,
+  recording: str,
+  expires_at: i64,
+  created_at: i64,
+  ended_at: i64,
+}
+
+pub struct AccessRequestRecord {
+  id: str,
+  subject: str,
+  target_name: str,
+  reason: str,
+  status: str,
+  reviewer: str,
+  session_id: str,
+  created_at: i64,
+  decided_at: i64,
+}
+
+pub struct DoorTokenRecord {
+  id: str,
+  subject: str,
+  roles: str,
+  token_hash: str,
+  expires_at: i64,
+  revoked: bool,
+  created_at: i64,
+}
+
+pub struct AuditRecord {
+  id: i64,
+  subject: str,
+  action: str,
+  target: str,
+  outcome: str,
+  detail: str,
+  created_at: i64,
+  prev_hash: str,
+  entry_hash: str,
+}
+
+pub struct AuditVerifyResult {
+  ok: bool,
+  checked: usize,
+  broken_id: i64,
+  head_hash: str,
+  error: str,
+}
+
+fn parent_dir_of(path: str) str {
+  if bytes.equal(path, ":memory:") { return ":memory:" }
+  i := path.len
+  for i > 0 {
+    i -= 1
+    if path[i] == '/' {
+      if i == 0 { return "/" }
+      return path[..i]
+    }
+  }
+  return "."
+}
+
+pub fn open_door_store(arena: *mem.Arena, db_path: str) DoorStore!io.IoErr {
+  dir := parent_dir_of(db_path)
+  if !bytes.equal(dir, ":memory:") && !bytes.equal(dir, ".") {
+    try fs.make_directory_all(dir)
+  }
+  pbuf := mem.push_bytes(arena, db_path.len + 1)
+  db := try sq.open(db_path, pbuf)
+  _ = sq.busy_timeout(db, 5000) catch {}
+  prag := "PRAGMA synchronous = NORMAL; PRAGMA temp_store = MEMORY;"
+  pb := mem.push_bytes(arena, prag.len + 1)
+  _ = sq.execute(db, prag, pb) catch {}
+  sb := mem.push_bytes(arena, DoorSchemaSql.len + 1)
+  try sq.execute(db, DoorSchemaSql, sb)
+  sk := try generate_key32()
+  return DoorStore{ db: db, db_path: strings.clone(arena, db_path), signing_key: sk, open: true }
+}
+
+pub fn close_door_store(store: *DoorStore) {
+  if !store.open { return }
+  sq.close(store.db)
+  store.open = false
+}
+
+// --- Targets ---
+
+pub fn upsert_target(store: *const DoorStore, t: *const TargetRecord) !io.IoErr {
+  prep := try sq.prepare(
+    store.db,
+    "INSERT INTO targets (name, protocol, address, description, max_session_secs, require_approval, record_session, allowed_roles, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT(name) DO UPDATE SET protocol=excluded.protocol, address=excluded.address, description=excluded.description, max_session_secs=excluded.max_session_secs, require_approval=excluded.require_approval, record_session=excluded.record_session, allowed_roles=excluded.allowed_roles, updated_at=excluded.updated_at",
+  )
+  defer sq.finalize(&prep.statement)
+  ra: i64 = 0
+  if t.require_approval { ra = 1 }
+  rs: i64 = 0
+  if t.record_session { rs = 1 }
+  try sq.bind_text(&prep.statement, 1, t.name)
+  try sq.bind_text(&prep.statement, 2, t.protocol)
+  try sq.bind_text(&prep.statement, 3, t.address)
+  try sq.bind_text(&prep.statement, 4, t.description)
+  try sq.bind_i64(&prep.statement, 5, t.max_session_secs)
+  try sq.bind_i64(&prep.statement, 6, ra)
+  try sq.bind_i64(&prep.statement, 7, rs)
+  try sq.bind_text(&prep.statement, 8, t.allowed_roles)
+  try sq.bind_i64(&prep.statement, 9, now_unix_secs())
+  _ = try sq.step(&prep.statement)
+}
+
+pub fn get_target(arena: *mem.Arena, store: *const DoorStore, name: str) TargetRecord!io.IoErr {
+  q := try sq.prepare(store.db, "SELECT name, protocol, address, description, max_session_secs, require_approval, record_session, allowed_roles, updated_at FROM targets WHERE name = ?")
+  defer sq.finalize(&q.statement)
+  try sq.bind_text(&q.statement, 1, name)
+  if !(try sq.next(&q.statement)) { fail .NotFound }
+  return TargetRecord{
+    name: sq.text(arena, &q.statement, 0),
+    protocol: sq.text(arena, &q.statement, 1),
+    address: sq.text(arena, &q.statement, 2),
+    description: sq.text(arena, &q.statement, 3),
+    max_session_secs: sq.integer(&q.statement, 4),
+    require_approval: sq.integer(&q.statement, 5) != 0,
+    record_session: sq.integer(&q.statement, 6) != 0,
+    allowed_roles: sq.text(arena, &q.statement, 7),
+    updated_at: sq.integer(&q.statement, 8),
+  }
+}
+
+pub fn list_targets(arena: *mem.Arena, store: *const DoorStore) []TargetRecord!io.IoErr {
+  q := try sq.prepare(store.db, "SELECT name, protocol, address, description, max_session_secs, require_approval, record_session, allowed_roles, updated_at FROM targets ORDER BY name")
+  defer sq.finalize(&q.statement)
+  rows := array.make<TargetRecord>(arena)
+  for try sq.next(&q.statement) {
+    array.push(&rows, TargetRecord{
+      name: sq.text(arena, &q.statement, 0),
+      protocol: sq.text(arena, &q.statement, 1),
+      address: sq.text(arena, &q.statement, 2),
+      description: sq.text(arena, &q.statement, 3),
+      max_session_secs: sq.integer(&q.statement, 4),
+      require_approval: sq.integer(&q.statement, 5) != 0,
+      record_session: sq.integer(&q.statement, 6) != 0,
+      allowed_roles: sq.text(arena, &q.statement, 7),
+      updated_at: sq.integer(&q.statement, 8),
+    })
+  }
+  return rows.items
+}
+
+pub fn delete_target(store: *const DoorStore, name: str) !io.IoErr {
+  prep := try sq.prepare(store.db, "DELETE FROM targets WHERE name = ?")
+  defer sq.finalize(&prep.statement)
+  try sq.bind_text(&prep.statement, 1, name)
+  _ = try sq.step(&prep.statement)
+}
+
+// --- Sessions ---
+
+pub fn create_session(store: *const DoorStore, s: *const SessionRecord) !io.IoErr {
+  prep := try sq.prepare(
+    store.db,
+    "INSERT INTO sessions (id, subject, target_name, target_address, protocol, grant_hash, status, reason, bytes_in, bytes_out, recording, expires_at, created_at, ended_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 0, 0, '', ?, ?, 0)",
+  )
+  defer sq.finalize(&prep.statement)
+  try sq.bind_text(&prep.statement, 1, s.id)
+  try sq.bind_text(&prep.statement, 2, s.subject)
+  try sq.bind_text(&prep.statement, 3, s.target_name)
+  try sq.bind_text(&prep.statement, 4, s.target_address)
+  try sq.bind_text(&prep.statement, 5, s.protocol)
+  try sq.bind_text(&prep.statement, 6, s.grant_hash)
+  try sq.bind_text(&prep.statement, 7, s.status)
+  try sq.bind_text(&prep.statement, 8, s.reason)
+  try sq.bind_i64(&prep.statement, 9, s.expires_at)
+  try sq.bind_i64(&prep.statement, 10, s.created_at)
+  _ = try sq.step(&prep.statement)
+}
+
+pub fn get_session(arena: *mem.Arena, store: *const DoorStore, id: str) SessionRecord!io.IoErr {
+  q := try sq.prepare(store.db, "SELECT id, subject, target_name, target_address, protocol, grant_hash, status, reason, bytes_in, bytes_out, recording, expires_at, created_at, ended_at FROM sessions WHERE id = ?")
+  defer sq.finalize(&q.statement)
+  try sq.bind_text(&q.statement, 1, id)
+  if !(try sq.next(&q.statement)) { fail .NotFound }
+  return SessionRecord{
+    id: sq.text(arena, &q.statement, 0),
+    subject: sq.text(arena, &q.statement, 1),
+    target_name: sq.text(arena, &q.statement, 2),
+    target_address: sq.text(arena, &q.statement, 3),
+    protocol: sq.text(arena, &q.statement, 4),
+    grant_hash: sq.text(arena, &q.statement, 5),
+    status: sq.text(arena, &q.statement, 6),
+    reason: sq.text(arena, &q.statement, 7),
+    bytes_in: sq.integer(&q.statement, 8),
+    bytes_out: sq.integer(&q.statement, 9),
+    recording: sq.text(arena, &q.statement, 10),
+    expires_at: sq.integer(&q.statement, 11),
+    created_at: sq.integer(&q.statement, 12),
+    ended_at: sq.integer(&q.statement, 13),
+  }
+}
+
+pub fn list_sessions(arena: *mem.Arena, store: *const DoorStore, limit: i64) []SessionRecord!io.IoErr {
+  q := try sq.prepare(store.db, "SELECT id, subject, target_name, target_address, protocol, grant_hash, status, reason, bytes_in, bytes_out, recording, expires_at, created_at, ended_at FROM sessions ORDER BY created_at DESC LIMIT ?")
+  defer sq.finalize(&q.statement)
+  try sq.bind_i64(&q.statement, 1, limit)
+  rows := array.make<SessionRecord>(arena)
+  for try sq.next(&q.statement) {
+    array.push(&rows, SessionRecord{
+      id: sq.text(arena, &q.statement, 0),
+      subject: sq.text(arena, &q.statement, 1),
+      target_name: sq.text(arena, &q.statement, 2),
+      target_address: sq.text(arena, &q.statement, 3),
+      protocol: sq.text(arena, &q.statement, 4),
+      grant_hash: sq.text(arena, &q.statement, 5),
+      status: sq.text(arena, &q.statement, 6),
+      reason: sq.text(arena, &q.statement, 7),
+      bytes_in: sq.integer(&q.statement, 8),
+      bytes_out: sq.integer(&q.statement, 9),
+      recording: sq.text(arena, &q.statement, 10),
+      expires_at: sq.integer(&q.statement, 11),
+      created_at: sq.integer(&q.statement, 12),
+      ended_at: sq.integer(&q.statement, 13),
+    })
+  }
+  return rows.items
+}
+
+pub fn update_session_state(store: *const DoorStore, id: str, status: str, bytes_in: i64, bytes_out: i64, recording: str, ended_at: i64) !io.IoErr {
+  prep := try sq.prepare(store.db, "UPDATE sessions SET status = ?, bytes_in = ?, bytes_out = ?, recording = CASE WHEN ? != '' THEN ? ELSE recording END, ended_at = CASE WHEN ? > 0 THEN ? ELSE ended_at END WHERE id = ?")
+  defer sq.finalize(&prep.statement)
+  try sq.bind_text(&prep.statement, 1, status)
+  try sq.bind_i64(&prep.statement, 2, bytes_in)
+  try sq.bind_i64(&prep.statement, 3, bytes_out)
+  try sq.bind_text(&prep.statement, 4, recording)
+  try sq.bind_text(&prep.statement, 5, recording)
+  try sq.bind_i64(&prep.statement, 6, ended_at)
+  try sq.bind_i64(&prep.statement, 7, ended_at)
+  try sq.bind_text(&prep.statement, 8, id)
+  _ = try sq.step(&prep.statement)
+}
+
+// --- JIT Break-Glass Approval Requests ---
+
+pub fn create_access_request(store: *const DoorStore, r: *const AccessRequestRecord) !io.IoErr {
+  prep := try sq.prepare(store.db, "INSERT INTO access_requests (id, subject, target_name, reason, status, reviewer, session_id, created_at, decided_at) VALUES (?, ?, ?, ?, 'pending', '', '', ?, 0)")
+  defer sq.finalize(&prep.statement)
+  try sq.bind_text(&prep.statement, 1, r.id)
+  try sq.bind_text(&prep.statement, 2, r.subject)
+  try sq.bind_text(&prep.statement, 3, r.target_name)
+  try sq.bind_text(&prep.statement, 4, r.reason)
+  try sq.bind_i64(&prep.statement, 5, r.created_at)
+  _ = try sq.step(&prep.statement)
+}
+
+pub fn get_access_request(arena: *mem.Arena, store: *const DoorStore, id: str) AccessRequestRecord!io.IoErr {
+  q := try sq.prepare(store.db, "SELECT id, subject, target_name, reason, status, reviewer, session_id, created_at, decided_at FROM access_requests WHERE id = ?")
+  defer sq.finalize(&q.statement)
+  try sq.bind_text(&q.statement, 1, id)
+  if !(try sq.next(&q.statement)) { fail .NotFound }
+  return AccessRequestRecord{
+    id: sq.text(arena, &q.statement, 0),
+    subject: sq.text(arena, &q.statement, 1),
+    target_name: sq.text(arena, &q.statement, 2),
+    reason: sq.text(arena, &q.statement, 3),
+    status: sq.text(arena, &q.statement, 4),
+    reviewer: sq.text(arena, &q.statement, 5),
+    session_id: sq.text(arena, &q.statement, 6),
+    created_at: sq.integer(&q.statement, 7),
+    decided_at: sq.integer(&q.statement, 8),
+  }
+}
+
+pub fn list_access_requests(arena: *mem.Arena, store: *const DoorStore) []AccessRequestRecord!io.IoErr {
+  q := try sq.prepare(store.db, "SELECT id, subject, target_name, reason, status, reviewer, session_id, created_at, decided_at FROM access_requests ORDER BY created_at DESC LIMIT 100")
+  defer sq.finalize(&q.statement)
+  rows := array.make<AccessRequestRecord>(arena)
+  for try sq.next(&q.statement) {
+    array.push(&rows, AccessRequestRecord{
+      id: sq.text(arena, &q.statement, 0),
+      subject: sq.text(arena, &q.statement, 1),
+      target_name: sq.text(arena, &q.statement, 2),
+      reason: sq.text(arena, &q.statement, 3),
+      status: sq.text(arena, &q.statement, 4),
+      reviewer: sq.text(arena, &q.statement, 5),
+      session_id: sq.text(arena, &q.statement, 6),
+      created_at: sq.integer(&q.statement, 7),
+      decided_at: sq.integer(&q.statement, 8),
+    })
+  }
+  return rows.items
+}
+
+pub fn decide_access_request(store: *const DoorStore, id: str, status: str, reviewer: str, session_id: str) !io.IoErr {
+  prep := try sq.prepare(store.db, "UPDATE access_requests SET status = ?, reviewer = ?, session_id = ?, decided_at = ? WHERE id = ?")
+  defer sq.finalize(&prep.statement)
+  try sq.bind_text(&prep.statement, 1, status)
+  try sq.bind_text(&prep.statement, 2, reviewer)
+  try sq.bind_text(&prep.statement, 3, session_id)
+  try sq.bind_i64(&prep.statement, 4, now_unix_secs())
+  try sq.bind_text(&prep.statement, 5, id)
+  _ = try sq.step(&prep.statement)
+}
+
+// --- Tokens ---
+
+pub fn upsert_door_token(arena: *mem.Arena, store: *const DoorStore, id: str, subject: str, roles: str, raw_token: str, ttl_secs: i64) !io.IoErr {
+  now := now_unix_secs()
+  exp: i64 = 0
+  if ttl_secs > 0 { exp = now + ttl_secs }
+  th := sha256_hex(arena, raw_token)
+  prep := try sq.prepare(store.db, "INSERT INTO tokens (id, subject, roles, token_hash, expires_at, revoked, created_at) VALUES (?, ?, ?, ?, ?, 0, ?) ON CONFLICT(id) DO UPDATE SET subject=excluded.subject, roles=excluded.roles, token_hash=excluded.token_hash, expires_at=excluded.expires_at, revoked=0")
+  defer sq.finalize(&prep.statement)
+  try sq.bind_text(&prep.statement, 1, id)
+  try sq.bind_text(&prep.statement, 2, subject)
+  try sq.bind_text(&prep.statement, 3, roles)
+  try sq.bind_text(&prep.statement, 4, th)
+  try sq.bind_i64(&prep.statement, 5, exp)
+  try sq.bind_i64(&prep.statement, 6, now)
+  _ = try sq.step(&prep.statement)
+}
+
+pub fn lookup_door_token(arena: *mem.Arena, store: *const DoorStore, raw_token: str) DoorTokenRecord!io.IoErr {
+  if raw_token.len == 0 { fail .PermissionDenied }
+  th := sha256_hex(arena, raw_token)
+  q := try sq.prepare(store.db, "SELECT id, subject, roles, token_hash, expires_at, revoked, created_at FROM tokens WHERE token_hash = ?")
+  defer sq.finalize(&q.statement)
+  try sq.bind_text(&q.statement, 1, th)
+  if !(try sq.next(&q.statement)) { fail .PermissionDenied }
+  rec := DoorTokenRecord{
+    id: sq.text(arena, &q.statement, 0),
+    subject: sq.text(arena, &q.statement, 1),
+    roles: sq.text(arena, &q.statement, 2),
+    token_hash: sq.text(arena, &q.statement, 3),
+    expires_at: sq.integer(&q.statement, 4),
+    revoked: sq.integer(&q.statement, 5) != 0,
+    created_at: sq.integer(&q.statement, 6),
+  }
+  if rec.revoked { fail .PermissionDenied }
+  if rec.expires_at > 0 && now_unix_secs() > rec.expires_at { fail .PermissionDenied }
+  return rec
+}
+
+pub fn list_door_tokens(arena: *mem.Arena, store: *const DoorStore) []DoorTokenRecord!io.IoErr {
+  q := try sq.prepare(store.db, "SELECT id, subject, roles, token_hash, expires_at, revoked, created_at FROM tokens ORDER BY created_at DESC")
+  defer sq.finalize(&q.statement)
+  rows := array.make<DoorTokenRecord>(arena)
+  for try sq.next(&q.statement) {
+    array.push(&rows, DoorTokenRecord{
+      id: sq.text(arena, &q.statement, 0),
+      subject: sq.text(arena, &q.statement, 1),
+      roles: sq.text(arena, &q.statement, 2),
+      token_hash: sq.text(arena, &q.statement, 3),
+      expires_at: sq.integer(&q.statement, 4),
+      revoked: sq.integer(&q.statement, 5) != 0,
+      created_at: sq.integer(&q.statement, 6),
+    })
+  }
+  return rows.items
+}
+
+pub fn revoke_door_token(store: *const DoorStore, id: str) !io.IoErr {
+  prep := try sq.prepare(store.db, "UPDATE tokens SET revoked = 1 WHERE id = ?")
+  defer sq.finalize(&prep.statement)
+  try sq.bind_text(&prep.statement, 1, id)
+  _ = try sq.step(&prep.statement)
+}
+
+// --- Tamper-Evident SHA-256 Audit Chain ---
+
+pub fn record_door_audit(store: *const DoorStore, subject: str, action: str, target: str, outcome: str, detail: str) !io.IoErr {
+  a := mem.arena_alloc(0)
+  defer mem.arena_release(a)
+  prev_hash: str = "genesis"
+  pq := try sq.prepare(store.db, "SELECT entry_hash FROM audit_log ORDER BY id DESC LIMIT 1")
+  if try sq.next(&pq.statement) {
+    ph := sq.text(a, &pq.statement, 0)
+    if ph.len > 0 { prev_hash = ph }
+  }
+  sq.finalize(&pq.statement)
+
+  ts := now_unix_secs()
+  preimage := strings.format(a, "{}|{}|{}|{}|{}|{}|{}", prev_hash, ts, subject, action, target, outcome, detail)
+  eh := sha256_hex(a, preimage)
+
+  ins := try sq.prepare(store.db, "INSERT INTO audit_log (subject, action, target, outcome, detail, created_at, prev_hash, entry_hash) VALUES (?, ?, ?, ?, ?, ?, ?, ?)")
+  defer sq.finalize(&ins.statement)
+  try sq.bind_text(&ins.statement, 1, subject)
+  try sq.bind_text(&ins.statement, 2, action)
+  try sq.bind_text(&ins.statement, 3, target)
+  try sq.bind_text(&ins.statement, 4, outcome)
+  try sq.bind_text(&ins.statement, 5, detail)
+  try sq.bind_i64(&ins.statement, 6, ts)
+  try sq.bind_text(&ins.statement, 7, prev_hash)
+  try sq.bind_text(&ins.statement, 8, eh)
+  _ = try sq.step(&ins.statement)
+}
+
+pub fn list_door_audit(arena: *mem.Arena, store: *const DoorStore, limit: i64) []AuditRecord!io.IoErr {
+  q := try sq.prepare(store.db, "SELECT id, subject, action, target, outcome, detail, created_at, prev_hash, entry_hash FROM audit_log ORDER BY id DESC LIMIT ?")
+  defer sq.finalize(&q.statement)
+  try sq.bind_i64(&q.statement, 1, limit)
+  rows := array.make<AuditRecord>(arena)
+  for try sq.next(&q.statement) {
+    array.push(&rows, AuditRecord{
+      id: sq.integer(&q.statement, 0),
+      subject: sq.text(arena, &q.statement, 1),
+      action: sq.text(arena, &q.statement, 2),
+      target: sq.text(arena, &q.statement, 3),
+      outcome: sq.text(arena, &q.statement, 4),
+      detail: sq.text(arena, &q.statement, 5),
+      created_at: sq.integer(&q.statement, 6),
+      prev_hash: sq.text(arena, &q.statement, 7),
+      entry_hash: sq.text(arena, &q.statement, 8),
+    })
+  }
+  return rows.items
+}
+
+pub fn verify_door_audit_chain(arena: *mem.Arena, store: *const DoorStore) AuditVerifyResult {
+  q := sq.prepare(store.db, "SELECT id, subject, action, target, outcome, detail, created_at, prev_hash, entry_hash FROM audit_log ORDER BY id ASC") catch {
+    return AuditVerifyResult{ ok: false, error: "failed to query audit_log" }
+  }
+  defer sq.finalize(&q.statement)
+  expected_prev: str = "genesis"
+  checked: usize = 0
+  for {
+    has := sq.next(&q.statement) catch { break }
+    if !has { break }
+    id := sq.integer(&q.statement, 0)
+    subj := sq.text(arena, &q.statement, 1)
+    act := sq.text(arena, &q.statement, 2)
+    tgt := sq.text(arena, &q.statement, 3)
+    outc := sq.text(arena, &q.statement, 4)
+    det := sq.text(arena, &q.statement, 5)
+    ts := sq.integer(&q.statement, 6)
+    ph := sq.text(arena, &q.statement, 7)
+    eh := sq.text(arena, &q.statement, 8)
+    if !bytes.equal(ph, expected_prev) {
+      return AuditVerifyResult{ ok: false, checked: checked, broken_id: id, error: strings.format(arena, "chain broken at id {}", id) }
+    }
+    calc := sha256_hex(arena, strings.format(arena, "{}|{}|{}|{}|{}|{}|{}", ph, ts, subj, act, tgt, outc, det))
+    if !bytes.equal(calc, eh) {
+      return AuditVerifyResult{ ok: false, checked: checked, broken_id: id, error: strings.format(arena, "entry tampered at id {}", id) }
+    }
+    expected_prev = eh
+    checked += 1
+  }
+  return AuditVerifyResult{ ok: true, checked: checked, head_hash: expected_prev }
+}

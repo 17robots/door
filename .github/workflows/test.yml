@@ -1,0 +1,42 @@
+name: test
+
+on:
+  push:
+  pull_request:
+
+jobs:
+  test:
+    runs-on: ubuntu-24.04
+    env:
+      DYN_VERSION: 0.1.0-preview.68
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install system dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libsqlite3-dev
+
+      - name: Install Dyn
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release download "v$DYN_VERSION" -R 17robots/dyn \
+            -p "dyn-$DYN_VERSION-linux-x86_64-glibc2.39.tar.gz" -D "$RUNNER_TEMP"
+          mkdir -p "$RUNNER_TEMP/dyn"
+          tar -xzf "$RUNNER_TEMP/dyn-$DYN_VERSION-linux-x86_64-glibc2.39.tar.gz" \
+            -C "$RUNNER_TEMP/dyn" --strip-components 1
+          echo "$RUNNER_TEMP/dyn/bin" >> "$GITHUB_PATH"
+
+      - name: Vet, sanitize, race-test, fuzz, and build release binary
+        run: |
+          dyn vet .
+          dyn check . --target aarch64-macos
+          dyn test core --check-lifetimes --check-overflow
+          dyn test core --race
+          dyn fuzz core --iterations 2000 --check-lifetimes
+          mkdir -p build
+          dyn build . --release --output build/door
+
+      - name: Run live E2E smoke suite
+        run: ./scripts/smoke.sh ./build/door

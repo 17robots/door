@@ -1,0 +1,300 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width,initial-scale=1" />
+<title>Door — Zero-Trust Identity-Aware Access Gateway</title>
+<style>
+  :root {
+    --bg: #0b0f17; --panel: #121826; --panel2: #182032; --border: #263147;
+    --text: #e6edf7; --muted: #8fa0bc; --accent: #58a6ff; --green: #3fb950;
+    --red: #f85149; --amber: #d29922; --purple: #a371f7; --term: #070a10;
+    --mono: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+  }
+  * { box-sizing: border-box; }
+  body { margin: 0; font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; background: var(--bg); color: var(--text); }
+  header { display: flex; align-items: center; justify-content: space-between; padding: 14px 24px; background: var(--panel); border-bottom: 1px solid var(--border); position: sticky; top: 0; z-index: 10; }
+  .brand { display: flex; align-items: center; gap: 10px; font-weight: 700; font-size: 16px; }
+  .badge { font-size: 11px; padding: 2px 8px; border-radius: 99px; font-weight: 600; background: #1e2d4a; color: var(--accent); border: 1px solid #2b4470; display: inline-block; }
+  .badge.ok { background: #132c1d; color: var(--green); border-color: #215736; }
+  .badge.err { background: #361618; color: var(--red); border-color: #6b2429; }
+  .badge.warn { background: #33270d; color: var(--amber); border-color: #644b15; }
+  nav { display: flex; gap: 6px; padding: 10px 24px; background: var(--panel); border-bottom: 1px solid var(--border); flex-wrap: wrap; }
+  nav button { background: transparent; color: var(--muted); border: 1px solid transparent; padding: 7px 14px; border-radius: 7px; cursor: pointer; font-weight: 600; font-size: 13px; }
+  nav button.active { background: var(--panel2); color: var(--text); border-color: var(--border); }
+  main { max-width: 1360px; margin: 22px auto; padding: 0 24px 60px; }
+  .card { background: var(--panel); border: 1px solid var(--border); border-radius: 10px; padding: 16px 18px; margin-bottom: 16px; }
+  .card h3 { margin: 0 0 10px; font-size: 12px; text-transform: uppercase; letter-spacing: 0.6px; color: var(--muted); }
+  table { width: 100%; border-collapse: collapse; background: var(--panel); border: 1px solid var(--border); border-radius: 10px; overflow: hidden; margin-bottom: 18px; }
+  th, td { text-align: left; padding: 10px 14px; border-bottom: 1px solid var(--border); font-size: 13px; }
+  th { background: var(--panel2); color: var(--muted); font-size: 11px; text-transform: uppercase; }
+  tr:last-child td { border-bottom: none; }
+  .row { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; }
+  .mono { font-family: var(--mono); font-size: 12px; }
+  .sub { font-size: 12px; color: var(--muted); }
+  input, select { background: var(--bg); color: var(--text); border: 1px solid var(--border); padding: 8px 11px; border-radius: 7px; font-size: 13px; }
+  .btn { background: var(--panel2); color: var(--text); border: 1px solid var(--border); padding: 6px 11px; border-radius: 6px; cursor: pointer; font-size: 12px; font-weight: 600; }
+  .btn:hover { border-color: var(--accent); color: var(--accent); }
+  .btn.primary { background: #1f6feb; border-color: #388bfd; color: #fff; }
+  .btn.success { background: #1c6b35; border-color: #2ea043; color: #fff; }
+  .btn.danger { border-color: #6b2429; color: var(--red); }
+  .hidden { display: none !important; }
+  .box { max-width: 440px; margin: 80px auto; background: var(--panel); border: 1px solid var(--border); border-radius: 12px; padding: 26px; }
+  pre { background: var(--term); border: 1px solid var(--border); border-radius: 8px; padding: 12px; overflow: auto; font-family: var(--mono); font-size: 12px; max-height: 280px; white-space: pre-wrap; }
+  .toast { position: fixed; bottom: 20px; right: 20px; background: var(--panel2); border: 1px solid var(--border); padding: 11px 16px; border-radius: 8px; font-size: 13px; z-index: 99; }
+</style>
+</head>
+<body>
+<header>
+  <div class="brand">
+    <span>DOOR</span>
+    <span class="badge">Zero-Trust Access Gateway v0.1</span>
+    <span id="hdr-tunnel" class="badge ok hidden">tunnel</span>
+  </div>
+  <div class="row">
+    <button id="btn-refresh" class="btn hidden" onclick="refreshAll()">Refresh</button>
+    <button id="btn-logout" class="btn danger hidden" onclick="logout()">Sign out</button>
+  </div>
+</header>
+
+<div id="view-login" class="box">
+  <h2 style="margin:0 0 8px;">Sign in to Door Gateway</h2>
+  <p class="sub" style="margin:0 0 16px;">Enter a Door bearer token (<code>drt1...</code> or admin token).</p>
+  <div class="row" style="flex-direction:column;align-items:stretch;gap:10px;">
+    <input id="inp-token" type="password" placeholder="Door token..." onkeydown="if(event.key==='Enter')login()" />
+    <button class="btn primary" onclick="login()">Connect</button>
+    <div id="login-err" class="sub" style="color:var(--red)"></div>
+  </div>
+</div>
+
+<div id="view-app" class="hidden">
+  <nav>
+    <button class="active" data-tab="targets" onclick="switchTab('targets')">Targets</button>
+    <button data-tab="sessions" onclick="switchTab('sessions')">Live Sessions &amp; Recordings</button>
+    <button data-tab="requests" onclick="switchTab('requests')">JIT Approvals</button>
+    <button data-tab="audit" onclick="switchTab('audit')">Tokens &amp; Audit</button>
+  </nav>
+  <main>
+    <section id="tab-targets">
+      <div class="card">
+        <h3>Register Zero-Trust Target</h3>
+        <div class="row">
+          <input id="t-name" placeholder="Name (e.g. prod-db)" />
+          <select id="t-proto"><option>tcp</option><option>ssh</option><option>postgres</option><option>redis</option><option>http</option></select>
+          <input id="t-addr" placeholder="Private Address (10.0.1.20:5432)" style="min-width:220px;" />
+          <input id="t-roles" placeholder="Allowed roles (admin,dba)" value="admin" />
+          <label class="sub"><input id="t-appr" type="checkbox" /> JIT Approval</label>
+          <button class="btn primary" onclick="addTarget()">Save Target</button>
+        </div>
+      </div>
+      <table>
+        <thead><tr><th>Target</th><th>Protocol</th><th>Private Address</th><th>Allowed Roles</th><th>JIT / Recording</th><th>Connect Command</th><th>Actions</th></tr></thead>
+        <tbody id="tbl-targets"></tbody>
+      </table>
+    </section>
+
+    <section id="tab-sessions" class="hidden">
+      <div id="rec-card" class="card hidden">
+        <div class="row" style="justify-content:space-between;margin-bottom:8px;">
+          <h3 id="rec-title" style="margin:0;">Session Recording</h3>
+          <button class="btn" onclick="document.getElementById('rec-card').classList.add('hidden')">Close</button>
+        </div>
+        <pre id="rec-body"></pre>
+      </div>
+      <table>
+        <thead><tr><th>Session ID</th><th>Subject</th><th>Target</th><th>Status</th><th>Traffic (In / Out)</th><th>Started</th><th>Actions</th></tr></thead>
+        <tbody id="tbl-sessions"></tbody>
+      </table>
+    </section>
+
+    <section id="tab-requests" class="hidden">
+      <table>
+        <thead><tr><th>Request ID</th><th>Subject</th><th>Target</th><th>Reason</th><th>Status</th><th>Reviewer</th><th>Actions</th></tr></thead>
+        <tbody id="tbl-requests"></tbody>
+      </table>
+    </section>
+
+    <section id="tab-audit" class="hidden">
+      <div class="card">
+        <h3>Mint Scoped Door Token</h3>
+        <div class="row">
+          <input id="tk-sub" placeholder="Subject (e.g. bob)" />
+          <input id="tk-roles" placeholder="Roles (dba,sre)" value="dba" />
+          <input id="tk-ttl" type="number" value="86400" style="width:120px;" />
+          <button class="btn primary" onclick="mintToken()">Mint Token</button>
+        </div>
+        <pre id="tk-out" class="hidden" style="margin-top:10px;"></pre>
+      </div>
+      <div class="row" style="justify-content:space-between;margin-bottom:10px;">
+        <h3 style="margin:0;font-size:14px;">SHA-256 Tamper-Evident Audit Chain</h3>
+        <button class="btn primary" onclick="verifyAudit()">Verify Audit Chain</button>
+      </div>
+      <div id="audit-banner" class="card hidden"></div>
+      <table>
+        <thead><tr><th>ID</th><th>Subject</th><th>Action</th><th>Target</th><th>Outcome</th><th>Detail</th><th>Entry Hash</th></tr></thead>
+        <tbody id="tbl-audit"></tbody>
+      </table>
+    </section>
+  </main>
+</div>
+
+<div id="toast" class="toast hidden"></div>
+
+<script>
+let token = sessionStorage.getItem("door_token") || "";
+function esc(s) { return String(s ?? "").replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c])); }
+function fmtTime(ts) { return ts ? new Date(ts * 1000).toLocaleString() : "—"; }
+function toast(m) { const el = document.getElementById("toast"); el.textContent = m; el.classList.remove("hidden"); clearTimeout(el._t); el._t = setTimeout(() => el.classList.add("hidden"), 3500); }
+async function api(method, path, body) {
+  const headers = {};
+  if (token) headers["Authorization"] = "Bearer " + token;
+  const opts = { method, headers };
+  if (body !== undefined) { headers["Content-Type"] = "application/json"; opts.body = JSON.stringify(body); }
+  const r = await fetch(path, opts);
+  const txt = await r.text();
+  let d = null; try { d = JSON.parse(txt); } catch (_) { d = { raw: txt }; }
+  if (!r.ok) throw new Error((d && d.error) || ("HTTP " + r.status));
+  return d;
+}
+async function login() {
+  token = document.getElementById("inp-token").value.trim();
+  if (!token) return;
+  try { await api("GET", "/v1/targets"); sessionStorage.setItem("door_token", token); enterApp(); }
+  catch (e) { document.getElementById("login-err").textContent = "Auth failed: " + e.message; }
+}
+function logout() {
+  sessionStorage.removeItem("door_token"); token = "";
+  document.getElementById("view-app").classList.add("hidden");
+  document.getElementById("view-login").classList.remove("hidden");
+  document.getElementById("btn-refresh").classList.add("hidden");
+  document.getElementById("btn-logout").classList.add("hidden");
+}
+function enterApp() {
+  document.getElementById("view-login").classList.add("hidden");
+  document.getElementById("view-app").classList.remove("hidden");
+  document.getElementById("btn-refresh").classList.remove("hidden");
+  document.getElementById("btn-logout").classList.remove("hidden");
+  document.getElementById("hdr-tunnel").classList.remove("hidden");
+  refreshAll();
+}
+function switchTab(name) {
+  for (const b of document.querySelectorAll("nav button")) b.classList.toggle("active", b.dataset.tab === name);
+  for (const s of document.querySelectorAll("main > section")) s.classList.toggle("hidden", s.id !== "tab-" + name);
+}
+async function addTarget() {
+  const body = {
+    name: document.getElementById("t-name").value.trim(),
+    protocol: document.getElementById("t-proto").value,
+    address: document.getElementById("t-addr").value.trim(),
+    allowed_roles: document.getElementById("t-roles").value.trim(),
+    require_approval: document.getElementById("t-appr").checked,
+    record_session: true,
+  };
+  if (!body.name || !body.address) { toast("Name and address required"); return; }
+  await api("POST", "/v1/targets", body);
+  toast(`Saved target '${body.name}'`);
+  refreshAll();
+}
+async function delTarget(name) {
+  if (!confirm(`Remove target '${name}'?`)) return;
+  await api("POST", "/v1/targets/delete", { name });
+  refreshAll();
+}
+async function killSession(id) {
+  await api("POST", `/v1/sessions/${encodeURIComponent(id)}/terminate`, {});
+  toast(`Terminated session ${id}`);
+  refreshAll();
+}
+async function viewRecording(id) {
+  const r = await api("GET", `/v1/sessions/${encodeURIComponent(id)}/recording`);
+  document.getElementById("rec-title").textContent = `Recording — ${id}`;
+  document.getElementById("rec-body").textContent = r.recording || "(empty recording)";
+  document.getElementById("rec-card").classList.remove("hidden");
+}
+async function decideReq(id, act) {
+  await api("POST", `/v1/requests/${encodeURIComponent(id)}/${act}`, {});
+  toast(`Request ${id}: ${act}d`);
+  refreshAll();
+}
+async function mintToken() {
+  const r = await api("POST", "/v1/tokens", {
+    subject: document.getElementById("tk-sub").value.trim() || "user",
+    roles: document.getElementById("tk-roles").value.trim() || "viewer",
+    ttl_secs: parseInt(document.getElementById("tk-ttl").value, 10) || 86400,
+  });
+  const pre = document.getElementById("tk-out");
+  pre.classList.remove("hidden");
+  pre.textContent = `Token (shown once): ${r.token}\nID: ${r.id} · Roles: ${r.roles}`;
+}
+async function verifyAudit() {
+  const b = document.getElementById("audit-banner");
+  b.classList.remove("hidden");
+  try {
+    const r = await api("GET", "/v1/audit/verify");
+    b.innerHTML = `<span class="badge ok">CHAIN INTACT</span> &nbsp; <b>${r.checked}</b> entries verified · head <span class="mono">${esc(r.head_hash)}</span>`;
+  } catch (e) { b.innerHTML = `<span class="badge err">TAMPER DETECTED</span> &nbsp; ${esc(e.message)}`; }
+}
+async function refreshAll() {
+  if (!token) return;
+  try {
+    const [h, tgts, sess, reqs, aud] = await Promise.all([
+      api("GET", "/v1/health"),
+      api("GET", "/v1/targets"),
+      api("GET", "/v1/sessions"),
+      api("GET", "/v1/requests"),
+      api("GET", "/v1/audit"),
+    ]);
+    document.getElementById("hdr-tunnel").textContent = `tunnel :${h.tunnel_port}`;
+    document.getElementById("tbl-targets").innerHTML = (tgts.targets || []).map(t => `<tr>
+      <td class="mono"><b>${esc(t.name)}</b></td>
+      <td><span class="badge">${esc(t.protocol)}</span></td>
+      <td class="mono">${esc(t.address)}</td>
+      <td class="mono">${esc(t.allowed_roles || '*')}</td>
+      <td>${t.require_approval ? '<span class="badge warn">JIT</span>' : '<span class="badge ok">direct</span>'} ${t.record_session ? '<span class="badge">rec</span>' : ''}</td>
+      <td class="mono">door connect ${esc(t.name)}</td>
+      <td><button class="btn danger" onclick="delTarget('${esc(t.name)}')">Remove</button></td>
+    </tr>`).join("") || `<tr><td colspan="7" class="sub">No targets registered.</td></tr>`;
+
+    document.getElementById("tbl-sessions").innerHTML = (sess.sessions || []).map(s => {
+      const cls = s.status === "active" ? "ok" : (s.status === "terminated" ? "err" : "warn");
+      return `<tr>
+        <td class="mono"><b>${esc(s.id)}</b></td>
+        <td class="mono">${esc(s.subject)}</td>
+        <td class="mono">${esc(s.target_name)}</td>
+        <td><span class="badge ${cls}">${esc(s.status)}</span></td>
+        <td class="mono">${s.bytes_in} B / ${s.bytes_out} B</td>
+        <td class="mono">${fmtTime(s.created_at)}</td>
+        <td class="row">
+          ${s.status === "active" || s.status === "authorized" ? `<button class="btn danger" onclick="killSession('${esc(s.id)}')">Kill</button>` : ''}
+          <button class="btn" onclick="viewRecording('${esc(s.id)}')">Recording</button>
+        </td>
+      </tr>`;
+    }).join("") || `<tr><td colspan="7" class="sub">No sessions yet.</td></tr>`;
+
+    document.getElementById("tbl-requests").innerHTML = (reqs.requests || []).map(r => `<tr>
+      <td class="mono">${esc(r.id)}</td>
+      <td class="mono">${esc(r.subject)}</td>
+      <td class="mono"><b>${esc(r.target_name)}</b></td>
+      <td>${esc(r.reason)}</td>
+      <td><span class="badge ${r.status === 'approved' ? 'ok' : (r.status === 'pending' ? 'warn' : 'err')}">${esc(r.status)}</span></td>
+      <td class="mono">${esc(r.reviewer || '—')}</td>
+      <td class="row">
+        ${r.status === 'pending' ? `<button class="btn success" onclick="decideReq('${esc(r.id)}','approve')">Approve</button><button class="btn danger" onclick="decideReq('${esc(r.id)}','deny')">Deny</button>` : ''}
+      </td>
+    </tr>`).join("") || `<tr><td colspan="7" class="sub">No JIT approval requests.</td></tr>`;
+
+    document.getElementById("tbl-audit").innerHTML = (aud.audit || []).map(a => `<tr>
+      <td class="mono">#${a.id}</td>
+      <td class="mono">${esc(a.subject)}</td>
+      <td class="mono">${esc(a.action)}</td>
+      <td class="mono">${esc(a.target)}</td>
+      <td><span class="badge ${a.outcome === 'ok' ? 'ok' : 'err'}">${esc(a.outcome)}</span></td>
+      <td>${esc(a.detail)}</td>
+      <td class="mono" style="color:var(--purple)">${esc((a.entry_hash || "").slice(0, 14))}…</td>
+    </tr>`).join("");
+  } catch (e) { toast("Refresh error: " + e.message); }
+}
+if (token) enterApp();
+</script>
+</body>
+</html>

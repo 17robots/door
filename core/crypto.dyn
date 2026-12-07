@@ -1,0 +1,221 @@
+// Pure-Dyn cryptography, `dial` Ed25519 access-certificate verification, and native HTTP client for door.
+
+use "core/bytes"
+use "core/crypto/ed25519"
+use "core/crypto/hmac"
+use "core/crypto/sha256"
+use "core/io"
+use "heap/container/array"
+use "heap/encoding/base64"
+use json "heap/encoding/json"
+use "heap/mem"
+use "heap/strings"
+use "std/crypto/random"
+use "std/net/http"
+use "std/time"
+
+pub fn now_unix_secs() i64 {
+  return time.realtime_now().seconds
+}
+
+pub fn trim_ascii(s: []const u8) []const u8 {
+  a: usize = 0
+  b := s.len
+  for a < b && (s[a] == ' ' || s[a] == '\t' || s[a] == '\n' || s[a] == '\r') { a += 1 }
+  for b > a && (s[b - 1] == ' ' || s[b - 1] == '\t' || s[b - 1] == '\n' || s[b - 1] == '\r') { b -= 1 }
+  return s[a..b]
+}
+
+pub fn find_byte(s: []const u8, needle: u8) usize {
+  for i in 0..s.len {
+    if s[i] == needle { return i }
+  }
+  return s.len
+}
+
+pub fn hex_encode(arena: *mem.Arena, data: []const u8) str {
+  digits := "0123456789abcdef"
+  out := mem.push_bytes(arena, data.len * 2)
+  for i in 0..data.len {
+    b := data[i]
+    out[i * 2] = digits[b >> 4]
+    out[i * 2 + 1] = digits[b & 0x0F]
+  }
+  return out
+}
+
+pub fn sha256_hex(arena: *mem.Arena, data: []const u8) str {
+  d: [32]u8
+  _ = sha256.sum(d[..], data)
+  return hex_encode(arena, d[..])
+}
+
+pub fn random_hex(arena: *mem.Arena, nbytes: usize) str {
+  buf := mem.push_bytes(arena, nbytes)
+  random.fill(buf) catch {}
+  return hex_encode(arena, buf)
+}
+
+pub fn generate_key32() [32]u8!io.IoErr {
+  k: [32]u8
+  random.fill(k[..]) catch { fail .InvalidInput }
+  return k
+}
+
+pub fn mint_door_token(arena: *mem.Arena, key: *const [32]u8, token_id: str, subject: str) str {
+  nonce := random_hex(arena, 12)
+  body := strings.format(arena, "drt1.{}.{}.{}", token_id, subject, nonce)
+  mac: [32]u8
+  _ = hmac.sha256(mac[..], key.*[..], body)
+  return strings.format(arena, "{}.{}", body, hex_encode(arena, mac[..16]))
+}
+
+pub struct VerifiedAccessCert {
+  ok: bool,
+  subject: str,
+  principal: str,
+  targets: []str,
+  expires_at: i64,
+  error: str,
+}
+
+// Verifies a `dial-access-cert-v1` Ed25519 certificate issued by `dial` (`POST /v1/pki/access-cert`)
+// against `ca_pub_b64` (base64-encoded 32-byte Ed25519 CA public key).
+pub fn verify_dial_access_cert(arena: *mem.Arena, cert_json: []const u8, ca_pub_b64: str, now_secs: i64) VerifiedAccessCert {
+  if ca_pub_b64.len == 0 {
+    return VerifiedAccessCert{ ok: false, error: "no dial CA public key configured" }
+  }
+  pub_bytes := base64.decode(arena, trim_ascii(ca_pub_b64)) catch {
+    return VerifiedAccessCert{ ok: false, error: "invalid base64 dial CA public key" }
+  }
+  if pub_bytes.len != 32 || !ed25519.valid_public_key(pub_bytes) {
+    return VerifiedAccessCert{ ok: false, error: "malformed Ed25519 dial CA public key" }
+  }
+  parsed := json.parse(arena, cert_json) catch {
+    return VerifiedAccessCert{ ok: false, error: "invalid access certificate JSON" }
+  }
+  payload_b64 := json.get<str>(parsed, "payload_b64") catch ""
+  sig_b64 := json.get<str>(parsed, "signature") catch ""
+  payload := base64.decode(arena, payload_b64) catch {
+    return VerifiedAccessCert{ ok: false, error: "invalid payload_b64" }
+  }
+  sig := base64.decode(arena, sig_b64) catch {
+    return VerifiedAccessCert{ ok: false, error: "invalid signature base64" }
+  }
+  if sig.len != 64 || !ed25519.verify(sig, payload, pub_bytes) {
+    return VerifiedAccessCert{ ok: false, error: "Ed25519 access certificate signature verification FAILED" }
+  }
+  pp := json.parse(arena, payload) catch {
+    return VerifiedAccessCert{ ok: false, error: "invalid access certificate payload JSON" }
+  }
+  ctype := json.get<str>(pp, "type") catch ""
+  if !bytes.equal(ctype, "dial-access-cert-v1") {
+    return VerifiedAccessCert{ ok: false, error: "unexpected certificate type" }
+  }
+  exp := json.get<i64>(pp, "exp") catch 0
+  if exp <= 0 || now_secs > exp {
+    return VerifiedAccessCert{ ok: false, error: "access certificate expired" }
+  }
+  subj := json.get<str>(pp, "subject") catch ""
+  princ := json.get<str>(pp, "principal") catch subj
+  tlist := array.make<str>(arena)
+  tarr := json.object_get(pp, "targets")
+  if json.is_array(tarr) {
+    ti := tarr.first
+    for ti != nil {
+      if json.is_string(ti) && ti.text.len > 0 { array.push(&tlist, ti.text) }
+      ti = ti.next
+    }
+  }
+  return VerifiedAccessCert{
+    ok: true,
+    subject: subj,
+    principal: princ,
+    targets: tlist.items,
+    expires_at: exp,
+  }
+}
+
+pub fn cert_allows_target(targets: []const str, target_name: str) bool {
+  if targets.len == 0 { return false }
+  for t in targets {
+    if bytes.equal(t, "*") || bytes.equal(t, target_name) { return true }
+  }
+  return false
+}
+
+// --- Native zero-curl HTTP client ---
+
+pub struct NativeHttpResp {
+  status: u16,
+  raw: []u8,
+  body: []u8,
+  ok: bool,
+}
+
+pub fn native_http_do(
+  arena: *mem.Arena,
+  method: str,
+  url: str,
+  headers: []const http.Header,
+  body: []const u8,
+  tls_verify: bool,
+  timeout_secs: i64,
+) NativeHttpResp!io.IoErr {
+  req_arena := mem.arena_alloc(0)
+  defer mem.arena_release(req_arena)
+
+  url_copy := strings.clone(req_arena, url)
+  method_copy := strings.clone(req_arena, method)
+  body_copy: []const u8 = ""
+  if body.len > 0 {
+    b := mem.push_bytes(req_arena, body.len)
+    for i in 0..body.len { b[i] = body[i] }
+    body_copy = b
+  }
+  hdrs := array.make<http.Header>(req_arena)
+  for h in headers {
+    array.push(&hdrs, http.Header{
+      name: strings.clone(req_arena, h.name),
+      value: strings.clone(req_arena, h.value),
+    })
+  }
+  t_ns := timeout_secs * time.Second
+  if t_ns <= 0 { t_ns = 30 * time.Second }
+  pool := http.ClientPool{ tls_insecure_skip_verify: !tls_verify, timeout_ns: t_ns }
+  defer http.pool_close(&pool)
+
+  resp := try http.client_fetch(arena, &pool, url_copy, method_copy, hdrs.items, body_copy, 5)
+  return NativeHttpResp{ status: resp.status, raw: resp.raw, body: resp.body, ok: resp.status >= 200 && resp.status < 300 }
+}
+
+pub fn door_api_request(arena: *mem.Arena, server_url: str, token: str, cert_b64: str, method: str, path: str, body: str) NativeHttpResp!io.IoErr {
+  base := trim_ascii(server_url)
+  for base.len > 0 && base[base.len - 1] == '/' { base = base[..base.len - 1] }
+  url := strings.format(arena, "{}{}", base, path)
+  hdrs := array.make<http.Header>(arena)
+  if token.len > 0 {
+    array.push(&hdrs, http.Header{ name: "Authorization", value: strings.format(arena, "Bearer {}", token) })
+  }
+  if cert_b64.len > 0 {
+    array.push(&hdrs, http.Header{ name: "X-Door-Cert", value: cert_b64 })
+  }
+  if body.len > 0 {
+    array.push(&hdrs, http.Header{ name: "Content-Type", value: "application/json" })
+  }
+  return try native_http_do(arena, method, url, hdrs.items, body, true, 30)
+}
+
+// Auto-fetches the Root CA Ed25519 public key from a live `dial` server (`GET /v1/pki/ca`).
+pub fn fetch_dial_ca_pubkey(arena: *mem.Arena, dial_addr: str) str {
+  base := trim_ascii(dial_addr)
+  if base.len == 0 { return "" }
+  for base.len > 0 && base[base.len - 1] == '/' { base = base[..base.len - 1] }
+  empty_h: [0]http.Header
+  empty_r := NativeHttpResp{}
+  resp := native_http_do(arena, "GET", strings.format(arena, "{}/v1/pki/ca", base), empty_h[..], "", true, 10) catch empty_r
+  if !resp.ok { return "" }
+  parsed := json.parse(arena, resp.body) catch nil
+  if parsed == nil { return "" }
+  return json.get<str>(parsed, "pub_key_b64") catch ""
+}

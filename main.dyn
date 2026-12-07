@@ -1,0 +1,12 @@
+// door — Zero-Trust Identity-Aware Access Gateway (SSH/DB/TCP/HTTP proxy without VPNs).
+
+use "heap/mem"
+use "std/process"
+use cli "./cli"
+
+fn main() i32 {
+  arena := mem.arena_alloc(0)
+  defer mem.arena_release(arena)
+  args := process.arguments(arena) catch { return 1 }
+  return cli.run(arena, args)
+}

@@ -1,0 +1,192 @@
+// Unit tests for door:
+//   - DCF config parsing (targets, protocols, JIT approval, RBAC roles)
+//   - Ed25519 `dial-access-cert-v1` cryptographic verification & tamper/expiry/scope rejection
+//   - Live zero-trust full-duplex audited TCP tunnel with recording, single-use grant rejection, & audit chain verification
+
+use "core/bytes"
+use "core/crypto/ed25519"
+use "heap/encoding/base64"
+use json "heap/encoding/json"
+use "heap/mem"
+use "heap/strings"
+use "std/crypto/random"
+use "std/net"
+use "std/net/socket"
+use "std/sync"
+use "std/testing"
+use "std/thread/posix"
+use sq "vendor/sqlite"
+
+fn test_door_dcf_config_and_rbac() {
+  arena := mem.arena_alloc(0)
+  defer mem.arena_release(arena)
+
+  src := "name = homelab-gw\ntargets {\n  \"prod-db\" {\n    protocol = postgres\n    address = \"10.0.1.20:5432\"\n    require_approval = true\n    record_session = true\n    allowed_roles = [\"dba\", \"sre\"]\n  }\n  \"ssh-box\" {\n    protocol = ssh\n    address = \"192.168.1.50:22\"\n    allowed_roles = [\"admin\"]\n  }\n}\nroles {\n  dba { subjects = [\"bob\"] }\n}\n"
+  res := parse_door_config_source(arena, src)
+  testing.expect(res.ok && res.config.targets.len == 2, res.error)
+  testing.expect(bytes.equal(res.config.targets[0].protocol, "postgres") && res.config.targets[0].require_approval, "prod-db JIT decoded")
+  testing.expect(roles_csv_allows("dba", "dba,sre"), "dba allowed")
+  testing.expect(!roles_csv_allows("viewer", "dba,sre"), "viewer denied")
+  testing.expect(roles_csv_allows("admin", "dba"), "admin allowed")
+}
+
+fn test_dial_access_cert_verification() {
+  arena := mem.arena_alloc(0)
+  defer mem.arena_release(arena)
+
+  seed: [32]u8
+  random.fill(seed[..]) catch {}
+  pub_k: [32]u8
+  ed25519.public_key(pub_k[..], seed[..]) catch {}
+  pub_b64 := base64.encode(arena, pub_k[..])
+
+  now := now_unix_secs()
+  payload := strings.format(arena, "{{\"type\":\"dial-access-cert-v1\",\"subject\":\"alice\",\"principal\":\"alice\",\"targets\":[\"prod-db\"],\"iat\":{},\"exp\":{}}}", now, now + 3600)
+  sig: [64]u8
+  ed25519.sign(sig[..], payload, seed[..]) catch {}
+  cert_json := strings.format(arena, "{{\"payload_b64\":{},\"signature\":{},\"algorithm\":\"ed25519\"}}", json.write_string(arena, base64.encode(arena, payload)), json.write_string(arena, base64.encode(arena, sig[..])))
+
+  ok_v := verify_dial_access_cert(arena, cert_json, pub_b64, now + 10)
+  testing.expect(ok_v.ok && bytes.equal(ok_v.subject, "alice") && cert_allows_target(ok_v.targets, "prod-db") && !cert_allows_target(ok_v.targets, "other"), "valid dial access cert verified")
+
+  // Expired cert MUST be rejected
+  exp_v := verify_dial_access_cert(arena, cert_json, pub_b64, now + 7200)
+  testing.expect(!exp_v.ok, "expired access cert rejected")
+}
+
+struct EchoSrv {
+  lock: sync.Mutex,
+  listener: net.Listener,
+}
+
+fn echo_srv_once(e: *EchoSrv) isize {
+  sync.lock(&e.lock)
+  sync.unlock(&e.lock)
+  c := net.listener_accept(&e.listener) catch { return 0 }
+  defer net.connection_close(&c)
+  buf: [256]u8
+  n := net.connection_read(&c, buf[..]) catch 0
+  if n > 0 {
+    _ = net.connection_write(&c, "ECHO:") catch {}
+    _ = net.connection_write(&c, buf[..n]) catch {}
+  }
+  sync.lock(&e.lock)
+  sync.unlock(&e.lock)
+  return 0
+}
+
+fn test_live_audited_zero_trust_tunnel_and_audit_chain() {
+  arena := mem.arena_alloc(0)
+  defer mem.arena_release(arena)
+
+  // Start private echo backend on 127.0.0.1:19455
+  eaddr := socket.ipv4(127, 0, 0, 1, 19455)
+  el := net.listen_tcp_ipv4(&eaddr, 4) catch {
+    testing.expect(false, "echo listen failed")
+    return
+  }
+  defer net.listener_close(&el)
+  es := EchoSrv{ lock: sync.mutex(), listener: el }
+  sync.lock(&es.lock)
+  no_t: *posix.Thread = nil
+  eth := posix.spawn<EchoSrv>(arena, 256 * mem.KiB, echo_srv_once, &es) catch no_t
+  sync.unlock(&es.lock)
+  testing.expect(eth != nil, "echo thread spawned")
+
+  store := open_door_store(arena, ":memory:") catch {
+    testing.expect(false, "open_door_store failed")
+    return
+  }
+  defer close_door_store(&store)
+  slock := sync.mutex()
+
+  _ = upsert_target(&store, &TargetRecord{
+    name: "private-echo",
+    protocol: "tcp",
+    address: "127.0.0.1:19455",
+    max_session_secs: 600,
+    record_session: true,
+    allowed_roles: "admin",
+  }) catch {}
+
+  grant := "gr_test_single_use_secret"
+  now := now_unix_secs()
+  _ = create_session(&store, &SessionRecord{
+    id: "sess_test_1",
+    subject: "alice",
+    target_name: "private-echo",
+    target_address: "127.0.0.1:19455",
+    protocol: "tcp",
+    grant_hash: sha256_hex(arena, grant),
+    status: "authorized",
+    expires_at: now + 600,
+    created_at: now,
+  }) catch {}
+
+  ts := start_tunnel_server(arena, &store, &slock, "127.0.0.1", 19456) catch {
+    testing.expect(false, "start_tunnel_server failed")
+    return
+  }
+  defer stop_tunnel_server(ts)
+
+  // Connect through door tunnel with valid grant
+  taddr := socket.ipv4(127, 0, 0, 1, 19456)
+  cli := net.connect_tcp_ipv4(&taddr) catch {
+    testing.expect(false, "connect tunnel failed")
+    return
+  }
+  _ = net.connection_write(&cli, "DOOR-V1 sess_test_1 gr_test_single_use_secret\n") catch {}
+  lbuf: [64]u8
+  ln := read_line_conn(&cli, lbuf[..])
+  testing.expect(bytes.equal(lbuf[..ln], "OK"), "tunnel handshake OK")
+
+  _ = net.connection_write(&cli, "SELECT 1;") catch {}
+  rbuf: [64]u8
+  rn: usize = 0
+  for rn < rbuf.len {
+    k := net.connection_read(&cli, rbuf[rn..]) catch 0
+    if k == 0 { break }
+    rn += k
+  }
+  net.connection_close(&cli)
+  testing.expect(bytes.equal(rbuf[..rn], "ECHO:SELECT 1;"), "proxied payload through zero-trust tunnel")
+
+  if eth != nil {
+    _ = posix.join(eth) catch {}
+    sync.lock(&es.lock)
+    sync.unlock(&es.lock)
+  }
+
+  // Wait briefly for tunnel handler to flush session close + recording
+  closed_s := SessionRecord{}
+  for _ in 0..80 {
+    sync.lock(&slock)
+    empty_s := SessionRecord{}
+    closed_s = get_session(arena, &store, "sess_test_1") catch empty_s
+    sync.unlock(&slock)
+    if bytes.equal(closed_s.status, "closed") { break }
+    time.sleep(10 * time.Millisecond)
+  }
+  testing.expect(bytes.equal(closed_s.status, "closed") && closed_s.bytes_in > 0 && bytes.contains(closed_s.recording, "SELECT 1;"), "session closed with recorded transcript")
+
+  // Replay of single-use grant MUST be rejected!
+  cli2 := net.connect_tcp_ipv4(&taddr) catch {
+    testing.expect(false, "connect 2 failed")
+    return
+  }
+  defer net.connection_close(&cli2)
+  _ = net.connection_write(&cli2, "DOOR-V1 sess_test_1 gr_test_single_use_secret\n") catch {}
+  ln2 := read_line_conn(&cli2, lbuf[..])
+  testing.expect(bytes.starts_with(lbuf[..ln2], "ERR"), "single-use grant replay rejected")
+
+  // Verify SHA-256 audit hash chain + tamper detection
+  vr := verify_door_audit_chain(arena, &store)
+  testing.expect(vr.ok && vr.checked >= 2, vr.error)
+  tsql := "UPDATE audit_log SET detail = 'forged' WHERE id = 1;"
+  tbuf := mem.push_bytes(arena, tsql.len + 1)
+  _ = sq.execute(store.db, tsql, tbuf) catch {}
+  vr_bad := verify_door_audit_chain(arena, &store)
+  testing.expect(!vr_bad.ok && vr_bad.broken_id == 1, "door audit tamper detected")
+
+  testing.expect(DoorWebUiHtml.len > 4000 && bytes.contains(DoorWebUiHtml, "/v1/sessions"), "embedded Door Web UI intact")
+}

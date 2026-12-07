@@ -1,0 +1,12 @@
+// Written by dyn get from dyn.dcf: the exact files of every dependency.
+// Commit it, and do not edit it; dyn get -u moves the pins.
+version = 1
+packages {
+  dcf {
+    git = "https://github.com/17robots/dcf"
+    rev = "v0.12.1"
+    dir = "dyn/dcf"
+    commit = "ee1f388490d88b8d08680be6dc01ac25d34218c9"
+    hash = "sha256:0a562c82fc9e25d9b65f90ee08479ddf2786fcfa4bc6ffdfbf5a6e354d3474a7"
+  }
+}

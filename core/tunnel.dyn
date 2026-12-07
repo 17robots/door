@@ -1,0 +1,429 @@
+// Zero-Trust Audited Full-Duplex TCP Tunnel Data Plane & Local Client Proxy for door.
+//
+// Wire handshake:
+//   Client -> Gateway:  "DOOR-V1 <session_id> <grant_token>\n"
+//   Gateway -> Client:  "OK\n"  (or "ERR <reason>\n")
+//   Followed by raw full-duplex TCP stream (SSH, PostgreSQL, Redis, HTTP, RDP, etc.)
+//   with live kill-switch revocation, byte metering, and bounded transcript recording.
+
+use "core/sync/atomic"
+use "core/bytes"
+use "core/io"
+use "core/parse"
+use "heap/container/array"
+use "heap/mem"
+use "heap/strings"
+use "std/console"
+use "std/net"
+use "std/net/socket"
+use "std/sync"
+use "std/thread/posix"
+use "std/time"
+
+pub struct ActiveTunnelSlot {
+  in_use: bool,
+  session_id: [64]u8,
+  session_id_len: usize,
+  client_fd: socket.Descriptor,
+  upstream_fd: socket.Descriptor,
+}
+
+pub struct TunnelServer {
+  own_arena: *mem.Arena,
+  store: *DoorStore,
+  store_lock: *sync.Mutex,
+  bind_addr: str,
+  port: u16,
+  listener: net.Listener,
+  running: atomic.AtomicU32,
+  active_conns: atomic.AtomicU32,
+  thread: *posix.Thread,
+  slots_lock: sync.Mutex,
+  slots: [64]ActiveTunnelSlot,
+}
+
+fn parse_host_port(addr: str) struct_hp {
+  col := addr.len
+  i := addr.len
+  for i > 0 {
+    i -= 1
+    if addr[i] == ':' {
+      col = i
+      break
+    }
+  }
+  if col >= addr.len { return struct_hp{ host: addr, port: 0 } }
+  p := parse.value<u16>(addr[col + 1..]) catch 0
+  return struct_hp{ host: addr[..col], port: p }
+}
+
+struct struct_hp {
+  host: str,
+  port: u16,
+}
+
+fn connect_host_port_v4(arena: *mem.Arena, addr: str) net.Connection!io.IoErr {
+  hp := parse_host_port(addr)
+  if hp.port == 0 { fail .InvalidInput }
+  host := hp.host
+  if bytes.equal(host, "localhost") { host = "127.0.0.1" }
+  sa := socket.parse_ipv4(strings.format(arena, "{}:{}", host, hp.port)) catch { fail .InvalidInput }
+  return try net.connect_tcp_ipv4(&sa)
+}
+
+fn read_line_conn(conn: *net.Connection, buf: []u8) usize {
+  n: usize = 0
+  one: [1]u8
+  for n < buf.len {
+    got := net.connection_read(conn, one[..]) catch { break }
+    if got == 0 { break }
+    if one[0] == '\n' { break }
+    if one[0] != '\r' {
+      buf[n] = one[0]
+      n += 1
+    }
+  }
+  return n
+}
+
+fn sanitize_transcript_append(dst: []u8, dst_len: *usize, chunk: []const u8) {
+  for b in chunk {
+    if dst_len.* >= dst.len { break }
+    if (b >= 32 && b <= 126) || b == '\n' || b == '\t' {
+      dst[dst_len.*] = b
+      dst_len.* += 1
+    }
+  }
+}
+
+struct TunnelPipe {
+  lock: sync.Mutex,
+  src: net.Connection,
+  dst: net.Connection,
+  bytes_moved: i64,
+  record: bool,
+  rec_buf: []u8,
+  rec_len: usize,
+}
+
+fn tunnel_pipe_loop(p: *TunnelPipe) isize {
+  sync.lock(&p.lock)
+  sync.unlock(&p.lock)
+  buf: [8192]u8
+  for {
+    n := net.connection_read(&p.src, buf[..]) catch { break }
+    if n == 0 { break }
+    net.connection_write(&p.dst, buf[..n]) catch { break }
+    p.bytes_moved += #cast(i64, n)
+    if p.record && p.rec_len < p.rec_buf.len {
+      sanitize_transcript_append(p.rec_buf, &p.rec_len, buf[..n])
+    }
+  }
+  _ = socket.shutdown(p.dst.descriptor, socket.ShutdownWrite) catch {}
+  sync.lock(&p.lock)
+  sync.unlock(&p.lock)
+  return 0
+}
+
+struct TunnelConnCtx {
+  arena: *mem.Arena,
+  ts: *TunnelServer,
+  client: net.Connection,
+  ready_lock: sync.Mutex,
+}
+
+fn tunnel_register_active(ts: *TunnelServer, sid: str, cfd: socket.Descriptor, ufd: socket.Descriptor) isize {
+  sync.lock(&ts.slots_lock)
+  defer sync.unlock(&ts.slots_lock)
+  for i in 0..ts.slots.len {
+    if !ts.slots[i].in_use {
+      ts.slots[i].in_use = true
+      clen := sid.len
+      if clen > 64 { clen = 64 }
+      for k in 0..clen { ts.slots[i].session_id[k] = sid[k] }
+      ts.slots[i].session_id_len = clen
+      ts.slots[i].client_fd = cfd
+      ts.slots[i].upstream_fd = ufd
+      return #cast(isize, i)
+    }
+  }
+  return -1
+}
+
+fn tunnel_unregister_active(ts: *TunnelServer, slot: isize) {
+  if slot < 0 { return }
+  sync.lock(&ts.slots_lock)
+  idx := #cast(usize, slot)
+  if idx < ts.slots.len { ts.slots[idx].in_use = false }
+  sync.unlock(&ts.slots_lock)
+}
+
+// Immediately tears down an active zero-trust tunnel session by shutting down both sockets (live kill-switch!).
+pub fn tunnel_kill_session(ts: *TunnelServer, sid: str) bool {
+  if ts == nil { return false }
+  killed := false
+  sync.lock(&ts.slots_lock)
+  for i in 0..ts.slots.len {
+    if !ts.slots[i].in_use { continue }
+    cur := ts.slots[i].session_id[..ts.slots[i].session_id_len]
+    if bytes.equal(cur, sid) {
+      _ = socket.shutdown(ts.slots[i].client_fd, socket.ShutdownBoth) catch {}
+      _ = socket.shutdown(ts.slots[i].upstream_fd, socket.ShutdownBoth) catch {}
+      killed = true
+    }
+  }
+  sync.unlock(&ts.slots_lock)
+  return killed
+}
+
+fn tunnel_handle_conn(ctx: *TunnelConnCtx) isize {
+  sync.lock(&ctx.ready_lock)
+  sync.unlock(&ctx.ready_lock)
+  arena := ctx.arena
+  ts := ctx.ts
+  client := ctx.client
+  mem.arena_transfer(arena)
+  defer {
+    net.connection_close(&client)
+    sync.lock(&ts.slots_lock)
+    mem.arena_release(arena)
+    sync.unlock(&ts.slots_lock)
+    _ = atomic.fetch_sub_u32(&ts.active_conns, 1, atomic.SeqCst)
+  }
+
+  // 1. Read handshake line: "DOOR-V1 <session_id> <grant_token>\n"
+  line_buf: [512]u8
+  n := read_line_conn(&client, line_buf[..])
+  line := trim_ascii(line_buf[..n])
+  if !bytes.starts_with(line, "DOOR-V1 ") {
+    _ = net.connection_write(&client, "ERR invalid handshake\n") catch {}
+    return 0
+  }
+  rest := trim_ascii(line[8..])
+  sp := find_byte(rest, ' ')
+  if sp == 0 || sp + 1 >= rest.len {
+    _ = net.connection_write(&client, "ERR missing session_id or grant\n") catch {}
+    return 0
+  }
+  sid := rest[..sp]
+  grant := trim_ascii(rest[sp + 1..])
+  ghash := sha256_hex(arena, grant)
+
+  // 2. Verify session grant, status, and expiration under store_lock
+  sync.lock(ts.store_lock)
+  empty_s := SessionRecord{}
+  sess := get_session(arena, ts.store, sid) catch empty_s
+  if sess.id.len == 0 || !bytes.equal(sess.grant_hash, ghash) {
+    sync.unlock(ts.store_lock)
+    _ = net.connection_write(&client, "ERR unauthorized session grant\n") catch {}
+    return 0
+  }
+  if !bytes.equal(sess.status, "authorized") {
+    sync.unlock(ts.store_lock)
+    _ = net.connection_write(&client, "ERR session already used or revoked\n") catch {}
+    return 0
+  }
+  if now_unix_secs() > sess.expires_at {
+    _ = update_session_state(ts.store, sid, "expired", 0, 0, "", now_unix_secs()) catch {}
+    sync.unlock(ts.store_lock)
+    _ = net.connection_write(&client, "ERR session grant expired\n") catch {}
+    return 0
+  }
+  empty_t := TargetRecord{}
+  tgt := get_target(arena, ts.store, sess.target_name) catch empty_t
+  record_on := tgt.record_session
+  _ = update_session_state(ts.store, sid, "active", 0, 0, "", 0) catch {}
+  _ = record_door_audit(ts.store, sess.subject, "session_connect", sess.target_name, "ok", strings.format(arena, "sid={}", sid)) catch {}
+  sync.unlock(ts.store_lock)
+
+  // 3. Connect to private backend target
+  upstream := connect_host_port_v4(arena, sess.target_address) catch {
+    sync.lock(ts.store_lock)
+    _ = update_session_state(ts.store, sid, "failed", 0, 0, "", now_unix_secs()) catch {}
+    sync.unlock(ts.store_lock)
+    _ = net.connection_write(&client, "ERR backend target unreachable\n") catch {}
+    return 0
+  }
+  defer net.connection_close(&upstream)
+
+  net.connection_write(&client, "OK\n") catch { return 0 }
+
+  slot := tunnel_register_active(ts, sid, #cast(socket.Descriptor, client.descriptor), #cast(socket.Descriptor, upstream.descriptor))
+  defer tunnel_unregister_active(ts, slot)
+
+  // 4. Full-duplex audited TCP streaming with bounded transcript capture
+  rec_in := mem.push_bytes(arena, 8192)
+  rec_out := mem.push_bytes(arena, 8192)
+  p_in := TunnelPipe{ lock: sync.mutex(), src: client, dst: upstream, record: record_on, rec_buf: rec_in }
+  p_out := TunnelPipe{ lock: sync.mutex(), src: upstream, dst: client, record: record_on, rec_buf: rec_out }
+
+  sync.lock(&p_in.lock)
+  no_t: *posix.Thread = nil
+  th := posix.spawn<TunnelPipe>(arena, 256 * mem.KiB, tunnel_pipe_loop, &p_in) catch no_t
+  sync.unlock(&p_in.lock)
+  _ = tunnel_pipe_loop(&p_out)
+  _ = socket.shutdown(client.descriptor, socket.ShutdownBoth) catch {}
+  _ = socket.shutdown(upstream.descriptor, socket.ShutdownBoth) catch {}
+  if th != nil {
+    _ = posix.join(th) catch {}
+    sync.lock(&p_in.lock)
+    sync.unlock(&p_in.lock)
+  }
+
+  rec_str: str = ""
+  if record_on && (p_in.rec_len > 0 || p_out.rec_len > 0) {
+    rec_str = strings.format(arena, "--- CLIENT -> TARGET ---\n{}\n--- TARGET -> CLIENT ---\n{}", p_in.rec_buf[..p_in.rec_len], p_out.rec_buf[..p_out.rec_len])
+  }
+
+  sync.lock(ts.store_lock)
+  cur_s := get_session(arena, ts.store, sid) catch empty_s
+  final_st: str = "closed"
+  if bytes.equal(cur_s.status, "terminated") { final_st = "terminated" }
+  _ = update_session_state(ts.store, sid, final_st, p_in.bytes_moved, p_out.bytes_moved, rec_str, now_unix_secs()) catch {}
+  _ = record_door_audit(ts.store, sess.subject, "session_close", sess.target_name, "ok", strings.format(arena, "sid={} in={} out={} status={}", sid, p_in.bytes_moved, p_out.bytes_moved, final_st)) catch {}
+  sync.unlock(ts.store_lock)
+  return 0
+}
+
+fn tunnel_accept_loop(ts: *TunnelServer) isize {
+  sync.lock(&ts.slots_lock)
+  sync.unlock(&ts.slots_lock)
+  for atomic.load_u32(&ts.running, atomic.SeqCst) != 0 {
+    client := net.listener_accept(&ts.listener) catch {
+      if atomic.load_u32(&ts.running, atomic.SeqCst) == 0 { break }
+      continue
+    }
+    if atomic.load_u32(&ts.running, atomic.SeqCst) == 0 {
+      net.connection_close(&client)
+      break
+    }
+    sync.lock(&ts.slots_lock)
+    c_arena := mem.arena_alloc(0)
+    sync.unlock(&ts.slots_lock)
+    ctx := mem.push<TunnelConnCtx>(c_arena)
+    ctx.arena = c_arena
+    ctx.ts = ts
+    ctx.client = client
+    ctx.ready_lock = sync.mutex()
+    sync.lock(&ctx.ready_lock)
+    _ = atomic.fetch_add_u32(&ts.active_conns, 1, atomic.SeqCst)
+    no_t: *posix.Thread = nil
+    t := posix.spawn<TunnelConnCtx>(c_arena, 256 * mem.KiB, tunnel_handle_conn, ctx) catch no_t
+    if t != nil {
+      sync.unlock(&ctx.ready_lock)
+    } else {
+      _ = atomic.fetch_sub_u32(&ts.active_conns, 1, atomic.SeqCst)
+      sync.unlock(&ctx.ready_lock)
+      net.connection_close(&client)
+      sync.lock(&ts.slots_lock)
+      mem.arena_release(c_arena)
+      sync.unlock(&ts.slots_lock)
+    }
+  }
+  return 0
+}
+
+pub fn start_tunnel_server(
+  _caller_arena: *mem.Arena,
+  store: *DoorStore,
+  store_lock: *sync.Mutex,
+  bind_addr: str,
+  port: u16,
+) *TunnelServer!io.IoErr {
+  addr := socket.ipv4(127, 0, 0, 1, port)
+  if bytes.equal(bind_addr, "0.0.0.0") { addr = socket.ipv4(0, 0, 0, 0, port) }
+  listener := try net.listen_tcp_ipv4(&addr, 64)
+  own := mem.arena_alloc(0)
+  ts := mem.push<TunnelServer>(own)
+  ts.own_arena = own
+  ts.store = store
+  ts.store_lock = store_lock
+  ts.bind_addr = strings.clone(own, bind_addr)
+  ts.port = port
+  ts.listener = listener
+  ts.slots_lock = sync.mutex()
+  atomic.store_u32(&ts.running, 1, atomic.SeqCst)
+  atomic.store_u32(&ts.active_conns, 0, atomic.SeqCst)
+  sync.lock(&ts.slots_lock)
+  no_t: *posix.Thread = nil
+  ts.thread = posix.spawn<TunnelServer>(own, 256 * mem.KiB, tunnel_accept_loop, ts) catch no_t
+  sync.unlock(&ts.slots_lock)
+  if ts.thread == nil {
+    net.listener_close(&listener)
+    mem.arena_release(own)
+    fail .InvalidInput
+  }
+  return ts
+}
+
+pub fn stop_tunnel_server(ts: *TunnelServer) {
+  if ts == nil { return }
+  atomic.store_u32(&ts.running, 0, atomic.SeqCst)
+  // Shut down any active tunnel sockets so handlers unblock immediately.
+  sync.lock(&ts.slots_lock)
+  for i in 0..ts.slots.len {
+    if ts.slots[i].in_use {
+      _ = socket.shutdown(ts.slots[i].client_fd, socket.ShutdownBoth) catch {}
+      _ = socket.shutdown(ts.slots[i].upstream_fd, socket.ShutdownBoth) catch {}
+    }
+  }
+  sync.unlock(&ts.slots_lock)
+  waddr := socket.ipv4(127, 0, 0, 1, ts.port)
+  empty_c := net.Connection{}
+  w := net.connect_tcp_ipv4(&waddr) catch empty_c
+  if w.descriptor > 0 { net.connection_close(&w) }
+  if ts.thread != nil { _ = posix.join(ts.thread) catch {} }
+  for _ in 0..200 {
+    if atomic.load_u32(&ts.active_conns, atomic.SeqCst) == 0 { break }
+    time.sleep(10 * time.Millisecond)
+  }
+  net.listener_close(&ts.listener)
+  own := ts.own_arena
+  if own != nil { mem.arena_release(own) }
+}
+
+// --- Client-Side Local TCP Tunnel Forwarder (`door connect`) ---
+
+pub fn run_local_tunnel_once(
+  arena: *mem.Arena,
+  local_port: u16,
+  tunnel_addr: str,
+  session_id: str,
+  grant_token: str,
+) !io.IoErr {
+  laddr := socket.ipv4(127, 0, 0, 1, local_port)
+  listener := try net.listen_tcp_ipv4(&laddr, 8)
+  defer net.listener_close(&listener)
+  console.println("door tunnel ready on 127.0.0.1:{} (session={}) — waiting for client connection...", local_port, session_id)
+
+  local_conn := try net.listener_accept(&listener)
+  defer net.connection_close(&local_conn)
+
+  gw_conn := try connect_host_port_v4(arena, tunnel_addr)
+  defer net.connection_close(&gw_conn)
+
+  hs := strings.format(arena, "DOOR-V1 {} {}\n", session_id, grant_token)
+  try net.connection_write(&gw_conn, hs)
+  rbuf: [256]u8
+  rn := read_line_conn(&gw_conn, rbuf[..])
+  resp := trim_ascii(rbuf[..rn])
+  if !bytes.equal(resp, "OK") {
+    console.eprintln("door tunnel rejected by gateway: {}", resp)
+    fail .PermissionDenied
+  }
+
+  p1 := TunnelPipe{ lock: sync.mutex(), src: local_conn, dst: gw_conn }
+  p2 := TunnelPipe{ lock: sync.mutex(), src: gw_conn, dst: local_conn }
+  sync.lock(&p1.lock)
+  no_t: *posix.Thread = nil
+  th := posix.spawn<TunnelPipe>(arena, 256 * mem.KiB, tunnel_pipe_loop, &p1) catch no_t
+  sync.unlock(&p1.lock)
+  _ = tunnel_pipe_loop(&p2)
+  _ = socket.shutdown(local_conn.descriptor, socket.ShutdownBoth) catch {}
+  _ = socket.shutdown(gw_conn.descriptor, socket.ShutdownBoth) catch {}
+  if th != nil {
+    _ = posix.join(th) catch {}
+    sync.lock(&p1.lock)
+    sync.unlock(&p1.lock)
+  }
+}

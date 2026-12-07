@@ -1,0 +1,154 @@
+// DCF configuration loader for door (`door.dcf`): targets, protocols, JIT approval rules, and RBAC roles.
+
+use "core/bytes"
+use "heap/container/array"
+use "heap/mem"
+use "heap/strings"
+use "std/fs"
+use dcf "../deps/dcf"
+
+pub struct TargetSpec {
+  name: str,
+  protocol: str,
+  address: str,
+  description: str,
+  max_session_secs: i64,
+  require_approval: bool,
+  record_session: bool,
+  allowed_roles: []str,
+}
+
+pub struct RoleSpec {
+  name: str,
+  subjects: []str,
+}
+
+pub struct DoorConfigSpec {
+  name: str,
+  targets: []TargetSpec,
+  roles: []RoleSpec,
+}
+
+pub struct DoorLoadResult {
+  config: DoorConfigSpec,
+  ok: bool,
+  error: str,
+}
+
+fn dcf_str(v: *const dcf.Value, fallback: str) str {
+  if !dcf.is_missing(v) && dcf.kind(v) == .String { return v.text }
+  return fallback
+}
+
+fn dcf_bool(v: *const dcf.Value, fallback: bool) bool {
+  if !dcf.is_missing(v) && dcf.kind(v) == .Bool { return v.boolean }
+  return fallback
+}
+
+fn dcf_i64(v: *const dcf.Value, fallback: i64) i64 {
+  if !dcf.is_missing(v) && dcf.kind(v) == .Integer && !v.negative { return #cast(i64, v.magnitude) }
+  return fallback
+}
+
+fn dcf_str_list(arena: *mem.Arena, v: *const dcf.Value) []str {
+  out := array.make<str>(arena)
+  if dcf.is_missing(v) { return out.items }
+  if dcf.kind(v) == .String && v.text.len > 0 {
+    array.push(&out, v.text)
+    return out.items
+  }
+  if dcf.kind(v) == .List {
+    c := v.first
+    for c != nil {
+      if dcf.kind(c) == .String && c.text.len > 0 { array.push(&out, c.text) }
+      c = c.next
+    }
+  }
+  return out.items
+}
+
+pub fn parse_door_config_source(arena: *mem.Arena, src: []const u8) DoorLoadResult {
+  problem: dcf.Problem
+  root := dcf.parse_tree(arena, src, &problem) catch {
+    return DoorLoadResult{ ok: false, error: dcf.describe(arena, &problem) }
+  }
+  if dcf.kind(root) != .Table {
+    return DoorLoadResult{ ok: false, error: "door config root must be a table" }
+  }
+  cfg := DoorConfigSpec{
+    name: dcf_str(dcf.get(root, "name"), "door-gateway"),
+  }
+
+  tlist := array.make<TargetSpec>(arena)
+  tnode := dcf.get(root, "targets")
+  if !dcf.is_missing(tnode) && dcf.kind(tnode) == .Table {
+    it := tnode.first
+    for it != nil {
+      if dcf.kind(it) == .Table && it.key.len > 0 {
+        addr := dcf_str(dcf.get(it, "address"), "")
+        if addr.len == 0 {
+          return DoorLoadResult{ ok: false, error: strings.format(arena, "target '{}' missing 'address'", it.key) }
+        }
+        array.push(&tlist, TargetSpec{
+          name: it.key,
+          protocol: dcf_str(dcf.get(it, "protocol"), "tcp"),
+          address: addr,
+          description: dcf_str(dcf.get(it, "description"), ""),
+          max_session_secs: dcf_i64(dcf.get(it, "max_session_secs"), 3600),
+          require_approval: dcf_bool(dcf.get(it, "require_approval"), false),
+          record_session: dcf_bool(dcf.get(it, "record_session"), true),
+          allowed_roles: dcf_str_list(arena, dcf.get(it, "allowed_roles")),
+        })
+      }
+      it = it.next
+    }
+  }
+  cfg.targets = tlist.items
+
+  rlist := array.make<RoleSpec>(arena)
+  rnode := dcf.get(root, "roles")
+  if !dcf.is_missing(rnode) && dcf.kind(rnode) == .Table {
+    it := rnode.first
+    for it != nil {
+      if dcf.kind(it) == .Table && it.key.len > 0 {
+        array.push(&rlist, RoleSpec{
+          name: it.key,
+          subjects: dcf_str_list(arena, dcf.get(it, "subjects")),
+        })
+      }
+      it = it.next
+    }
+  }
+  cfg.roles = rlist.items
+  return DoorLoadResult{ config: cfg, ok: true }
+}
+
+pub fn load_door_config_file(arena: *mem.Arena, path: str) DoorLoadResult {
+  raw := fs.read_all(arena, path, 4 * mem.MiB) catch {
+    return DoorLoadResult{ ok: false, error: strings.format(arena, "cannot read door config '{}'", path) }
+  }
+  return parse_door_config_source(arena, raw)
+}
+
+pub fn roles_csv_allows(user_roles_csv: str, target_allowed_csv: str) bool {
+  if target_allowed_csv.len == 0 { return true }
+  // Admin role always allowed
+  upos: usize = 0
+  for upos < user_roles_csv.len {
+    uc := upos
+    for uc < user_roles_csv.len && user_roles_csv[uc] != ',' { uc += 1 }
+    ur := trim_ascii(user_roles_csv[upos..uc])
+    upos = uc + 1
+    if ur.len == 0 { continue }
+    if bytes.equal(ur, "admin") || bytes.equal(ur, "*") { return true }
+    tpos: usize = 0
+    for tpos < target_allowed_csv.len {
+      tc := tpos
+      for tc < target_allowed_csv.len && target_allowed_csv[tc] != ',' { tc += 1 }
+      tr := trim_ascii(target_allowed_csv[tpos..tc])
+      tpos = tc + 1
+      if bytes.equal(tr, "*") || bytes.equal(ur, tr) { return true }
+    }
+  }
+  return false
+}
