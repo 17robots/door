@@ -18,6 +18,8 @@ door sessions list|kill|recording <id>
 door requests list|approve|deny <id>
 door token    create|list
 door audit    [--verify]
+door validate <door.dcf>
+door schemas  [install]
 ```
 
 ## Key HTTP Endpoints

@@ -4,9 +4,10 @@ Door enforces strict least-privilege access using declarative `.dcf` target mani
 
 ## Declarative `door.dcf` Configuration
 
-Pass `--config door.dcf` to `door server` to declare all private targets, protocols, session caps, recording, and JIT requirements in code:
+Install the typed DCF schema once for `dcf lsp` autocomplete & hover docs (`door schemas install`), then pass `--config door.dcf` to `door server`:
 
 ```dcf
+//@schema $door/config
 name = "homelab-gateway"
 
 targets {

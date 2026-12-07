@@ -1,0 +1,33 @@
+// Declarative configuration schema for `door` (`door.dcf`).
+// Usage: add `//@schema $door/config` on line 1 of your `door.dcf` file.
+
+type DoorTarget = {
+  /// Target transport protocol (ssh, postgres, redis, http, or tcp).
+  protocol: ssh | postgres | redis | http | tcp = tcp
+  /// Private backend host:port reachable from the Door gateway (e.g. "10.20.0.21:5432").
+  address: string min 3
+  /// Optional human-readable description shown in the Web Console and CLI.
+  description?: string
+  /// Maximum duration of a single authorized session in seconds (default: 3600).
+  max_session_secs: u32 = 3600 min 30 max 86400
+  /// Require peer Just-in-Time (JIT) break-glass approval before opening a tunnel (default: false).
+  require_approval: bool = false
+  /// Capture bounded printable session transcripts and byte metrics (default: false).
+  record_session: bool = false
+  /// Roles permitted to connect to this target (e.g. ["dba", "admin"]).
+  allowed_roles?: [string min 1] | string min 1
+}
+
+type DoorRole = {
+  /// Subject usernames bound to this RBAC role (e.g. ["root", "matt"]).
+  subjects: [string min 1] | string min 1
+}
+
+/// Gateway instance name shown in logs, health checks, and the Web Console.
+name: string = "door-gateway" min 1 max 128
+
+/// Zero-trust private backend targets keyed by target name (quote hyphenated names like `"nas-1"`).
+targets?: map { DoorTarget }
+
+/// Optional RBAC role-to-subject bindings.
+roles?: map { DoorRole }

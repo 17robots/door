@@ -1,0 +1,3 @@
+// Embedded DCF schema sources for `door schemas install`.
+
+pub const ConfigSchemaSrc: []const u8 = #load("config.schema.dcf")
