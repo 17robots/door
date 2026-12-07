@@ -1,0 +1,272 @@
+// Page frame and Home Page for the Door documentation site.
+
+use "core/bytes"
+use "heap/strings"
+
+const Tagline: []const u8 = "DCF-native Zero-Trust Identity-Aware Access Gateway for SSH, PostgreSQL, Redis, HTTP & TCP — Ed25519 Dial certs, JIT approvals, live kill-switch, and audited session recordings."
+
+const Logo: []const u8 = "<svg class=\"logo\" viewBox=\"0 0 32 32\" aria-hidden=\"true\"><rect width=\"32\" height=\"32\" rx=\"6\"/><path d=\"M10 25V8a2 2 0 0 1 2-2h8a2 2 0 0 1 2 2v17M7 25h18\"/><circle cx=\"18.5\" cy=\"16\" r=\"1.4\"/></svg>"
+
+const MenuIcon: []const u8 = "<svg viewBox=\"0 0 24 24\" aria-hidden=\"true\"><path d=\"M4 7h16M4 12h16M4 17h16\"/></svg>"
+
+const SearchIcon: []const u8 = "<svg class=\"sicon\" viewBox=\"0 0 24 24\" aria-hidden=\"true\"><circle cx=\"11\" cy=\"11\" r=\"7\"/><path d=\"M20 20l-3.5-3.5\"/></svg>"
+
+const ThemeIcon: []const u8 = "<svg viewBox=\"0 0 24 24\" aria-hidden=\"true\"><circle cx=\"12\" cy=\"12\" r=\"9\"/><path d=\"M12 3v18\"/><path d=\"M12 7.5l4.5 4.5-4.5 4.5\"/></svg>"
+
+const ThemeScript: []const u8 = "<script>try{var t=localStorage.getItem(\"dcf-theme\");if(t)document.documentElement.dataset.theme=t;if(localStorage.getItem(\"dcf-side\")===\"1\")document.documentElement.classList.add(\"side-collapsed\")}catch(e){}</script>"
+
+const HeroDoorSample: []const u8 = "// Declarative Zero-Trust targets & JIT break-glass policy (door.dcf)\nname = \"homelab-gateway\"\n\ntargets {\n  \"trackr-db\" {\n    protocol = \"postgres\"\n    address = \"10.20.0.21:5432\"\n    max_session_secs = 1800\n    require_approval = true\n    record_session = true\n    allowed_roles = [\"dba\", \"admin\"]\n  }\n  \"nas-1\" {\n    protocol = \"ssh\"\n    address = \"10.20.0.40:22\"\n    require_approval = true\n    record_session = true\n    allowed_roles = [\"admin\"]\n  }\n}\n"
+
+const HeroCertSample: []const u8 = "// Short-lived Ed25519 access cert minted by Dial — zero static SSH keys!\n// $ door server --dial-addr http://10.20.0.10:8200 --config door.dcf\n// $ door connect trackr-db --listen-port 15432 --cert alice.cert.json\n\n{\n  type = \"dial-access-cert-v1\"\n  subject = \"alice\"\n  targets = [\"trackr-db\"]\n  ttl_secs = 300\n}\n"
+
+fn section_tab(o: *Out, prefix: []const u8, target: []const u8, label: []const u8, active: bool) {
+  raw(o, "<a href=\"")
+  text(o, prefix)
+  text(o, target)
+  raw(o, "\"")
+  if active { raw(o, " class=\"active\" aria-current=\"true\"") }
+  raw(o, ">")
+  text(o, label)
+  raw(o, "</a>")
+}
+
+fn head(o: *Out, prefix: []const u8, title: []const u8, description: []const u8) {
+  raw(o, "<!doctype html>\n<html lang=\"en\" data-root=\"")
+  text(o, prefix)
+  raw(o, "\">\n<head>\n<meta charset=\"utf-8\">\n<meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">\n<title>")
+  text(o, title)
+  raw(o, "</title>\n<meta name=\"description\" content=\"")
+  text(o, description)
+  raw(o, "\">\n<meta name=\"color-scheme\" content=\"light dark\">\n<link rel=\"stylesheet\" href=\"")
+  text(o, prefix)
+  raw(o, "site.css\">\n<link rel=\"icon\" href=\"")
+  text(o, prefix)
+  raw(o, "favicon.svg\" type=\"image/svg+xml\">\n")
+  raw(o, ThemeScript)
+  raw(o, "\n<script src=\"")
+  text(o, prefix)
+  raw(o, "site.js\" defer></script>\n</head>\n")
+}
+
+fn top_bar(o: *Out, prefix: []const u8, active_section: []const u8, has_sidebar: bool) {
+  raw(o, "<a class=\"skip\" href=\"#dcf-content\">Skip to content</a>\n<header class=\"top\">\n<div class=\"top-inner\">\n")
+  if has_sidebar {
+    raw(o, "<button class=\"icon menu\" type=\"button\" title=\"Toggle sidebar\" aria-label=\"Toggle navigation sidebar\" aria-controls=\"dcf-sidebar\" aria-expanded=\"true\">")
+    raw(o, MenuIcon)
+    raw(o, "</button>\n")
+  }
+  raw(o, "<a class=\"brand\" href=\"")
+  text(o, prefix)
+  raw(o, "index.html\">")
+  raw(o, Logo)
+  raw(o, "<span>Door</span></a>\n<nav class=\"sections\" aria-label=\"Sections\">")
+  section_tab(o, prefix, "docs/getting-started.html#install", "Install", false)
+  section_tab(o, prefix, "docs/getting-started.html", "Guide", bytes.equal(active_section, "guide"))
+  section_tab(o, prefix, "docs/jit-and-auditing.html", "JIT & Audit", false)
+  section_tab(o, prefix, "docs/cli.html", "Reference", bytes.equal(active_section, "reference"))
+  raw(o, "</nav>\n<div class=\"search\" role=\"search\">")
+  raw(o, SearchIcon)
+  raw(o, "<input id=\"dcf-search\" type=\"search\" placeholder=\"Search Door docs...\" autocomplete=\"off\" spellcheck=\"false\" aria-label=\"Search the documentation\" aria-controls=\"dcf-results\"><kbd>/</kbd><div id=\"dcf-panel\" class=\"search-panel\" hidden><div id=\"dcf-search-tabs\" class=\"search-tabs\" role=\"tablist\" aria-label=\"Filter search results\"></div><ul id=\"dcf-results\" role=\"listbox\"></ul><div id=\"dcf-search-foot\" class=\"search-foot\"><span><kbd>&#8593;</kbd><kbd>&#8595;</kbd> navigate</span><span><kbd>&#8629;</kbd> open</span><span><kbd>Esc</kbd> close</span></div></div></div>\n")
+  raw(o, "<button class=\"icon theme\" type=\"button\" title=\"Switch theme (Light / Warm / Dark)\" aria-label=\"Switch color theme\">")
+  raw(o, ThemeIcon)
+  raw(o, "</button>\n<a class=\"repo\" href=\"")
+  raw(o, Repository)
+  raw(o, "\">GitHub</a>\n</div>\n</header>\n")
+}
+
+fn sidebar(o: *Out, site: *const Site, current: usize) {
+  cur := site.pages[current]
+  prefix := root_prefix(o.arena, cur.output)
+  raw(o, "<nav class=\"sidebar\" id=\"dcf-sidebar\" aria-label=\"Documentation\">\n")
+  i: usize = 0
+  for i < site.pages.len {
+    group := site.pages[i].group
+    end := i + 1
+    for end < site.pages.len && bytes.equal(site.pages[end].group, group) {
+      end += 1
+    }
+    raw(o, "<div class=\"nav-section\">\n<p class=\"group\"><span>")
+    text(o, group)
+    raw(o, "</span></p>\n<ul>\n")
+    for idx in i..end {
+      p := site.pages[idx]
+      raw(o, "<li><a href=\"")
+      text(o, prefix)
+      text(o, p.output)
+      raw(o, "\"")
+      if idx == current { raw(o, " aria-current=\"page\"") }
+      raw(o, ">")
+      text(o, p.label)
+      raw(o, "</a></li>\n")
+    }
+    raw(o, "</ul>\n</div>\n")
+    i = end
+  }
+  raw(o, "<div class=\"side-foot\"><a href=\"https://17robots.github.io/dcf/\">DCF Config &#8599;</a><a href=\"https://17robots.github.io/dam/\">Dam IaC &#8599;</a><a href=\"https://17robots.github.io/desk/\">Desk Orchestrator &#8599;</a><a href=\"https://17robots.github.io/dial/\">Dial Secrets &#8599;</a></div>\n")
+  raw(o, "</nav>\n")
+}
+
+fn contents(o: *Out, headings: []const Heading) {
+  raw(o, "<aside class=\"toc\" aria-label=\"On this page\">\n")
+  shown: usize = 0
+  for heading in headings {
+    if heading.level <= 3 { shown += 1 }
+  }
+  if shown > 1 {
+    raw(o, "<p class=\"group\">On this page</p>\n<ul>\n")
+    for heading in headings {
+      if heading.level > 3 { continue }
+      raw(o, "<li class=\"level")
+      number(o, heading.level)
+      raw(o, "\"><a href=\"#")
+      text(o, heading.id)
+      raw(o, "\">")
+      text(o, heading.title)
+      raw(o, "</a></li>\n")
+    }
+    raw(o, "</ul>\n")
+  }
+  raw(o, "</aside>\n")
+}
+
+fn pager_link(o: *Out, prefix: []const u8, page: Page, class: []const u8, label: []const u8) {
+  raw(o, "<a class=\"")
+  raw(o, class)
+  raw(o, "\" href=\"")
+  text(o, prefix)
+  text(o, page.output)
+  raw(o, "\"><span>")
+  raw(o, label)
+  raw(o, "</span>")
+  text(o, page.label)
+  raw(o, "</a>")
+}
+
+fn footer(o: *Out, version: []const u8) {
+  raw(o, "<footer class=\"foot\"><p>Built from the <a href=\"")
+  raw(o, Repository)
+  raw(o, "\">Door repository</a> (v")
+  text(o, version)
+  raw(o, ") by a static generator written in <a href=\"https://17robots.github.io/dyn/\">Dyn</a>.</p></footer>\n")
+}
+
+fn page_frame(r: *Render, o: *Out, body: []const u8) {
+  site := r.site
+  page := site.pages[r.page]
+  prefix := root_prefix(r.scratch, page.output)
+  head(o, prefix, strings.format(r.scratch, "{} - Door", page.title), r.description)
+  raw(o, "<body class=\"mode-book\">\n")
+  top_bar(o, prefix, page.section, true)
+  raw(o, "<div class=\"progress\" aria-hidden=\"true\"><div class=\"progress-bar\" id=\"dcf-progress\"></div></div>\n")
+  raw(o, "<div class=\"frame\">\n")
+  sidebar(o, site, r.page)
+  raw(o, "<main id=\"dcf-content\" class=\"main\">\n<article class=\"doc\">\n<p class=\"crumb\">")
+  text(o, page.group)
+  raw(o, "</p>\n")
+  raw(o, body)
+  raw(o, "</article>\n<nav class=\"pager\" aria-label=\"Previous and next\">")
+  if r.page > 0 {
+    pager_link(o, prefix, site.pages[r.page - 1], "previous", "Previous")
+  }
+  if r.page + 1 < site.pages.len {
+    pager_link(o, prefix, site.pages[r.page + 1], "next", "Next")
+  }
+  raw(o, "</nav>\n<p class=\"source\"><a href=\"")
+  raw(o, Repository)
+  raw(o, "/blob/main/")
+  text(o, page.source)
+  raw(o, "\">View page source on GitHub</a></p>\n")
+  footer(o, site.version)
+  raw(o, "</main>\n")
+  contents(o, r.headings.items)
+  raw(o, "</div>\n</body>\n</html>\n")
+}
+
+fn feature_card(o: *Out, href: []const u8, title: []const u8, words: []const u8, cta: []const u8) {
+  raw(o, "<div class=\"domain\"><h3>")
+  text(o, title)
+  raw(o, "</h3><p>")
+  text(o, words)
+  raw(o, "</p><a class=\"domain-link\" href=\"")
+  text(o, href)
+  raw(o, "\">")
+  text(o, cta)
+  raw(o, " &#8594;</a></div>\n")
+}
+
+fn eco_card(o: *Out, href: []const u8, badge: []const u8, name: []const u8, words: []const u8, meta: []const u8) {
+  raw(o, "<a class=\"eco-card\" href=\"")
+  text(o, href)
+  raw(o, "\"><div class=\"eco-top\"><span class=\"eco-badge\">")
+  text(o, badge)
+  raw(o, "</span><span class=\"eco-arrow\" aria-hidden=\"true\">&#8594;</span></div><h3>")
+  text(o, name)
+  raw(o, "</h3><p>")
+  text(o, words)
+  raw(o, "</p><span class=\"eco-meta\">")
+  text(o, meta)
+  raw(o, "</span></a>\n")
+}
+
+fn home(o: *Out, site: *const Site) {
+  head(o, "", "Door — Zero-Trust Identity-Aware Access Gateway", Tagline)
+  raw(o, "<body class=\"home\">\n")
+  top_bar(o, "", "", false)
+  raw(o, "<main id=\"dcf-content\">\n")
+
+  raw(o, "<section class=\"band band-hero\">\n<div class=\"band-inner hero\">\n<div class=\"pitch\">\n<a class=\"release-pill\" href=\"docs/getting-started.html\"><span class=\"dot\" aria-hidden=\"true\"></span><span>v")
+  text(o, site.version)
+  raw(o, "</span><span class=\"sep\" aria-hidden=\"true\">&#183;</span><span>Dial Ed25519 certs, JIT break-glass &amp; live kill-switch &#8594;</span></a>\n<h1>Door</h1>\n<p class=\"lead\">")
+  text(o, Tagline)
+  raw(o, "</p>\n<p class=\"actions\"><a class=\"button primary\" href=\"docs/getting-started.html\">Get Started</a><a class=\"button\" href=\"docs/targets-and-rbac.html\">Targets &amp; RBAC</a><a class=\"button\" href=\"docs/cli.html\">CLI Reference</a></p>\n")
+  raw(o, "<div class=\"hero-install\">\n<div class=\"install-box\"><span class=\"prompt\" aria-hidden=\"true\">$</span><code id=\"door-install-cmd\">mise use -g github:17robots/door@")
+  text(o, site.version)
+  raw(o, "</code><button type=\"button\" class=\"install-copy\" data-copy-target=\"door-install-cmd\" aria-label=\"Copy install command\">Copy</button></div>\n<p class=\"install-meta\">293 KB single native binary &#183; Embedded Web Console (/ui) &#183; Full-duplex audited TCP proxy</p>\n</div>\n</div>\n")
+
+  raw(o, "<div class=\"hero-code\">\n<div class=\"hero-window\">\n<div class=\"hero-chrome\"><span class=\"dots\" aria-hidden=\"true\"><i></i><i></i><i></i></span><div class=\"hero-tabs\" role=\"tablist\" aria-label=\"Door examples\"><button type=\"button\" role=\"tab\" aria-selected=\"true\" class=\"hero-tab active\" data-tab=\"door\">door.dcf</button><button type=\"button\" role=\"tab\" aria-selected=\"false\" class=\"hero-tab\" data-tab=\"cert\">dial cert</button></div><span class=\"chrome-tag\">Zero-Trust</span></div>\n")
+  raw(o, "<div class=\"hero-pane\" data-pane=\"door\"><div class=\"code\" data-lang=\"dcf\"><pre><code>")
+  highlight_dcf(o, bytes.trim_right(HeroDoorSample))
+  raw(o, "</code></pre></div></div>\n")
+  raw(o, "<div class=\"hero-pane\" data-pane=\"cert\" hidden><div class=\"code\" data-lang=\"dcf\"><pre><code>")
+  highlight_dcf(o, bytes.trim_right(HeroCertSample))
+  raw(o, "</code></pre></div></div>\n")
+  raw(o, "<div class=\"hero-term\"><span class=\"t-prompt\">$</span> <span class=\"t-cmd\">door connect trackr-db --listen-port 15432</span><span class=\"t-out\">tunnel ready on 127.0.0.1:15432 · recording ON</span></div>\n</div>\n</div>\n</div>\n")
+
+  raw(o, "<div class=\"band-inner\">\n<div class=\"stats-bar\">\n")
+  raw(o, "<div class=\"stat\"><span class=\"stat-n\">Ed25519</span><span class=\"stat-l\">Auto-Trusted Dial PKI Access Certs</span></div>\n")
+  raw(o, "<div class=\"stat\"><span class=\"stat-n\">JIT</span><span class=\"stat-l\">Break-Glass Peer Approval Gate</span></div>\n")
+  raw(o, "<div class=\"stat\"><span class=\"stat-n\">KILL</span><span class=\"stat-l\">1-Click Live Session Termination</span></div>\n")
+  raw(o, "<div class=\"stat\"><span class=\"stat-n\">SHA-256</span><span class=\"stat-l\">Tamper-Evident Audit Chain &amp; Transcripts</span></div>\n")
+  raw(o, "</div>\n</div>\n</section>\n")
+
+  raw(o, "<section class=\"band band-why\">\n<div class=\"band-inner\">\n<h2 class=\"band-title\">Why Door?</h2>\n<div class=\"why-grid\">\n")
+  raw(o, "<div class=\"why-card\"><span class=\"why-num\">01</span><h3>Zero Exposed Private Ports</h3><p>Keep SSH, PostgreSQL, Redis, and your NAS completely isolated inside private VLANs. Clients authenticate to Door and get single-use, time-bounded local tunnels.</p></div>\n")
+  raw(o, "<div class=\"why-card\"><span class=\"why-num\">02</span><h3>Cryptographic Dial Certs &amp; JIT</h3><p>Pass <code>--dial-addr</code> and Door automatically trusts Dial's Ed25519 Root CA. Require peer approval on production databases and NAS hosts before any socket opens.</p></div>\n")
+  raw(o, "<div class=\"why-card\"><span class=\"why-num\">03</span><h3>Full Visibility &amp; Instant Kill-Switch</h3><p>Watch active sessions in the embedded Web Console at <code>/ui</code>, sever any live TCP tunnel immediately, inspect recorded transcripts, and verify the SHA-256 audit chain.</p></div>\n")
+  raw(o, "</div>\n</div>\n</section>\n")
+
+  raw(o, "<section class=\"band band-build\">\n<div class=\"band-inner\">\n<h2 class=\"band-title\">Built for Homelabs &amp; Production Edges</h2>\n<p class=\"band-sub\">One 293 KB pure-Dyn binary replacing HashiCorp Boundary, Teleport, and static SSH bastions.</p>\n<div class=\"domain-grid\">\n")
+  feature_card(o, "docs/targets-and-rbac.html", "Declarative Targets & RBAC", "Define SSH, Postgres, HTTP & TCP targets in `door.dcf` with role scoping, revocable tokens, and Dial Ed25519 cert verification.", "Targets & RBAC")
+  feature_card(o, "docs/jit-and-auditing.html", "JIT Break-Glass & Recordings", "Enforce peer review before opening sensitive tunnels, capture printable session transcripts, and terminate active connections live.", "JIT & Auditing")
+  feature_card(o, "docs/cli.html", "CLI & REST API Reference", "Every CLI command, wire protocol detail, and HTTP endpoint for scripting and CI/CD automation.", "CLI Reference")
+  feature_card(o, "security.html", "Zero-Trust Security Model", "Single-use SHA-256 hashed grants, replay rejection, Ed25519 verification, and tamper-evident audit chains.", "Security Policy")
+  raw(o, "</div>\n</div>\n</section>\n")
+
+  raw(o, "<section class=\"band band-ecosystem\">\n<div class=\"band-inner\">\n<h2 class=\"band-title\">The 17robots Stack</h2>\n<p class=\"band-sub\">Six single-binary pure-Dyn tools sharing one typed config language — zero YAML, zero HCL, zero runtimes.</p>\n<div class=\"eco-grid\">\n")
+  eco_card(o, "https://17robots.github.io/dcf/", "Config", "DCF", "Typed configuration language with schemas, units, use/extend composition, and a built-in LSP.", "dcf check · dcf lsp")
+  eco_card(o, "https://17robots.github.io/dam/", "IaC", "Dam", "Declarative Infrastructure as Code with bare-metal SSH/nftables/NFS provisioning & cloud plugins.", "dam plan · dam apply")
+  eco_card(o, "https://17robots.github.io/desk/", "Orchestrator", "Desk", "Multi-node container & workload orchestrator with CSI volumes, GPUs, Web Console & KMS.", "desk apply · desk ui")
+  eco_card(o, "https://17robots.github.io/dial/", "Secrets", "Dial", "Secrets Manager, Vault-compatible Transit KMS, Internal Ed25519 PKI CA & Personal 2FA Vault.", "dial run · dial pki")
+  raw(o, "</div>\n</div>\n</section>\n")
+
+  raw(o, "</main>\n<div class=\"band-foot\"><div class=\"band-inner\">\n<div class=\"foot-grid\">\n")
+  raw(o, "<div class=\"foot-brand\"><div class=\"brand\">")
+  raw(o, Logo)
+  raw(o, "<span>Door</span></div><p>Pure-Dyn Zero-Trust Access Gateway (v")
+  text(o, site.version)
+  raw(o, "). Built in Dyn with zero runtime dependencies.</p></div>\n")
+  raw(o, "<div class=\"foot-col\"><h4>Guide</h4><ul><li><a href=\"docs/getting-started.html\">Getting started</a></li><li><a href=\"docs/targets-and-rbac.html\">Targets, RBAC &amp; Dial certs</a></li><li><a href=\"docs/jit-and-auditing.html\">JIT, recordings &amp; kill-switch</a></li></ul></div>\n")
+  raw(o, "<div class=\"foot-col\"><h4>Reference</h4><ul><li><a href=\"docs/cli.html\">CLI &amp; API reference</a></li><li><a href=\"security.html\">Security &amp; cryptography</a></li></ul></div>\n")
+  raw(o, "<div class=\"foot-col\"><h4>17robots</h4><ul><li><a href=\"https://17robots.github.io/dyn/\">Dyn Language</a></li><li><a href=\"https://17robots.github.io/dcf/\">DCF Config</a></li><li><a href=\"https://17robots.github.io/dam/\">Dam IaC</a></li><li><a href=\"https://17robots.github.io/desk/\">Desk Orchestrator</a></li><li><a href=\"https://17robots.github.io/dial/\">Dial Secrets</a></li></ul></div>\n")
+  raw(o, "</div>\n</div></div>\n</body>\n</html>\n")
+}

@@ -1,0 +1,44 @@
+# Getting Started with Door
+
+**Door** is a single-binary (~293 KB) pure-Dyn Zero-Trust Identity-Aware Access Gateway replacing HashiCorp Boundary, Teleport, and static SSH bastions. It proxies SSH, PostgreSQL, Redis, HTTP, and arbitrary TCP services behind short-lived single-use session grants, Ed25519 Dial access certificates, JIT break-glass approvals, live kill-switches, and SHA-256 tamper-evident audit logs.
+
+## Install
+
+Install the prebuilt native binary via `mise`:
+
+```bash
+mise use -g github:17robots/door@0.1.0
+door version
+```
+
+Or build from source with `dyn`:
+
+```bash
+git clone https://github.com/17robots/door
+cd door
+just release
+```
+
+## Quick Start
+
+Start a local dev gateway (optionally pointing at **Dial** to auto-trust its Ed25519 Root CA):
+
+```bash
+door server --dev --dial-addr http://127.0.0.1:8200
+```
+
+- **Control Plane & Web Console**: `http://127.0.0.1:9200/ui`
+- **Audited Tunnel Data Plane**: `127.0.0.1:9202`
+- **Dev Admin Token**: `door-dev-admin`
+
+Register a private target and connect through an audited zero-trust local tunnel:
+
+```bash
+export DOOR_ADDR=http://127.0.0.1:9200
+export DOOR_TOKEN=door-dev-admin
+
+door targets add prod-db 10.20.0.21:5432 --protocol postgres --roles dba,admin
+door connect prod-db --listen-port 15432
+```
+
+Then connect your regular client (`psql -h 127.0.0.1 -p 15432`, `ssh -p 2222 user@127.0.0.1`, `redis-cli`, etc.) — the backend service never needs to be exposed on your house or public network.

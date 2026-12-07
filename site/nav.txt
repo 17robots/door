@@ -1,0 +1,8 @@
+// Pages in reading order for the Door documentation site.
+Guide
+  docs/getting-started.md  Getting started
+  docs/targets-and-rbac.md  Targets, RBAC & Dial certs
+  docs/jit-and-auditing.md  JIT approvals, recordings & kill-switch
+Reference
+  docs/cli.md  CLI & API reference
+  SECURITY.md  Security & cryptography
