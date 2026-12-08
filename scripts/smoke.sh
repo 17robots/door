@@ -197,6 +197,6 @@ PY
 
 # 10. Verify SHA-256 tamper-evident audit chain & embedded Web UI
 PATH=/nonexistent "$BIN" audit --verify | grep -q '"ok":true'
-curl -fsS "http://127.0.0.1:${PORT}/ui" | grep -q "door"
+curl -fsS "http://127.0.0.1:${PORT}/ui" | grep "door" >/dev/null
 
 echo "ALL SMOKE CHECKS PASSED ($("$BIN" version))"
