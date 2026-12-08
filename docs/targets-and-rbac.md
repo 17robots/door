@@ -54,6 +54,8 @@ door token revoke <token_id>
 
 `--ttl` must be between 1 second and 1 year (31536000). A token that never expires has to be asked for explicitly with `--no-expiry` (`"no_expiry": true` in the API). Revoked tokens stop authenticating immediately, and pending JIT requests filed with them can no longer be approved.
 
+The admin token given with `--admin-token` (or `DOOR_ADMIN_TOKEN`) is stored as token id `admin`. Revoking it survives restarts: starting `door server` again with the same value fails with `the configured admin token was revoked; set a new --admin-token / DOOR_ADMIN_TOKEN`. A different value rotates it and replaces the old one.
+
 The `--dev` admin token `door-dev-admin` exists only for local development. Without `--dev`, `door server` refuses `--admin-token door-dev-admin` and revokes that token if an earlier `--dev` run left it in the state DB.
 
 Requests to targets outside the token's `allowed_roles` are immediately rejected with `HTTP 403` and recorded in the audit log.
@@ -66,4 +68,4 @@ When `door server` runs with `--dial-addr http://10.20.0.10:8200`, it automatica
 door connect trackr-db --listen-port 15432 --cert alice.cert.json
 ```
 
-Door verifies the Ed25519 signature, expiration (`exp`), and target scope (`targets`) before issuing a single-use tunnel grant. The certificate's subject must **also** be bound, through `roles { <role> { subjects = [...] } }` in `door.dcf`, to a role in the target's `allowed_roles`. Certificate-authenticated callers are never treated as admins for the admin-only API routes.
+Door verifies the Ed25519 signature, expiration (`exp`), and target scope (`targets`) before issuing a single-use tunnel grant. The certificate's subject must **also** be bound, through `roles { <role> { subjects = [...] } }` in `door.dcf`, to a role in the target's `allowed_roles`. Certificate-authenticated callers are never treated as admins for the admin-only API routes. They are identified as `dial:<subject>` in sessions, requests, audit rows and recordings, so a certificate for `root` cannot see the rows of a token whose subject is `root`; the `roles` block still lists the bare certificate subject. Token subjects may not start with `dial:`.

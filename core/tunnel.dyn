@@ -50,6 +50,10 @@ pub struct TunnelServer {
   slots_lock: sync.Mutex,
   // Effective capacity (<= MaxTunnelSlots); tests lower it to exercise the full path.
   max_tunnels: usize,
+  // Test seam (nil in production): when set, a handshake that has registered its slot
+  // waits on this mutex before consuming the grant, so tests can land a terminate exactly
+  // inside the register -> activate window.
+  test_gate: *sync.Mutex,
   slots: [1024]ActiveTunnelSlot,
 }
 
@@ -294,6 +298,10 @@ fn tunnel_handle_conn(ctx: *TunnelConnCtx) isize {
     return 0
   }
   defer tunnel_unregister_active(ts, slot)
+  if ts.test_gate != nil {
+    sync.lock(ts.test_gate)
+    sync.unlock(ts.test_gate)
+  }
 
   // 3c. Re-check and consume the grant now that the tunnel is reachable by terminate:
   // a terminate that landed after step 2 is seen here; one that lands after this
@@ -407,6 +415,7 @@ pub fn start_tunnel_server(
   ts.listener = listener
   ts.slots_lock = sync.mutex()
   ts.max_tunnels = MaxTunnelSlots
+  ts.test_gate = nil
   atomic.store_u32(&ts.running, 1, atomic.SeqCst)
   atomic.store_u32(&ts.active_conns, 0, atomic.SeqCst)
   sync.lock(&ts.slots_lock)

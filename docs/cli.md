@@ -47,7 +47,7 @@ door schemas  [install]
 
 ### Visibility
 
-`/v1/sessions`, `/v1/requests`, `/v1/requests/:id`, `/v1/audit` and `/v1/sessions/:id/recording` return everything to admins. Other callers see only their own sessions, requests and audit rows; reading another subject's recording is `403`.
+`/v1/sessions`, `/v1/requests`, `/v1/requests/:id`, `/v1/audit` and `/v1/sessions/:id/recording` return everything to admins. Other callers see only their own sessions, requests and audit rows; reading another subject's recording is `403`. A caller authenticated by a Dial certificate is `dial:<subject>`.
 
 ### Request validation
 
@@ -64,7 +64,9 @@ JSON bodies must be objects, and every field must have the documented type: `"tt
 | Call | Result |
 | :--- | :--- |
 | `approve` on a `pending` request | `200` with `session_id`. No grant: only the requester can collect it |
-| `approve` on anything else | `409`. Unknown request or deleted target: `404`. Requester no longer allowed (role, token revoked or expired): `403` |
+| `approve` on anything else | `409`. Unknown request or deleted target: `404`. Requester no longer allowed (role, token revoked or expired): `403`. Request left pending by a door older than 0.3.0: `409`, make it again |
+| `GET /v1/requests/:id` by the requester on an `approved` request | `200` with `grant_token`, once; afterwards `"grant_picked_up":true` |
+| `GET /v1/requests/:id` with another credential of the same subject, or by a requester no longer allowed on the target | `403`, no grant |
 | `deny` on a `pending` request | `200`, status `denied` |
 | `deny` on an `approved` request | `200`, status `revoked`; the session is terminated and any live tunnel is cut |
 | `deny` on anything else | `409`. Unknown request: `404` |

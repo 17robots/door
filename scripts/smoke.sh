@@ -14,6 +14,7 @@ cleanup() {
   if [ -n "$CONNECT_PID" ]; then kill "$CONNECT_PID" 2>/dev/null || true; fi
   if [ -n "$ECHO_PID" ]; then kill "$ECHO_PID" 2>/dev/null || true; fi
   if [ -n "$HOLD_PID" ]; then kill "$HOLD_PID" 2>/dev/null || true; fi
+  chmod -R u+rwx "$TMP" 2>/dev/null || true
   rm -rf "$TMP"
 }
 trap cleanup EXIT
@@ -178,6 +179,10 @@ SID="$(jget "$AUTH_JSON" session_id)"
 # The admin's view of the request carries no grant; the requester picks it up exactly once.
 ADMIN_VIEW="$(curl -fsS "${DOOR_ADDR}/v1/requests/${REQ_ID}" -H "X-Door-Token: ${DOOR_TOKEN}")"
 [ -z "$(jget "$ADMIN_VIEW" grant_token)" ]
+# Another token with bob's subject cannot collect the grant: only the requesting token can.
+BOB2_TOK="$(jget "$(PATH=/nonexistent "$BIN" token create --subject bob --roles dba --ttl 600)" token)"
+[ -n "$BOB2_TOK" ]
+[ "$(http_code GET "/v1/requests/${REQ_ID}" "$BOB2_TOK")" = "403" ]
 PICKUP="$(curl -fsS "${DOOR_ADDR}/v1/requests/${REQ_ID}" -H "X-Door-Token: ${BOB_TOK}")"
 [ "$(jget "$PICKUP" status)" = "approved" ]
 [ "$(jget "$PICKUP" session_id)" = "$SID" ]
@@ -444,9 +449,11 @@ open(p, "w").write(src)
 PY
 PORT2=19318
 TUNNEL_PORT2=19319
+# The anchor lives in its own directory so a later check can make it unwritable.
+mkdir -p "$TMP/anchor"
 start_nondev() {
   "$BIN" server --bind 127.0.0.1 --port "$PORT2" --tunnel-port "$TUNNEL_PORT2" \
-    --config "$TMP/door.dcf" --state "$TMP/door.db" --audit-anchor "$TMP/audit.anchor" >>"$TMP/server2.log" 2>&1 &
+    --config "$TMP/door.dcf" --state "$TMP/door.db" --audit-anchor "$TMP/anchor/audit.anchor" >>"$TMP/server2.log" 2>&1 &
   SERVER_PID=$!
   wait_health "$PORT2"
 }
@@ -467,7 +474,7 @@ assert any(r["action"] == "token_revoke" and r["subject"] == "system" for r in a
 VERIFY2="$(PATH=/nonexistent "$BIN" audit --verify)"
 echo "$VERIFY2" | grep '"ok":true' >/dev/null
 [ "$(jget "$VERIFY2" checkpoint)" = "meta+file" ]
-[ "$(jget "$VERIFY2" last_id) $(jget "$VERIFY2" count) $(jget "$VERIFY2" head_hash)" = "$(cat "$TMP/audit.anchor")" ]
+[ "$(jget "$VERIFY2" last_id) $(jget "$VERIFY2" count) $(jget "$VERIFY2" head_hash)" = "$(cat "$TMP/anchor/audit.anchor")" ]
 
 # 17. Truncating the newest audit rows is detected, and stays detected after new writes.
 stop_server
@@ -475,9 +482,15 @@ python3 - "$TMP/door.db" <<'PY'
 import sqlite3, sys
 db = sqlite3.connect(sys.argv[1])
 db.execute("DELETE FROM audit_log WHERE id = (SELECT MAX(id) FROM audit_log)")
+# A request left pending by a door before 0.3.0: no requester credential was recorded.
+db.execute("INSERT INTO access_requests (id, subject, target_name, reason, status, created_at) VALUES ('req_legacy', 'bob', 'prod-db', 'old', 'pending', 1)")
 db.commit()
 PY
 start_nondev
+LEGACY="$(curl -s -w '\n%{http_code}' -X POST "${DOOR_ADDR}/v1/requests/req_legacy/approve" -H "X-Door-Token: ${DOOR_TOKEN}" \
+  -H 'Content-Type: application/json' -d '{}')"
+[ "$(echo "$LEGACY" | tail -n1)" = "409" ]
+echo "$LEGACY" | grep 'predates door 0.3.0 and must be made again' >/dev/null
 PATH=/nonexistent "$BIN" token create --subject carol --roles dba --ttl 60 >/dev/null
 VERIFY3="$(curl -s "${DOOR_ADDR}/v1/audit/verify" -H "X-Door-Token: ${DOOR_TOKEN}")"
 echo "$VERIFY3" | grep '"ok":false' >/dev/null
@@ -489,7 +502,56 @@ if PATH=/nonexistent "$BIN" audit reanchor --confirm 0000 >/dev/null 2>&1; then 
 PATH=/nonexistent "$BIN" audit reanchor --confirm "$(jget "$VERIFY3" head_hash)" | grep '"reanchored":true' >/dev/null
 VERIFY4="$(PATH=/nonexistent "$BIN" audit --verify)"
 echo "$VERIFY4" | grep '"ok":true' >/dev/null
-[ "$(jget "$VERIFY4" last_id) $(jget "$VERIFY4" count) $(jget "$VERIFY4" head_hash)" = "$(cat "$TMP/audit.anchor")" ]
+[ "$(jget "$VERIFY4" last_id) $(jget "$VERIFY4" count) $(jget "$VERIFY4" head_hash)" = "$(cat "$TMP/anchor/audit.anchor")" ]
 curl -fsS "${DOOR_ADDR}/v1/audit" -H "X-Door-Token: ${DOOR_TOKEN}" | grep '"action":"audit_reanchor"' >/dev/null
+
+# 19. A failed anchor update is warned about, verify then reports the anchor stale, and
+#     reanchor repairs it. (root ignores directory permissions, so this needs a normal user.)
+if [ "$(id -u)" != "0" ]; then
+  chmod 500 "$TMP/anchor"
+  PATH=/nonexistent "$BIN" token create --subject dave --roles dba --ttl 60 >/dev/null
+  chmod 700 "$TMP/anchor"
+  grep 'warning: failed to update audit anchor file' "$TMP/server2.log" >/dev/null
+  STALE="$(curl -s "${DOOR_ADDR}/v1/audit/verify" -H "X-Door-Token: ${DOOR_TOKEN}")"
+  echo "$STALE" | grep '"ok":false' >/dev/null
+  echo "$STALE" | grep 'audit anchor file is stale' >/dev/null
+  PATH=/nonexistent "$BIN" audit reanchor --confirm "$(jget "$STALE" head_hash)" | grep '"reanchored":true' >/dev/null
+  VERIFY5="$(PATH=/nonexistent "$BIN" audit --verify)"
+  echo "$VERIFY5" | grep '"ok":true' >/dev/null
+  [ "$(jget "$VERIFY5" last_id) $(jget "$VERIFY5" count) $(jget "$VERIFY5" head_hash)" = "$(cat "$TMP/anchor/audit.anchor")" ]
+fi
+
+# 20. A revoked --admin-token stays revoked across restarts; only a new value rotates it.
+#     A pre-created empty anchor file is initialised on start instead of failing verify.
+stop_server
+start_admin() {
+  DOOR_ADMIN_TOKEN="$1" "$BIN" server --bind 127.0.0.1 --port "$PORT2" --tunnel-port "$TUNNEL_PORT2" \
+    --state "$TMP/door.db" --audit-anchor "$TMP/anchor/fresh.anchor" >>"$TMP/server3.log" 2>&1 &
+  SERVER_PID=$!
+}
+: >"$TMP/anchor/fresh.anchor"
+start_admin smoke-admin-1
+wait_health "$PORT2"
+[ -s "$TMP/anchor/fresh.anchor" ]
+[ "$(http_code GET /v1/whoami smoke-admin-1)" = "200" ]
+DOOR_TOKEN=smoke-admin-1 PATH=/nonexistent "$BIN" audit --verify | grep '"ok":true' >/dev/null
+[ "$(http_code POST /v1/tokens/admin/revoke "$DOOR_TOKEN" '{}')" = "200" ]
+[ "$(http_code GET /v1/whoami smoke-admin-1)" = "401" ]
+stop_server
+start_admin smoke-admin-1
+for _ in $(seq 1 50); do
+  if ! kill -0 "$SERVER_PID" 2>/dev/null; then break; fi
+  sleep 0.1
+done
+if kill -0 "$SERVER_PID" 2>/dev/null; then echo "a revoked admin token was re-enabled by a restart" >&2; exit 1; fi
+REVOKED_RC=0
+wait "$SERVER_PID" || REVOKED_RC=$?
+SERVER_PID=""
+[ "$REVOKED_RC" = "2" ]
+grep 'the configured admin token was revoked; set a new --admin-token / DOOR_ADMIN_TOKEN' "$TMP/server3.log" >/dev/null
+start_admin smoke-admin-2
+wait_health "$PORT2"
+[ "$(http_code GET /v1/whoami smoke-admin-2)" = "200" ]
+[ "$(http_code GET /v1/whoami smoke-admin-1)" = "401" ]
 
 echo "ALL SMOKE CHECKS PASSED ($("$BIN" version))"

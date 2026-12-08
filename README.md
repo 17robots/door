@@ -97,6 +97,11 @@ These changes close security gaps and may affect existing setups:
 - **Stricter API input:** wrong JSON field types are a `400`. Token `ttl_secs` must be 1 to 31536000 (send `"no_expiry": true` for a non-expiring token), and `max_session_secs` must be 1 to 86400 in both the API and `door.dcf`. `door.dcf` fields with the wrong type fail validation instead of falling back to defaults.
 - **Live tunnels are cut at their session deadline**, and recorded with status `expired`.
 - **Audit log:** new rows use hash scheme v2. Existing rows keep verifying, and `door audit --verify` now also reports `last_id`, `count`, `head_hash` and `checkpoint`.
+- **Dial certificate callers now appear as `dial:<subject>`** in sessions, requests, audit rows, recordings and `/v1/whoami`, so a certificate subject can no longer match a token subject (such as the bootstrap admin's `root`) and see its rows. The `roles { ... subjects }` block still lists the bare certificate subject. Requests made with a certificate are renamed on upgrade; older sessions and audit rows keep the bare subject and stay visible to admins. Token subjects may not start with `dial:`.
+- **A JIT grant can only be collected by the credential that made the request**: the same token (still unrevoked and unexpired) or a Dial certificate for the same subject, and only while it is still allowed on the target. Anything else is `403`.
+- **JIT requests left pending by a door older than 0.3.0 must be made again.** They carry no requester credential, so approving them is `409` ("this request predates door 0.3.0 and must be made again").
+- **A revoked admin token stays revoked across restarts.** Restarting with the same `--admin-token` / `DOOR_ADMIN_TOKEN` value exits with an error; set a new value to rotate it.
+- **`door audit --verify` fails when a checkpoint is stale**: when the `meta` checkpoint or the `--audit-anchor` file is behind the log head (for example after a failed anchor write, which is now logged as a warning). Run `door audit reanchor` after investigating. The anchor file is replaced atomically (temporary file, fsync, rename), so door needs write access to its directory; an empty pre-created anchor file is initialised on start.
 
 ## Build & Verify
 

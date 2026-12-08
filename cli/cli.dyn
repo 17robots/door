@@ -161,7 +161,15 @@ fn cmd_server(arena: *mem.Arena, args: [][]const u8) i32 {
   }
 
   if admin_tok.len > 0 {
-    _ = core.upsert_door_token(arena, &store, "admin", "root", "admin", admin_tok, 0) catch {}
+    // A revoked admin token stays revoked across restarts; only a new value replaces it.
+    installed := core.install_admin_token(arena, &store, admin_tok) catch {
+      console.eprintln("error: failed to store the admin token in '{}'", state_path)
+      return 1
+    }
+    if !installed {
+      console.eprintln("error: the configured admin token was revoked; set a new --admin-token / DOOR_ADMIN_TOKEN")
+      return 2
+    }
     console.println("door admin token ready (ui=http://{}:{}/ui)", bind_addr, port)
   }
 

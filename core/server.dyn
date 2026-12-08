@@ -24,8 +24,14 @@ pub struct DoorServerConfig {
   roles: []RoleSpec,
 }
 
+// Identity prefix for callers authenticated by a dial certificate. Every ownership check and
+// record (sessions, requests, audit rows, recordings) uses `dial:<cert subject>`, so a cert
+// subject can never collide with a token subject such as the bootstrap admin's "root".
+pub const DialIdentityPrefix: str = "dial:"
+
 struct DoorAuthSubject {
   ok: bool,
+  // The caller's identity: the token's subject, or `dial:<cert subject>`.
   subject: str,
   roles: str,
   cert_targets: []str,
@@ -87,8 +93,9 @@ fn door_authenticate(arena: *mem.Arena, req: *const http.Request, st: *DoorServe
       if vc.ok {
         return DoorAuthSubject{
           ok: true,
-          subject: vc.subject,
-          // Roles come from door.dcf `roles { <role> { subjects = [...] } }`.
+          subject: dial_identity(arena, vc.subject),
+          // Roles come from door.dcf `roles { <role> { subjects = [...] } }`, keyed by the
+          // certificate's own subject.
           roles: roles_for_subject(arena, st.roles, vc.subject),
           cert_targets: vc.targets,
           via_cert: true,
@@ -112,6 +119,33 @@ fn door_authenticate(arena: *mem.Arena, req: *const http.Request, st: *DoorServe
   sync.unlock(&st.lock)
   if tok.id.len == 0 { return DoorAuthSubject{ ok: false } }
   return DoorAuthSubject{ ok: true, subject: tok.subject, roles: tok.roles, via_cert: false, token_id: tok.id }
+}
+
+pub fn dial_identity(arena: *mem.Arena, cert_subject: str) str {
+  return strings.format(arena, "{}{}", DialIdentityPrefix, cert_subject)
+}
+
+// The certificate subject behind a `dial:<subject>` identity (for the roles block lookup).
+fn cert_subject_of(identity: str) str {
+  if bytes.starts_with(identity, DialIdentityPrefix) { return identity[DialIdentityPrefix.len..] }
+  return identity
+}
+
+// Requests left pending by a door before 0.3.0 carry no requester credential, so neither
+// approval nor grant pickup can be bound to the credential that made them.
+fn request_predates_binding(ar: *const AccessRequestRecord) bool {
+  return !ar.via_cert && ar.requester_token_id.len == 0
+}
+
+const LegacyRequestError: str = "this request predates door 0.3.0 and must be made again"
+
+// Whether the caller holds the credential that made the request: the very same token
+// (door_authenticate only accepts tokens that are not revoked or expired), or, for a request
+// made with a dial certificate, a certificate for the same subject.
+fn is_requesting_credential(s: *const DoorAuthSubject, ar: *const AccessRequestRecord) bool {
+  if !bytes.equal(s.subject, ar.subject) { return false }
+  if ar.via_cert { return s.via_cert }
+  return !s.via_cert && ar.requester_token_id.len > 0 && bytes.equal(s.token_id, ar.requester_token_id)
 }
 
 fn subject_is_admin(s: *const DoorAuthSubject) bool {
@@ -637,13 +671,32 @@ fn d_request_get(res: *http.Response, req: *const http.Request, st: *DoorServerS
     try send_json(res, 404, json_err(arena, "request not found"))
     return
   }
-  is_requester := bytes.equal(sub.subject, ar.subject)
-  if is_requester && sub.via_cert && !cert_allows_target(sub.cert_targets, ar.target_name) { is_requester = false }
   grant_part: str = ""
-  if is_requester && bytes.equal(ar.status, "approved") && ar.session_id.len > 0 {
+  if bytes.equal(sub.subject, ar.subject) && bytes.equal(ar.status, "approved") && ar.session_id.len > 0 {
     empty_s := SessionRecord{}
     s := get_session(arena, st.store, ar.session_id) catch empty_s
     if s.id.len > 0 && bytes.equal(s.status, "authorized") && s.grant_hash.len == 0 && now_unix_secs() < s.expires_at {
+      // The grant goes only to the credential that made the request, and only while that
+      // credential is still allowed to reach the target.
+      if request_predates_binding(&ar) {
+        sync.unlock(&st.lock)
+        try send_json(res, 409, json_err(arena, LegacyRequestError))
+        return
+      }
+      if !is_requesting_credential(&sub, &ar) {
+        _ = record_door_audit(st.store, sub.subject, "jit_grant_pickup", ar.target_name, "denied", strings.format(arena, "req={} not the requesting credential", ar.id)) catch {}
+        sync.unlock(&st.lock)
+        try send_json(res, 403, json_err(arena, "the grant can only be collected with the credential that made the request"))
+        return
+      }
+      empty_t := TargetRecord{}
+      tgt := get_target(arena, st.store, ar.target_name) catch empty_t
+      if tgt.name.len == 0 || !access_allowed(sub.roles, sub.via_cert, sub.cert_targets, &tgt) {
+        _ = record_door_audit(st.store, sub.subject, "jit_grant_pickup", ar.target_name, "denied", strings.format(arena, "req={} requester no longer allowed", ar.id)) catch {}
+        sync.unlock(&st.lock)
+        try send_json(res, 403, json_err(arena, strings.format(arena, "requester is no longer allowed to access target '{}'", ar.target_name)))
+        return
+      }
       grant := strings.format(arena, "gr_{}", random_hex(arena, 16))
       claimed := set_session_grant_once(st.store, s.id, sha256_hex(arena, grant)) catch false
       if claimed {
@@ -688,12 +741,17 @@ fn d_request_approve(res: *http.Response, req: *const http.Request, st: *DoorSer
     try send_json(res, 404, json_err(arena, strings.format(arena, "target '{}' no longer exists", ar.target_name)))
     return
   }
+  if request_predates_binding(&ar) {
+    sync.unlock(&st.lock)
+    try send_json(res, 409, json_err(arena, LegacyRequestError))
+    return
+  }
   // Re-run the access check against the requester's CURRENT credential and the
   // target's CURRENT allow-list (either may have changed since the request).
   roles: str = ""
   cert_targets: []str
   if ar.via_cert {
-    roles = roles_for_subject(arena, st.roles, ar.subject)
+    roles = roles_for_subject(arena, st.roles, cert_subject_of(ar.subject))
     cert_targets = strings.split(arena, ar.requester_cert_targets, ",")
   } else {
     empty_k := DoorTokenRecord{}
@@ -823,6 +881,10 @@ fn d_token_create(res: *http.Response, req: *const http.Request, st: *DoorServer
   }
   if subject.len == 0 {
     try send_json(res, 400, json_err(arena, "subject must not be empty"))
+    return
+  }
+  if bytes.starts_with(subject, DialIdentityPrefix) {
+    try send_json(res, 400, json_err(arena, strings.format(arena, "subject must not start with '{}' (reserved for dial-certificate callers)", DialIdentityPrefix)))
     return
   }
   if no_expiry {

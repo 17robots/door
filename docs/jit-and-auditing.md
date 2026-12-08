@@ -19,8 +19,8 @@ When a target sets `require_approval = true`, non-admin authorization requests r
    door requests show <request_id>
    door requests approve <request_id>
    ```
-   Approval re-checks the request: it must still be `pending` (otherwise `409`), the target must still exist (otherwise `404`), and the requester's current token and roles must still be allowed on the target (otherwise `403`). Concurrent approvals of the same request create at most one session.
-3. Approving creates the session, but the reviewer never sees its grant. The **requester** collects the **single-use, time-bounded session grant** (`DOOR-V1 <session_id> <grant_token>`) from `GET /v1/requests/<request_id>`, which hands it out exactly once; `door connect` does this for you. Attempting to replay a grant after it has been consumed is rejected immediately by the tunnel server.
+   Approval re-checks the request: it must still be `pending` (otherwise `409`; a request left pending by a door older than 0.3.0 is also `409` and must be made again, because it carries no requester credential), the target must still exist (otherwise `404`), and the requester's current token and roles must still be allowed on the target (otherwise `403`). Concurrent approvals of the same request create at most one session.
+3. Approving creates the session, but the reviewer never sees its grant. The **requester** collects the **single-use, time-bounded session grant** (`DOOR-V1 <session_id> <grant_token>`) from `GET /v1/requests/<request_id>`, which hands it out exactly once; `door connect` does this for you. Only the credential that made the request can collect it: the same token, still unrevoked and unexpired (another token with the same subject is not enough), or a Dial certificate for the same subject. The access check runs again at pickup with the caller's current roles, and a caller who is no longer allowed on the target gets `403` and no grant. Attempting to replay a grant after it has been consumed is rejected immediately by the tunnel server.
 4. `door requests deny` on a pending request marks it `denied`. On an already-approved request it marks it `revoked`, terminates the session and cuts any live tunnel.
 
 ## Bounded Session Transcript Recording
@@ -32,7 +32,7 @@ door sessions list
 door sessions recording <session_id>
 ```
 
-Admins can read every session, request and recording. Everyone else sees only their own: `door sessions list`, `door requests list` and `door audit` are filtered to the caller's subject, and reading someone else's recording is `403`.
+Admins can read every session, request and recording. Everyone else sees only their own: `door sessions list`, `door requests list` and `door audit` are filtered to the caller's subject, and reading someone else's recording is `403`. Callers authenticated by a Dial certificate are identified as `dial:<subject>`, so a certificate subject never matches a token subject.
 
 ## Session Deadlines
 
@@ -68,7 +68,9 @@ Someone with write access to the state DB can rewrite the `meta` checkpoint too.
 door server --config door.dcf --audit-anchor /var/lib/door/audit.anchor
 ```
 
-The file holds `<last_id> <count> <head_hash>` and is compared on every verify (`"checkpoint":"meta+file"`). For stronger guarantees, ship `last_id` and `head_hash` from `door audit --verify` to an external log system regularly.
+The file holds `<last_id> <count> <head_hash>` and is compared on every verify (`"checkpoint":"meta+file"`). It is created from the trusted checkpoint on start when it is missing or empty (for example pre-created by a deployment tool), and replaced atomically on every audit write (a temporary file in the same directory is synced and renamed over it, keeping the file's mode), so door needs write access to its directory. For stronger guarantees, ship `last_id` and `head_hash` from `door audit --verify` to an external log system regularly.
+
+Both checkpoints must describe the current head exactly. If either is behind it, verify fails with, for example, ``audit anchor file is stale: at id 41, log head at id 42 (run `door audit reanchor` after investigating)``. In normal operation the `meta` checkpoint is written in the same transaction as each row and never lags; the anchor file lags when its update fails, which door reports on stderr as a warning. A missing or unreadable anchor file fails verify too, and the hash chain is still checked and reported alongside it.
 
 A read error part-way through verification reports `"ok":false`.
 
@@ -81,4 +83,4 @@ door audit --verify                      # note head_hash in the failing output
 door audit reanchor --confirm <head_hash>
 ```
 
-Re-anchoring moves the `meta` checkpoint and the `--audit-anchor` file to the current head, then records an `audit_reanchor` row naming the previous checkpoint. It is refused when the hash chain itself doesn't verify (rows were edited, not just removed), because it only resets checkpoints and can't vouch for rewritten rows. It's also refused when `--confirm` doesn't match the current head, so you always accept exactly what you inspected. The API is `POST /v1/audit/reanchor` with `{"confirm_head_hash": "..."}` (admin only).
+Re-anchoring moves the `meta` checkpoint and the `--audit-anchor` file to the current head (which also repairs a stale anchor file), then records an `audit_reanchor` row naming the previous checkpoint. It is refused when the hash chain itself doesn't verify (rows were edited, not just removed), because it only resets checkpoints and can't vouch for rewritten rows. It's also refused when `--confirm` doesn't match the current head, so you always accept exactly what you inspected. The API is `POST /v1/audit/reanchor` with `{"confirm_head_hash": "..."}` (admin only).

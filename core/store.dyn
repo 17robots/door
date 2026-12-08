@@ -7,6 +7,7 @@ use "core/parse"
 use "heap/container/array"
 use "heap/mem"
 use "heap/strings"
+use "std/console"
 use "std/fs"
 use sq "vendor/sqlite"
 
@@ -189,6 +190,11 @@ pub fn migrate_door_schema(store: *const DoorStore) !io.IoErr {
   try ensure_column(store, "access_requests", "via_cert", "INTEGER NOT NULL DEFAULT 0")
   try ensure_column(store, "audit_log", "hash_version", "INTEGER NOT NULL DEFAULT 1")
   try exec_sql(store, "CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT NOT NULL)")
+  // Dial-cert callers are identified as `dial:<subject>` so they can never collide with a
+  // token subject. Requests made by a cert (and their JIT sessions) before that are renamed;
+  // other rows cannot be told apart and keep the bare subject. Audit rows are never rewritten.
+  try exec_sql(store, "UPDATE sessions SET subject = 'dial:' || subject WHERE subject NOT LIKE 'dial:%' AND id IN (SELECT session_id FROM access_requests WHERE via_cert = 1 AND session_id != '')")
+  try exec_sql(store, "UPDATE access_requests SET subject = 'dial:' || subject WHERE via_cert = 1 AND subject NOT LIKE 'dial:%'")
   // Trust-on-first-use: anchor the current audit head if no checkpoint exists yet.
   a := mem.arena_alloc(0)
   defer mem.arena_release(a)
@@ -483,14 +489,15 @@ pub fn set_access_request_session(store: *const DoorStore, id: str, session_id: 
 // --- Tokens ---
 
 // ttl_secs == 0 stores a token that never expires (callers must opt in explicitly);
-// negative or over-long TTLs are rejected.
+// negative or over-long TTLs are rejected. Re-storing the same token value under an id never
+// clears a revocation; a different value (a rotation) replaces the row and is usable.
 pub fn upsert_door_token(arena: *mem.Arena, store: *const DoorStore, id: str, subject: str, roles: str, raw_token: str, ttl_secs: i64) !io.IoErr {
   if ttl_secs < 0 || ttl_secs > MaxTokenTtlSecs { fail .InvalidInput }
   now := now_unix_secs()
   exp: i64 = 0
   if ttl_secs > 0 { exp = now + ttl_secs }
   th := sha256_hex(arena, raw_token)
-  prep := try sq.prepare(store.db, "INSERT INTO tokens (id, subject, roles, token_hash, expires_at, revoked, created_at) VALUES (?, ?, ?, ?, ?, 0, ?) ON CONFLICT(id) DO UPDATE SET subject=excluded.subject, roles=excluded.roles, token_hash=excluded.token_hash, expires_at=excluded.expires_at, revoked=0")
+  prep := try sq.prepare(store.db, "INSERT INTO tokens (id, subject, roles, token_hash, expires_at, revoked, created_at) VALUES (?, ?, ?, ?, ?, 0, ?) ON CONFLICT(id) DO UPDATE SET subject=excluded.subject, roles=excluded.roles, token_hash=excluded.token_hash, expires_at=excluded.expires_at, revoked=CASE WHEN tokens.token_hash = excluded.token_hash THEN tokens.revoked ELSE 0 END")
   defer sq.finalize(&prep.statement)
   try sq.bind_text(&prep.statement, 1, id)
   try sq.bind_text(&prep.statement, 2, subject)
@@ -502,6 +509,24 @@ pub fn upsert_door_token(arena: *mem.Arena, store: *const DoorStore, id: str, su
 }
 
 const TokenCols: str = "id, subject, roles, token_hash, expires_at, revoked, created_at"
+
+// Whether token `id` exists, is revoked, and has the hash of `raw_token`.
+fn token_revoked_with_value(arena: *mem.Arena, store: *const DoorStore, id: str, raw_token: str) bool!io.IoErr {
+  q := try sq.prepare(store.db, "SELECT token_hash, revoked FROM tokens WHERE id = ?")
+  defer sq.finalize(&q.statement)
+  try sq.bind_text(&q.statement, 1, id)
+  if !(try sq.next(&q.statement)) { return false }
+  return sq.integer(&q.statement, 1) != 0 && bytes.equal(sq.text(arena, &q.statement, 0), sha256_hex(arena, raw_token))
+}
+
+// Installs the configured (`--admin-token` / DOOR_ADMIN_TOKEN) admin token as token id "admin"
+// at startup. Returns false, changing nothing, when that exact token value was revoked: a
+// revocation must survive restarts. A different value is a rotation that replaces the row.
+pub fn install_admin_token(arena: *mem.Arena, store: *const DoorStore, raw_token: str) bool!io.IoErr {
+  if try token_revoked_with_value(arena, store, "admin", raw_token) { return false }
+  try upsert_door_token(arena, store, "admin", "root", "admin", raw_token, 0)
+  return true
+}
 
 fn read_token_row(arena: *mem.Arena, st: *const sq.Statement) DoorTokenRecord {
   return DoorTokenRecord{
@@ -645,19 +670,41 @@ fn read_audit_head(arena: *mem.Arena, store: *const DoorStore) AuditCheckpoint!i
   return AuditCheckpoint{ present: true, last_id: sq.integer(&q.statement, 0), head_hash: sq.text(arena, &q.statement, 1), count: sq.integer(&q.statement, 2) }
 }
 
+// Replaces the anchor file atomically: the checkpoint is written to a sibling temporary
+// file, synced, and renamed over the anchor, so a crash never leaves it half-written.
 fn write_anchor_file(arena: *mem.Arena, path: str, ck: *const AuditCheckpoint) !io.IoErr {
-  try fs.write_all(path, strings.format(arena, "{}\n", format_audit_checkpoint(arena, ck)))
+  tmp := strings.format(arena, "{}.tmp-{}", path, random_hex(arena, 6))
+  tx := try fs.atomic_begin(path, tmp)
+  defer fs.atomic_abort(&tx)
+  try fs.write(&tx.file, strings.format(arena, "{}\n", format_audit_checkpoint(arena, ck)))
+  // Keep the mode an operator gave the existing anchor file (e.g. 0600).
+  if fs.exists(path) { _ = fs.preserve_permissions(&tx.file, path) catch {} }
+  try fs.atomic_commit(&tx)
+  // Makes the rename itself durable where the platform supports it.
+  _ = fs.sync_directory(parent_dir_of(path)) catch {}
 }
 
-// Configures the optional sidecar checkpoint file. When the file does not exist yet it is
-// initialised from the current audit head (if any), so later verifies can compare against it.
+// A missing, zero-length or whitespace-only anchor file has never been initialised.
+fn anchor_uninitialised(raw: []const u8) bool {
+  return trim_ascii(raw).len == 0
+}
+
+// Configures the optional sidecar checkpoint file. When the file does not exist yet, or
+// exists but is empty (for example pre-created by a deployment tool), it is initialised from
+// the trusted checkpoint (the in-DB one, else the current audit head), so later verifies can
+// compare against it. A file with content is never overwritten here.
 pub fn set_audit_anchor_path(store: *DoorStore, arena: *mem.Arena, path: str) !io.IoErr {
   store.audit_anchor_path = strings.clone(arena, path)
-  if path.len == 0 || fs.exists(path) { return }
+  if path.len == 0 { return }
   a := mem.arena_alloc(0)
   defer mem.arena_release(a)
-  head := try read_audit_head(a, store)
-  if head.present { try write_anchor_file(a, path, &head) }
+  if fs.exists(path) {
+    raw := try fs.read_all(a, path, 4096)
+    if !anchor_uninitialised(raw) { return }
+  }
+  ck := try read_meta_checkpoint(a, store)
+  if !ck.present { ck = try read_audit_head(a, store) }
+  if ck.present { try write_anchor_file(a, path, &ck) }
 }
 
 pub fn record_door_audit(store: *const DoorStore, subject: str, action: str, target: str, outcome: str, detail: str) !io.IoErr {
@@ -704,10 +751,13 @@ pub fn record_door_audit(store: *const DoorStore, subject: str, action: str, tar
     empty_f: []u8
     raw := fs.read_all(a, store.audit_anchor_path, 4096) catch empty_f
     file_ck := parse_audit_checkpoint(a, raw)
-    // A missing file is only (re)created for an empty log; otherwise it was removed or
-    // damaged after being anchored, which verify must keep reporting.
-    if (raw.len == 0 && !prev.present) || checkpoint_is_head(&file_ck, &prev) {
-      _ = write_anchor_file(a, store.audit_anchor_path, &ck) catch {}
+    // A missing or empty file is only (re)created for an empty log; otherwise it was removed
+    // or damaged after being anchored, which verify must keep reporting.
+    if (anchor_uninitialised(raw) && !prev.present) || checkpoint_is_head(&file_ck, &prev) {
+      write_anchor_file(a, store.audit_anchor_path, &ck) catch {
+        // The row is committed; the file now lags the head and verify reports it stale.
+        console.eprintln("door: warning: failed to update audit anchor file '{}' to audit id {}; `door audit --verify` will report it stale until `door audit reanchor`", store.audit_anchor_path, id)
+      }
     }
   }
 }
@@ -762,7 +812,8 @@ fn probe_row(p: *CheckpointProbe, id: i64, eh: str, count: i64) {
   p.matched = bytes.equal(eh, p.ck.head_hash) && count == p.ck.count
 }
 
-fn probe_error(arena: *mem.Arena, p: *const CheckpointProbe, label: str, last_id: i64) str {
+// `label` names the checkpoint in tamper messages, `name` in the stale message.
+fn probe_error(arena: *mem.Arena, p: *const CheckpointProbe, label: str, name: str, last_id: i64) str {
   if !p.ck.present { return "" }
   if p.ck.last_id > last_id {
     return strings.format(arena, "audit log truncated: {} checkpoint is at id {} but the log ends at id {}", label, p.ck.last_id, last_id)
@@ -772,6 +823,11 @@ fn probe_error(arena: *mem.Arena, p: *const CheckpointProbe, label: str, last_id
   }
   if !p.matched {
     return strings.format(arena, "audit log rewritten: {} checkpoint at id {} does not match", label, p.ck.last_id)
+  }
+  // Every audited write advances the checkpoints with the head, so a checkpoint that
+  // matches an older row means rows were appended without it (or its update failed).
+  if p.ck.last_id != last_id {
+    return strings.format(arena, "{} is stale: at id {}, log head at id {} (run `door audit reanchor` after investigating)", name, p.ck.last_id, last_id)
   }
   return ""
 }
@@ -784,16 +840,32 @@ pub fn verify_door_audit_chain(arena: *mem.Arena, store: *const DoorStore) Audit
   file := CheckpointProbe{}
   label: str = "none"
   if meta_ck.present { label = "meta" }
+  anchor_problem: str = ""
+  anchor_uninit := false
   if store.audit_anchor_path.len > 0 {
     empty_f: []u8
     raw := fs.read_all(arena, store.audit_anchor_path, 4096) catch empty_f
     file.ck = parse_audit_checkpoint(arena, raw)
-    if !file.ck.present {
-      return AuditVerifyResult{ ok: false, checkpoint: label, error: strings.format(arena, "audit anchor file '{}' is missing or unreadable", store.audit_anchor_path) }
+    if file.ck.present {
+      if meta_ck.present { label = "meta+file" } else { label = "file" }
+    } else {
+      anchor_uninit = anchor_uninitialised(raw)
+      anchor_problem = strings.format(arena, "audit anchor file '{}' is missing, empty or unreadable", store.audit_anchor_path)
     }
-    if meta_ck.present { label = "meta+file" } else { label = "file" }
   }
-  return verify_audit_rows(arena, store, &meta, &file, label)
+  // The hash chain is always walked, so an anchor problem is reported alongside its result.
+  r := verify_audit_rows(arena, store, &meta, &file, label)
+  if anchor_problem.len > 0 {
+    // An empty log that was never checkpointed has nothing to anchor yet.
+    if anchor_uninit && r.ok && r.checked == 0 && !meta_ck.present { return r }
+    r.ok = false
+    if r.error.len > 0 {
+      r.error = strings.format(arena, "{}; {}", r.error, anchor_problem)
+    } else {
+      r.error = anchor_problem
+    }
+  }
+  return r
 }
 
 // Walks the whole hash chain, comparing it against the `meta` and `file` checkpoints.
@@ -844,8 +916,13 @@ fn verify_audit_rows(arena: *mem.Arena, store: *const DoorStore, meta: *Checkpoi
   }
   head: str = ""
   if checked > 0 { head = expected_prev }
-  merr := probe_error(arena, meta, "meta", last_id)
-  if merr.len == 0 { merr = probe_error(arena, file, "anchor file", last_id) }
+  merr := probe_error(arena, meta, "meta", "audit checkpoint (meta)", last_id)
+  ferr := probe_error(arena, file, "anchor file", "audit anchor file", last_id)
+  if merr.len > 0 && ferr.len > 0 {
+    merr = strings.format(arena, "{}; {}", merr, ferr)
+  } else if ferr.len > 0 {
+    merr = ferr
+  }
   if merr.len > 0 {
     return AuditVerifyResult{ ok: false, checked: checked, broken_id: last_id, last_id: last_id, head_hash: head, checkpoint: label, error: merr }
   }
