@@ -369,9 +369,9 @@ PY
 [ "$(http_code POST /v1/tokens "$DOOR_TOKEN" '{"subject":"x","roles":"dba","ttl_secs":9223372036854775807}')" = "400" ]
 [ "$(http_code POST /v1/tokens "$DOOR_TOKEN" '{"subject":"x","roles":"dba","ttl_secs":"10"}')" = "400" ]
 [ "$(http_code POST /v1/tokens "$DOOR_TOKEN" '{"subject":"x","roles":"dba","ttl_secs":1.5}')" = "400" ]
-[ "$(http_code POST /v1/targets "$DOOR_TOKEN" "{\"name\":\"bad\",\"address\":\"127.0.0.1:1\",\"max_session_secs\":9223372036854775807}")" = "400" ]
-[ "$(http_code POST /v1/targets "$DOOR_TOKEN" "{\"name\":\"bad\",\"address\":\"127.0.0.1:1\",\"max_session_secs\":-5}")" = "400" ]
-[ "$(http_code POST /v1/targets "$DOOR_TOKEN" "{\"name\":\"bad\",\"address\":\"127.0.0.1:1\",\"require_approval\":\"true\"}")" = "400" ]
+[ "$(http_code POST /v1/targets "$DOOR_TOKEN" '{"name":"bad","address":"127.0.0.1:1","max_session_secs":9223372036854775807}')" = "400" ]
+[ "$(http_code POST /v1/targets "$DOOR_TOKEN" '{"name":"bad","address":"127.0.0.1:1","max_session_secs":-5}')" = "400" ]
+[ "$(http_code POST /v1/targets "$DOOR_TOKEN" '{"name":"bad","address":"127.0.0.1:1","require_approval":"true"}')" = "400" ]
 [ "$(http_code POST /v1/sessions/authorize "$DOOR_TOKEN" '{"target":["echo-open"]}')" = "400" ]
 NOEXP="$(curl -fsS -X POST "${DOOR_ADDR}/v1/tokens" -H "X-Door-Token: ${DOOR_TOKEN}" -H 'Content-Type: application/json' \
   -d '{"subject":"svc","roles":"dba","no_expiry":true}')"
