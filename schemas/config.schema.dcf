@@ -15,11 +15,13 @@ type DoorTarget = {
   /// Capture bounded printable session transcripts and byte metrics (default: false).
   record_session: bool = false
   /// Roles permitted to connect to this target (e.g. ["dba", "admin"]).
+  /// Omitted: admin-only. An explicit empty list denies everyone.
   allowed_roles?: [string min 1] | string min 1
 }
 
 type DoorRole = {
   /// Subject usernames bound to this RBAC role (e.g. ["root", "matt"]).
+  /// Applied to callers authenticated with a Dial `dial-access-cert-v1` certificate.
   subjects: [string min 1] | string min 1
 }
 

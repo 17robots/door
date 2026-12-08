@@ -6,17 +6,22 @@ Sensitive targets (production databases, storage NAS hosts, root shells) can req
 
 When a target sets `require_approval = true`, non-admin authorization requests return `HTTP 202` with a pending `request_id` instead of opening a tunnel:
 
-1. Requester asks for access with a reason:
+1. Requester asks for access with a reason. `door connect` files the request and waits (up to `--wait 300` seconds) for a decision:
    ```bash
    door connect trackr-db --reason "INC-42 schema hotfix"
    # JIT approval required: {"pending_approval":true,"request_id":"req_..."}
+   # door: waiting up to 300s for approval of req_... ...
    ```
+   With `--no-wait` it prints the request id and exits; run `door connect trackr-db --request <request_id>` after approval.
 2. Reviewer inspects pending requests in the Web Console (`/ui`) or CLI and approves/denies:
    ```bash
    door requests list
+   door requests show <request_id>
    door requests approve <request_id>
    ```
-3. Approving mints a **single-use, time-bounded session grant** (`DOOR-V1 <session_id> <grant_token>`). Attempting to replay a grant after it has been consumed is rejected immediately by the tunnel server.
+   Approval re-checks the request: it must still be `pending` (otherwise `409`), the target must still exist (otherwise `404`), and the requester's current token and roles must still be allowed on the target (otherwise `403`). Concurrent approvals of the same request create at most one session.
+3. Approving creates the session, but the reviewer never sees its grant. The **requester** collects the **single-use, time-bounded session grant** (`DOOR-V1 <session_id> <grant_token>`) from `GET /v1/requests/<request_id>`, which hands it out exactly once; `door connect` does this for you. Attempting to replay a grant after it has been consumed is rejected immediately by the tunnel server.
+4. `door requests deny` on a pending request marks it `denied`. On an already-approved request it marks it `revoked`, terminates the session and cuts any live tunnel.
 
 ## Bounded Session Transcript Recording
 
@@ -26,6 +31,14 @@ Targets with `record_session = true` capture printable client-to-target and targ
 door sessions list
 door sessions recording <session_id>
 ```
+
+Admins can read every session, request and recording. Everyone else sees only their own: `door sessions list`, `door requests list` and `door audit` are filtered to the caller's subject, and reading someone else's recording is `403`.
+
+## Session Deadlines
+
+A session lasts at most its target's `max_session_secs` (1 to 86400). The deadline applies to live tunnels too, not just to the handshake: when it passes, the gateway shuts both sockets and records the session as `expired`.
+
+The gateway runs at most 1024 concurrent tunnels. A tunnel beyond that is refused with `ERR gateway at capacity` (its grant is not consumed), so every live tunnel stays reachable by the kill switch and the deadline.
 
 ## Instant Live Kill-Switch
 
@@ -37,9 +50,24 @@ door sessions kill <session_id>
 
 ## Tamper-Evident SHA-256 Audit Chain
 
-Every target mutation, access deny, JIT decision, session connect/close, and kill-switch action is linked in a SHA-256 hash chain:
+Every target mutation (including targets added or removed by `door.dcf`), access deny, JIT decision, token create/revoke, session connect/close, and kill-switch action is linked in a SHA-256 hash chain:
 
 ```bash
 door audit
 door audit --verify
+# {"ok":true,"checked":42,"count":42,"last_id":42,"head_hash":"9f2c...","checkpoint":"meta"}
 ```
+
+Each row's hash covers the previous row's hash and the row's own id and fields. New rows use hash scheme v2, which length-prefixes every field, so moving text across a field boundary (for example a `|` from `subject` into `action`) changes the hash. Rows written by older door releases keep the original v1 scheme and still verify; the `hash_version` column records which scheme each row uses, and a v1 row after a v2 row is rejected.
+
+A hash chain alone cannot show that its newest rows were deleted. Door therefore keeps a checkpoint of the head (`last_id`, row count, `head_hash`) in the state DB's `meta` table, updated with every audit write, and `--verify` fails if the log no longer reaches it. A database that predates checkpoints is anchored at its current head on first start. A checkpoint that no longer matches is never silently moved forward, so the failure persists until an operator investigates.
+
+Someone with write access to the state DB can rewrite the `meta` checkpoint too. To catch that, mirror the checkpoint outside the database:
+
+```bash
+door server --config door.dcf --audit-anchor /var/lib/door/audit.anchor
+```
+
+The file holds `<last_id> <count> <head_hash>` and is compared on every verify (`"checkpoint":"meta+file"`). For stronger guarantees, ship `last_id` and `head_hash` from `door audit --verify` to an external log system regularly.
+
+A read error part-way through verification reports `"ok":false`.

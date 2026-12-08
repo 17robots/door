@@ -1,6 +1,7 @@
 // DCF configuration loader for door (`door.dcf`): targets, protocols, JIT approval rules, and RBAC roles.
 
 use "core/bytes"
+use "core/io"
 use "heap/container/array"
 use "heap/mem"
 use "heap/strings"
@@ -35,36 +36,81 @@ pub struct DoorLoadResult {
   error: str,
 }
 
-fn dcf_str(v: *const dcf.Value, fallback: str) str {
-  if !dcf.is_missing(v) && dcf.kind(v) == .String { return v.text }
-  return fallback
+// Reads typed DCF fields; the first wrong-typed or out-of-range field sets `error`
+// instead of silently falling back to a default (e.g. `require_approval = "true"`).
+struct FieldReader {
+  arena: *mem.Arena,
+  scope: str,
+  error: str,
 }
 
-fn dcf_bool(v: *const dcf.Value, fallback: bool) bool {
-  if !dcf.is_missing(v) && dcf.kind(v) == .Bool { return v.boolean }
-  return fallback
+fn fr_fail(r: *FieldReader, key: str, msg: str) {
+  if r.error.len == 0 { r.error = strings.format(r.arena, "{}: '{}' {}", r.scope, key, msg) }
 }
 
-fn dcf_i64(v: *const dcf.Value, fallback: i64) i64 {
-  if !dcf.is_missing(v) && dcf.kind(v) == .Integer && !v.negative { return #cast(i64, v.magnitude) }
-  return fallback
-}
-
-fn dcf_str_list(arena: *mem.Arena, v: *const dcf.Value) []str {
-  out := array.make<str>(arena)
-  if dcf.is_missing(v) { return out.items }
-  if dcf.kind(v) == .String && v.text.len > 0 {
-    array.push(&out, v.text)
-    return out.items
+fn fr_str(r: *FieldReader, node: *const dcf.Value, key: str, fallback: str) str {
+  v := dcf.get(node, key)
+  if dcf.is_missing(v) { return fallback }
+  if dcf.kind(v) != .String {
+    fr_fail(r, key, "must be a string")
+    return fallback
   }
-  if dcf.kind(v) == .List {
-    c := v.first
-    for c != nil {
-      if dcf.kind(c) == .String && c.text.len > 0 { array.push(&out, c.text) }
-      c = c.next
+  return v.text
+}
+
+fn fr_bool(r: *FieldReader, node: *const dcf.Value, key: str, fallback: bool) bool {
+  v := dcf.get(node, key)
+  if dcf.is_missing(v) { return fallback }
+  if dcf.kind(v) != .Bool {
+    fr_fail(r, key, "must be true or false")
+    return fallback
+  }
+  return v.boolean
+}
+
+fn fr_int_range(r: *FieldReader, node: *const dcf.Value, key: str, fallback: i64, lo: i64, hi: i64) i64 {
+  v := dcf.get(node, key)
+  if dcf.is_missing(v) { return fallback }
+  if dcf.kind(v) != .Integer {
+    fr_fail(r, key, "must be an integer")
+    return fallback
+  }
+  if v.negative || v.magnitude < #cast(u64, lo) || v.magnitude > #cast(u64, hi) {
+    fr_fail(r, key, strings.format(r.arena, "must be between {} and {}", lo, hi))
+    return fallback
+  }
+  return #cast(i64, v.magnitude)
+}
+
+// A string or list of strings. `present` reports whether the key was set at all, so an
+// explicit empty list (deny everyone) can be told apart from a missing key (default).
+struct StrList {
+  items: []str,
+  present: bool,
+}
+
+fn fr_str_list(r: *FieldReader, node: *const dcf.Value, key: str) StrList {
+  out := array.make<str>(r.arena)
+  v := dcf.get(node, key)
+  if dcf.is_missing(v) { return StrList{ items: out.items, present: false } }
+  if dcf.kind(v) == .String {
+    if v.text.len > 0 { array.push(&out, v.text) }
+    return StrList{ items: out.items, present: true }
+  }
+  if dcf.kind(v) != .List {
+    fr_fail(r, key, "must be a string or a list of strings")
+    return StrList{ items: out.items, present: true }
+  }
+  c := v.first
+  for c != nil {
+    if dcf.kind(c) != .String {
+      fr_fail(r, key, "must contain only strings")
+    } else if c.text.len > 0 {
+      array.push(&out, c.text)
     }
+    c = c.next
   }
-  return out.items
+  return StrList{ items: out.items, present: true }
 }
 
 pub fn parse_door_config_source(arena: *mem.Arena, src: []const u8) DoorLoadResult {
@@ -75,31 +121,48 @@ pub fn parse_door_config_source(arena: *mem.Arena, src: []const u8) DoorLoadResu
   if dcf.kind(root) != .Table {
     return DoorLoadResult{ ok: false, error: "door config root must be a table" }
   }
+  rr := FieldReader{ arena: arena, scope: "config" }
   cfg := DoorConfigSpec{
-    name: dcf_str(dcf.get(root, "name"), "door-gateway"),
+    name: fr_str(&rr, root, "name", "door-gateway"),
   }
+  if rr.error.len > 0 { return DoorLoadResult{ ok: false, error: rr.error } }
 
   tlist := array.make<TargetSpec>(arena)
   tnode := dcf.get(root, "targets")
-  if !dcf.is_missing(tnode) && dcf.kind(tnode) == .Table {
+  if !dcf.is_missing(tnode) && dcf.kind(tnode) != .Table {
+    return DoorLoadResult{ ok: false, error: "'targets' must be a table" }
+  }
+  if !dcf.is_missing(tnode) {
     it := tnode.first
     for it != nil {
-      if dcf.kind(it) == .Table && it.key.len > 0 {
-        addr := dcf_str(dcf.get(it, "address"), "")
-        if addr.len == 0 {
-          return DoorLoadResult{ ok: false, error: strings.format(arena, "target '{}' missing 'address'", it.key) }
-        }
-        array.push(&tlist, TargetSpec{
-          name: it.key,
-          protocol: dcf_str(dcf.get(it, "protocol"), "tcp"),
-          address: addr,
-          description: dcf_str(dcf.get(it, "description"), ""),
-          max_session_secs: dcf_i64(dcf.get(it, "max_session_secs"), 3600),
-          require_approval: dcf_bool(dcf.get(it, "require_approval"), false),
-          record_session: dcf_bool(dcf.get(it, "record_session"), true),
-          allowed_roles: dcf_str_list(arena, dcf.get(it, "allowed_roles")),
-        })
+      if dcf.kind(it) != .Table || it.key.len == 0 {
+        return DoorLoadResult{ ok: false, error: strings.format(arena, "target '{}' must be a table", it.key) }
       }
+      r := FieldReader{ arena: arena, scope: strings.format(arena, "target '{}'", it.key) }
+      addr := fr_str(&r, it, "address", "")
+      if r.error.len == 0 && addr.len == 0 {
+        return DoorLoadResult{ ok: false, error: strings.format(arena, "target '{}' missing 'address'", it.key) }
+      }
+      roles := fr_str_list(&r, it, "allowed_roles")
+      allowed := roles.items
+      if !roles.present {
+        // Match the API: a target without allowed_roles is admin-only, never open to all.
+        dflt := array.make<str>(arena)
+        array.push(&dflt, "admin")
+        allowed = dflt.items
+      }
+      spec := TargetSpec{
+        name: it.key,
+        protocol: fr_str(&r, it, "protocol", "tcp"),
+        address: addr,
+        description: fr_str(&r, it, "description", ""),
+        max_session_secs: fr_int_range(&r, it, "max_session_secs", 3600, 1, MaxSessionSecs),
+        require_approval: fr_bool(&r, it, "require_approval", false),
+        record_session: fr_bool(&r, it, "record_session", true),
+        allowed_roles: allowed,
+      }
+      if r.error.len > 0 { return DoorLoadResult{ ok: false, error: r.error } }
+      array.push(&tlist, spec)
       it = it.next
     }
   }
@@ -107,15 +170,19 @@ pub fn parse_door_config_source(arena: *mem.Arena, src: []const u8) DoorLoadResu
 
   rlist := array.make<RoleSpec>(arena)
   rnode := dcf.get(root, "roles")
-  if !dcf.is_missing(rnode) && dcf.kind(rnode) == .Table {
+  if !dcf.is_missing(rnode) && dcf.kind(rnode) != .Table {
+    return DoorLoadResult{ ok: false, error: "'roles' must be a table" }
+  }
+  if !dcf.is_missing(rnode) {
     it := rnode.first
     for it != nil {
-      if dcf.kind(it) == .Table && it.key.len > 0 {
-        array.push(&rlist, RoleSpec{
-          name: it.key,
-          subjects: dcf_str_list(arena, dcf.get(it, "subjects")),
-        })
+      if dcf.kind(it) != .Table || it.key.len == 0 {
+        return DoorLoadResult{ ok: false, error: strings.format(arena, "role '{}' must be a table", it.key) }
       }
+      r := FieldReader{ arena: arena, scope: strings.format(arena, "role '{}'", it.key) }
+      subs := fr_str_list(&r, it, "subjects")
+      if r.error.len > 0 { return DoorLoadResult{ ok: false, error: r.error } }
+      array.push(&rlist, RoleSpec{ name: it.key, subjects: subs.items })
       it = it.next
     }
   }
@@ -130,9 +197,93 @@ pub fn load_door_config_file(arena: *mem.Arena, path: str) DoorLoadResult {
   return parse_door_config_source(arena, raw)
 }
 
+pub fn join_csv(arena: *mem.Arena, items: []const str) str {
+  b := strings.Builder{}
+  for i in 0..items.len {
+    if i > 0 { strings.append(arena, &b, ",") }
+    strings.append(arena, &b, items[i])
+  }
+  return strings.bytes(&b)
+}
+
+// Roles bound to `subject` by the config's `roles { <role> { subjects = [...] } }` block,
+// as a comma-separated list ("" when none). Applied to dial-cert-authenticated subjects.
+pub fn roles_for_subject(arena: *mem.Arena, roles: []const RoleSpec, subject: str) str {
+  out := array.make<str>(arena)
+  for r in roles {
+    for s in r.subjects {
+      if bytes.equal(s, subject) {
+        array.push(&out, r.name)
+        break
+      }
+    }
+  }
+  return join_csv(arena, out.items)
+}
+
+pub struct ConfigSyncResult {
+  upserted: usize,
+  unchanged: usize,
+  deleted: usize,
+}
+
+fn target_spec_record(arena: *mem.Arena, t: *const TargetSpec) TargetRecord {
+  return TargetRecord{
+    name: t.name,
+    protocol: t.protocol,
+    address: t.address,
+    description: t.description,
+    max_session_secs: t.max_session_secs,
+    require_approval: t.require_approval,
+    record_session: t.record_session,
+    allowed_roles: join_csv(arena, t.allowed_roles),
+    source: "config",
+  }
+}
+
+fn target_same(a: *const TargetRecord, b: *const TargetRecord) bool {
+  return bytes.equal(a.protocol, b.protocol) && bytes.equal(a.address, b.address) && bytes.equal(a.description, b.description) && a.max_session_secs == b.max_session_secs && a.require_approval == b.require_approval && a.record_session == b.record_session && bytes.equal(a.allowed_roles, b.allowed_roles) && bytes.equal(a.source, b.source)
+}
+
+// Makes the store's config-sourced targets match `specs`: upserts every declared target
+// (claiming it as source "config") and deletes config-sourced targets that are no longer
+// declared. API-created targets are never touched. Every change is audited.
+pub fn sync_config_targets(arena: *mem.Arena, store: *const DoorStore, specs: []const TargetSpec, cfg_file: str) ConfigSyncResult!io.IoErr {
+  res := ConfigSyncResult{}
+  for i in 0..specs.len {
+    rec := target_spec_record(arena, &specs[i])
+    empty_t := TargetRecord{}
+    prev := get_target(arena, store, rec.name) catch empty_t
+    if prev.name.len > 0 && target_same(&prev, &rec) {
+      res.unchanged += 1
+      continue
+    }
+    try upsert_config_target(store, &rec)
+    try record_door_audit(store, "config", "target_upsert", rec.name, "ok", strings.format(arena, "source=config file={} address={} roles={}", cfg_file, rec.address, rec.allowed_roles))
+    res.upserted += 1
+  }
+  existing := try list_targets(arena, store)
+  for t in existing {
+    if !bytes.equal(t.source, "config") { continue }
+    declared := false
+    for sp in specs {
+      if bytes.equal(sp.name, t.name) {
+        declared = true
+        break
+      }
+    }
+    if declared { continue }
+    _ = try delete_target(store, t.name)
+    try record_door_audit(store, "config", "target_delete", t.name, "ok", strings.format(arena, "removed from config file={}", cfg_file))
+    res.deleted += 1
+  }
+  return res
+}
+
+// True when any of the user's roles is admin/"*", or appears in the target's allow-list.
+// An empty allow-list denies everyone (including admin): a target must name who may use it.
 pub fn roles_csv_allows(user_roles_csv: str, target_allowed_csv: str) bool {
-  if target_allowed_csv.len == 0 { return true }
-  // Admin role always allowed
+  if trim_ascii(target_allowed_csv).len == 0 { return false }
   upos: usize = 0
   for upos < user_roles_csv.len {
     uc := upos

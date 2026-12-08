@@ -31,7 +31,7 @@ door server --dev --dial-addr http://127.0.0.1:8200
 
 - **Control Plane & Web Console**: `http://127.0.0.1:9200/ui`
 - **Audited Tunnel Data Plane**: `127.0.0.1:9202`
-- **Dev Admin Token**: `door-dev-admin`
+- **Dev Admin Token**: `door-dev-admin` (dev only: refused without `--dev`, and revoked the first time the same state DB is started without `--dev`)
 
 Register a private target and connect through an audited zero-trust local tunnel:
 
@@ -55,5 +55,7 @@ door connect prod-db --via-dial --listen-port 15432
 export DOOR_VIA_DIAL=1
 door connect prod-db
 ```
+
+Door also checks the certificate's subject against `door.dcf` RBAC: the subject must be listed under `roles { <role> { subjects = [...] } }` for a role that the target's `allowed_roles` permits. The certificate's target scope alone is not enough.
 
 Then connect your regular client (`psql -h 127.0.0.1 -p 15432`, `ssh -p 2222 user@127.0.0.1`, `redis-cli`, etc.) — the backend service never needs to be exposed on your house or public network.

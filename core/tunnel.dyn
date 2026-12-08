@@ -20,12 +20,20 @@ use "std/sync"
 use "std/thread/posix"
 use "std/time"
 
+// Upper bound on concurrent live tunnels. A tunnel that cannot get a slot is refused
+// ("ERR gateway at capacity") rather than streamed, because an unregistered tunnel
+// would be unreachable by the kill switch and the session deadline.
+pub const MaxTunnelSlots: usize = 1024
+
 pub struct ActiveTunnelSlot {
   in_use: bool,
   session_id: [64]u8,
   session_id_len: usize,
   client_fd: socket.Descriptor,
   upstream_fd: socket.Descriptor,
+  // Unix seconds at which the reaper shuts the tunnel (the session's expires_at).
+  deadline: i64,
+  expired: bool,
 }
 
 pub struct TunnelServer {
@@ -38,8 +46,11 @@ pub struct TunnelServer {
   running: atomic.AtomicU32,
   active_conns: atomic.AtomicU32,
   thread: *posix.Thread,
+  reaper: *posix.Thread,
   slots_lock: sync.Mutex,
-  slots: [64]ActiveTunnelSlot,
+  // Effective capacity (<= MaxTunnelSlots); tests lower it to exercise the full path.
+  max_tunnels: usize,
+  slots: [1024]ActiveTunnelSlot,
 }
 
 fn parse_host_port(addr: str) struct_hp {
@@ -132,22 +143,53 @@ struct TunnelConnCtx {
   ready_lock: sync.Mutex,
 }
 
-fn tunnel_register_active(ts: *TunnelServer, sid: str, cfd: socket.Descriptor, ufd: socket.Descriptor) isize {
+// Claims a slot for a live tunnel; -1 when the gateway is at capacity.
+fn tunnel_register_active(ts: *TunnelServer, sid: str, cfd: socket.Descriptor, ufd: socket.Descriptor, deadline: i64) isize {
   sync.lock(&ts.slots_lock)
   defer sync.unlock(&ts.slots_lock)
-  for i in 0..ts.slots.len {
+  cap := ts.max_tunnels
+  if cap == 0 || cap > ts.slots.len { cap = ts.slots.len }
+  if sid.len > 64 { return -1 }
+  for i in 0..cap {
     if !ts.slots[i].in_use {
       ts.slots[i].in_use = true
-      clen := sid.len
-      if clen > 64 { clen = 64 }
-      for k in 0..clen { ts.slots[i].session_id[k] = sid[k] }
-      ts.slots[i].session_id_len = clen
+      for k in 0..sid.len { ts.slots[i].session_id[k] = sid[k] }
+      ts.slots[i].session_id_len = sid.len
       ts.slots[i].client_fd = cfd
       ts.slots[i].upstream_fd = ufd
+      ts.slots[i].deadline = deadline
+      ts.slots[i].expired = false
       return #cast(isize, i)
     }
   }
   return -1
+}
+
+// Shuts down every live tunnel whose session deadline has passed. Returns how many it cut.
+pub fn tunnel_reap_expired(ts: *TunnelServer, now: i64) usize {
+  n: usize = 0
+  sync.lock(&ts.slots_lock)
+  for i in 0..ts.slots.len {
+    if !ts.slots[i].in_use || ts.slots[i].expired { continue }
+    if ts.slots[i].deadline > 0 && now >= ts.slots[i].deadline {
+      _ = socket.shutdown(ts.slots[i].client_fd, socket.ShutdownBoth) catch {}
+      _ = socket.shutdown(ts.slots[i].upstream_fd, socket.ShutdownBoth) catch {}
+      ts.slots[i].expired = true
+      n += 1
+    }
+  }
+  sync.unlock(&ts.slots_lock)
+  return n
+}
+
+fn tunnel_reaper_loop(ts: *TunnelServer) isize {
+  sync.lock(&ts.slots_lock)
+  sync.unlock(&ts.slots_lock)
+  for atomic.load_u32(&ts.running, atomic.SeqCst) != 0 {
+    _ = tunnel_reap_expired(ts, now_unix_secs())
+    time.sleep(200 * time.Millisecond)
+  }
+  return 0
 }
 
 fn tunnel_unregister_active(ts: *TunnelServer, slot: isize) {
@@ -213,7 +255,7 @@ fn tunnel_handle_conn(ctx: *TunnelConnCtx) isize {
   sync.lock(ts.store_lock)
   empty_s := SessionRecord{}
   sess := get_session(arena, ts.store, sid) catch empty_s
-  if sess.id.len == 0 || !bytes.equal(sess.grant_hash, ghash) {
+  if sess.id.len == 0 || sess.grant_hash.len == 0 || !bytes.equal(sess.grant_hash, ghash) {
     sync.unlock(ts.store_lock)
     _ = net.connection_write(&client, "ERR unauthorized session grant\n") catch {}
     return 0
@@ -223,7 +265,7 @@ fn tunnel_handle_conn(ctx: *TunnelConnCtx) isize {
     _ = net.connection_write(&client, "ERR session already used or revoked\n") catch {}
     return 0
   }
-  if now_unix_secs() > sess.expires_at {
+  if now_unix_secs() >= sess.expires_at {
     _ = update_session_state(ts.store, sid, "expired", 0, 0, "", now_unix_secs()) catch {}
     sync.unlock(ts.store_lock)
     _ = net.connection_write(&client, "ERR session grant expired\n") catch {}
@@ -232,8 +274,6 @@ fn tunnel_handle_conn(ctx: *TunnelConnCtx) isize {
   empty_t := TargetRecord{}
   tgt := get_target(arena, ts.store, sess.target_name) catch empty_t
   record_on := tgt.record_session
-  _ = update_session_state(ts.store, sid, "active", 0, 0, "", 0) catch {}
-  _ = record_door_audit(ts.store, sess.subject, "session_connect", sess.target_name, "ok", strings.format(arena, "sid={}", sid)) catch {}
   sync.unlock(ts.store_lock)
 
   // 3. Connect to private backend target
@@ -246,10 +286,30 @@ fn tunnel_handle_conn(ctx: *TunnelConnCtx) isize {
   }
   defer net.connection_close(&upstream)
 
-  net.connection_write(&client, "OK\n") catch { return 0 }
-
-  slot := tunnel_register_active(ts, sid, #cast(socket.Descriptor, client.descriptor), #cast(socket.Descriptor, upstream.descriptor))
+  // 3b. Register with the kill switch / deadline reaper BEFORE consuming the grant.
+  // Never stream an unregistered tunnel.
+  slot := tunnel_register_active(ts, sid, #cast(socket.Descriptor, client.descriptor), #cast(socket.Descriptor, upstream.descriptor), sess.expires_at)
+  if slot < 0 {
+    _ = net.connection_write(&client, "ERR gateway at capacity\n") catch {}
+    return 0
+  }
   defer tunnel_unregister_active(ts, slot)
+
+  // 3c. Re-check and consume the grant now that the tunnel is reachable by terminate:
+  // a terminate that landed after step 2 is seen here; one that lands after this
+  // point finds the registered slot and shuts it down.
+  sync.lock(ts.store_lock)
+  activated := activate_session(ts.store, sid) catch false
+  if activated {
+    _ = record_door_audit(ts.store, sess.subject, "session_connect", sess.target_name, "ok", strings.format(arena, "sid={}", sid)) catch {}
+  }
+  sync.unlock(ts.store_lock)
+  if !activated {
+    _ = net.connection_write(&client, "ERR session already used or revoked\n") catch {}
+    return 0
+  }
+
+  net.connection_write(&client, "OK\n") catch { return 0 }
 
   // 4. Full-duplex audited TCP streaming with bounded transcript capture
   rec_in := mem.push_bytes(arena, 8192)
@@ -278,7 +338,11 @@ fn tunnel_handle_conn(ctx: *TunnelConnCtx) isize {
   sync.lock(ts.store_lock)
   cur_s := get_session(arena, ts.store, sid) catch empty_s
   final_st: str = "closed"
-  if bytes.equal(cur_s.status, "terminated") { final_st = "terminated" }
+  if bytes.equal(cur_s.status, "terminated") {
+    final_st = "terminated"
+  } else if now_unix_secs() >= sess.expires_at {
+    final_st = "expired"
+  }
   _ = update_session_state(ts.store, sid, final_st, p_in.bytes_moved, p_out.bytes_moved, rec_str, now_unix_secs()) catch {}
   _ = record_door_audit(ts.store, sess.subject, "session_close", sess.target_name, "ok", strings.format(arena, "sid={} in={} out={} status={}", sid, p_in.bytes_moved, p_out.bytes_moved, final_st)) catch {}
   sync.unlock(ts.store_lock)
@@ -342,13 +406,25 @@ pub fn start_tunnel_server(
   ts.port = port
   ts.listener = listener
   ts.slots_lock = sync.mutex()
+  ts.max_tunnels = MaxTunnelSlots
   atomic.store_u32(&ts.running, 1, atomic.SeqCst)
   atomic.store_u32(&ts.active_conns, 0, atomic.SeqCst)
   sync.lock(&ts.slots_lock)
   no_t: *posix.Thread = nil
   ts.thread = posix.spawn<TunnelServer>(own, 256 * mem.KiB, tunnel_accept_loop, ts) catch no_t
+  if ts.thread != nil {
+    ts.reaper = posix.spawn<TunnelServer>(own, 128 * mem.KiB, tunnel_reaper_loop, ts) catch no_t
+  }
   sync.unlock(&ts.slots_lock)
-  if ts.thread == nil {
+  if ts.thread == nil || ts.reaper == nil {
+    atomic.store_u32(&ts.running, 0, atomic.SeqCst)
+    if ts.thread != nil {
+      waddr := socket.ipv4(127, 0, 0, 1, port)
+      empty_c := net.Connection{}
+      w := net.connect_tcp_ipv4(&waddr) catch empty_c
+      if w.descriptor > 0 { net.connection_close(&w) }
+      _ = posix.join(ts.thread) catch {}
+    }
     net.listener_close(&listener)
     mem.arena_release(own)
     fail .InvalidInput
@@ -374,6 +450,9 @@ pub fn stop_tunnel_server(ts: *TunnelServer) {
   if w.descriptor > 0 { net.connection_close(&w) }
   if ts.thread != nil {
     _ = posix.join(ts.thread) catch {}
+  }
+  if ts.reaper != nil {
+    _ = posix.join(ts.reaper) catch {}
   }
   for _ in 0..200 {
     if atomic.load_u32(&ts.active_conns, atomic.SeqCst) == 0 { break }

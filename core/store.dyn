@@ -3,6 +3,7 @@
 
 use "core/bytes"
 use "core/io"
+use "core/parse"
 use "heap/container/array"
 use "heap/mem"
 use "heap/strings"
@@ -11,11 +12,26 @@ use sq "vendor/sqlite"
 
 const DoorSchemaSql: str = "CREATE TABLE IF NOT EXISTS targets (name TEXT PRIMARY KEY, protocol TEXT NOT NULL, address TEXT NOT NULL, description TEXT NOT NULL DEFAULT '', max_session_secs INTEGER NOT NULL DEFAULT 3600, require_approval INTEGER NOT NULL DEFAULT 0, record_session INTEGER NOT NULL DEFAULT 1, allowed_roles TEXT NOT NULL DEFAULT '', updated_at INTEGER NOT NULL); CREATE TABLE IF NOT EXISTS sessions (id TEXT PRIMARY KEY, subject TEXT NOT NULL, target_name TEXT NOT NULL, target_address TEXT NOT NULL, protocol TEXT NOT NULL, grant_hash TEXT NOT NULL, status TEXT NOT NULL, reason TEXT NOT NULL DEFAULT '', bytes_in INTEGER NOT NULL DEFAULT 0, bytes_out INTEGER NOT NULL DEFAULT 0, recording TEXT NOT NULL DEFAULT '', expires_at INTEGER NOT NULL, created_at INTEGER NOT NULL, ended_at INTEGER NOT NULL DEFAULT 0); CREATE TABLE IF NOT EXISTS access_requests (id TEXT PRIMARY KEY, subject TEXT NOT NULL, target_name TEXT NOT NULL, reason TEXT NOT NULL DEFAULT '', status TEXT NOT NULL, reviewer TEXT NOT NULL DEFAULT '', session_id TEXT NOT NULL DEFAULT '', created_at INTEGER NOT NULL, decided_at INTEGER NOT NULL DEFAULT 0); CREATE TABLE IF NOT EXISTS tokens (id TEXT PRIMARY KEY, subject TEXT NOT NULL, roles TEXT NOT NULL, token_hash TEXT NOT NULL UNIQUE, expires_at INTEGER NOT NULL DEFAULT 0, revoked INTEGER NOT NULL DEFAULT 0, created_at INTEGER NOT NULL); CREATE TABLE IF NOT EXISTS audit_log (id INTEGER PRIMARY KEY AUTOINCREMENT, subject TEXT NOT NULL, action TEXT NOT NULL, target TEXT NOT NULL, outcome TEXT NOT NULL, detail TEXT NOT NULL, created_at INTEGER NOT NULL, prev_hash TEXT NOT NULL DEFAULT '', entry_hash TEXT NOT NULL DEFAULT '');"
 
+// Hard upper bounds for durations accepted from the API and the config file.
+// Values are validated against these before any arithmetic, so `now + ttl` cannot overflow.
+pub const MaxSessionSecs: i64 = 86400
+pub const MaxTokenTtlSecs: i64 = 31536000
+
+// The well-known `door server --dev` admin token. Non-dev starts revoke it.
+pub const DevAdminToken: str = "door-dev-admin"
+
+// Audit hash scheme versions. v1 joined fields with an unescaped `|` (ambiguous);
+// v2 length-prefixes every field and binds the row id. Legacy v1 rows still verify.
+pub const AuditHashVersionLegacy: i64 = 1
+pub const AuditHashVersion: i64 = 2
+
 pub struct DoorStore {
   db: sq.Database,
   db_path: str,
   signing_key: [32]u8,
   open: bool,
+  // Optional sidecar file mirroring the audit checkpoint (`--audit-anchor`).
+  audit_anchor_path: str,
 }
 
 pub struct TargetRecord {
@@ -28,6 +44,8 @@ pub struct TargetRecord {
   record_session: bool,
   allowed_roles: str,
   updated_at: i64,
+  // "config" when declared in door.dcf, "api" otherwise.
+  source: str,
 }
 
 pub struct SessionRecord {
@@ -57,6 +75,11 @@ pub struct AccessRequestRecord {
   session_id: str,
   created_at: i64,
   decided_at: i64,
+  // Requester credential, captured so approval can re-run the access check.
+  requester_roles: str,
+  requester_token_id: str,
+  requester_cert_targets: str,
+  via_cert: bool,
 }
 
 pub struct DoorTokenRecord {
@@ -79,13 +102,24 @@ pub struct AuditRecord {
   created_at: i64,
   prev_hash: str,
   entry_hash: str,
+  hash_version: i64,
+}
+
+pub struct AuditCheckpoint {
+  present: bool,
+  last_id: i64,
+  count: i64,
+  head_hash: str,
 }
 
 pub struct AuditVerifyResult {
   ok: bool,
   checked: usize,
   broken_id: i64,
+  last_id: i64,
   head_hash: str,
+  // Which checkpoints were compared: "none", "meta" or "meta+file".
+  checkpoint: str,
   error: str,
 }
 
@@ -116,7 +150,53 @@ pub fn open_door_store(arena: *mem.Arena, db_path: str) DoorStore!io.IoErr {
   sb := mem.push_bytes(arena, DoorSchemaSql.len + 1)
   try sq.execute(db, DoorSchemaSql, sb)
   sk := try generate_key32()
-  return DoorStore{ db: db, db_path: strings.clone(arena, db_path), signing_key: sk, open: true }
+  store := DoorStore{ db: db, db_path: strings.clone(arena, db_path), signing_key: sk, open: true }
+  try migrate_door_schema(&store)
+  return store
+}
+
+fn exec_sql(store: *const DoorStore, sql: str) !io.IoErr {
+  a := mem.arena_alloc(0)
+  defer mem.arena_release(a)
+  buf := mem.push_bytes(a, sql.len + 1)
+  try sq.execute(store.db, sql, buf)
+}
+
+fn column_exists(store: *const DoorStore, table: str, column: str) bool!io.IoErr {
+  a := mem.arena_alloc(0)
+  defer mem.arena_release(a)
+  q := try sq.prepare(store.db, strings.format(a, "SELECT COUNT(*) FROM pragma_table_info('{}') WHERE name = ?", table))
+  defer sq.finalize(&q.statement)
+  try sq.bind_text(&q.statement, 1, column)
+  if !(try sq.next(&q.statement)) { return false }
+  return sq.integer(&q.statement, 0) > 0
+}
+
+fn ensure_column(store: *const DoorStore, table: str, column: str, decl: str) !io.IoErr {
+  if try column_exists(store, table, column) { return }
+  a := mem.arena_alloc(0)
+  defer mem.arena_release(a)
+  try exec_sql(store, strings.format(a, "ALTER TABLE {} ADD COLUMN {} {}", table, column, decl))
+}
+
+// Brings an existing state DB up to the current schema. Idempotent.
+// Existing audit rows default to hash_version 1 (the legacy scheme) so they keep verifying.
+pub fn migrate_door_schema(store: *const DoorStore) !io.IoErr {
+  try ensure_column(store, "targets", "source", "TEXT NOT NULL DEFAULT 'api'")
+  try ensure_column(store, "access_requests", "requester_roles", "TEXT NOT NULL DEFAULT ''")
+  try ensure_column(store, "access_requests", "requester_token_id", "TEXT NOT NULL DEFAULT ''")
+  try ensure_column(store, "access_requests", "requester_cert_targets", "TEXT NOT NULL DEFAULT ''")
+  try ensure_column(store, "access_requests", "via_cert", "INTEGER NOT NULL DEFAULT 0")
+  try ensure_column(store, "audit_log", "hash_version", "INTEGER NOT NULL DEFAULT 1")
+  try exec_sql(store, "CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT NOT NULL)")
+  // Trust-on-first-use: anchor the current audit head if no checkpoint exists yet.
+  a := mem.arena_alloc(0)
+  defer mem.arena_release(a)
+  ck := try read_meta_checkpoint(a, store)
+  if !ck.present {
+    head := try read_audit_head(a, store)
+    if head.present { try write_meta_checkpoint(a, store, &head) }
+  }
 }
 
 pub fn close_door_store(store: *DoorStore) {
@@ -127,11 +207,25 @@ pub fn close_door_store(store: *DoorStore) {
 
 // --- Targets ---
 
+const TargetCols: str = "name, protocol, address, description, max_session_secs, require_approval, record_session, allowed_roles, updated_at, source"
+
+// API upsert. A new target is recorded as source "api"; updating an existing target
+// keeps its source, so a config-declared target stays owned by the config file.
 pub fn upsert_target(store: *const DoorStore, t: *const TargetRecord) !io.IoErr {
-  prep := try sq.prepare(
-    store.db,
-    "INSERT INTO targets (name, protocol, address, description, max_session_secs, require_approval, record_session, allowed_roles, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT(name) DO UPDATE SET protocol=excluded.protocol, address=excluded.address, description=excluded.description, max_session_secs=excluded.max_session_secs, require_approval=excluded.require_approval, record_session=excluded.record_session, allowed_roles=excluded.allowed_roles, updated_at=excluded.updated_at",
-  )
+  try upsert_target_from(store, t, "api", false)
+}
+
+// Config upsert: the target is (re)claimed by door.dcf, source "config".
+pub fn upsert_config_target(store: *const DoorStore, t: *const TargetRecord) !io.IoErr {
+  try upsert_target_from(store, t, "config", true)
+}
+
+fn upsert_target_from(store: *const DoorStore, t: *const TargetRecord, source: str, claim: bool) !io.IoErr {
+  sql: str = "INSERT INTO targets (name, protocol, address, description, max_session_secs, require_approval, record_session, allowed_roles, updated_at, source) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT(name) DO UPDATE SET protocol=excluded.protocol, address=excluded.address, description=excluded.description, max_session_secs=excluded.max_session_secs, require_approval=excluded.require_approval, record_session=excluded.record_session, allowed_roles=excluded.allowed_roles, updated_at=excluded.updated_at"
+  if claim {
+    sql = "INSERT INTO targets (name, protocol, address, description, max_session_secs, require_approval, record_session, allowed_roles, updated_at, source) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT(name) DO UPDATE SET protocol=excluded.protocol, address=excluded.address, description=excluded.description, max_session_secs=excluded.max_session_secs, require_approval=excluded.require_approval, record_session=excluded.record_session, allowed_roles=excluded.allowed_roles, updated_at=excluded.updated_at, source=excluded.source"
+  }
+  prep := try sq.prepare(store.db, sql)
   defer sq.finalize(&prep.statement)
   ra: i64 = 0
   if t.require_approval { ra = 1 }
@@ -146,52 +240,50 @@ pub fn upsert_target(store: *const DoorStore, t: *const TargetRecord) !io.IoErr 
   try sq.bind_i64(&prep.statement, 7, rs)
   try sq.bind_text(&prep.statement, 8, t.allowed_roles)
   try sq.bind_i64(&prep.statement, 9, now_unix_secs())
+  try sq.bind_text(&prep.statement, 10, source)
   _ = try sq.step(&prep.statement)
 }
 
-pub fn get_target(arena: *mem.Arena, store: *const DoorStore, name: str) TargetRecord!io.IoErr {
-  q := try sq.prepare(store.db, "SELECT name, protocol, address, description, max_session_secs, require_approval, record_session, allowed_roles, updated_at FROM targets WHERE name = ?")
-  defer sq.finalize(&q.statement)
-  try sq.bind_text(&q.statement, 1, name)
-  if !(try sq.next(&q.statement)) { fail .NotFound }
+fn read_target_row(arena: *mem.Arena, st: *const sq.Statement) TargetRecord {
   return TargetRecord{
-    name: sq.text(arena, &q.statement, 0),
-    protocol: sq.text(arena, &q.statement, 1),
-    address: sq.text(arena, &q.statement, 2),
-    description: sq.text(arena, &q.statement, 3),
-    max_session_secs: sq.integer(&q.statement, 4),
-    require_approval: sq.integer(&q.statement, 5) != 0,
-    record_session: sq.integer(&q.statement, 6) != 0,
-    allowed_roles: sq.text(arena, &q.statement, 7),
-    updated_at: sq.integer(&q.statement, 8),
+    name: sq.text(arena, st, 0),
+    protocol: sq.text(arena, st, 1),
+    address: sq.text(arena, st, 2),
+    description: sq.text(arena, st, 3),
+    max_session_secs: sq.integer(st, 4),
+    require_approval: sq.integer(st, 5) != 0,
+    record_session: sq.integer(st, 6) != 0,
+    allowed_roles: sq.text(arena, st, 7),
+    updated_at: sq.integer(st, 8),
+    source: sq.text(arena, st, 9),
   }
 }
 
+pub fn get_target(arena: *mem.Arena, store: *const DoorStore, name: str) TargetRecord!io.IoErr {
+  q := try sq.prepare(store.db, strings.format(arena, "SELECT {} FROM targets WHERE name = ?", TargetCols))
+  defer sq.finalize(&q.statement)
+  try sq.bind_text(&q.statement, 1, name)
+  if !(try sq.next(&q.statement)) { fail .NotFound }
+  return read_target_row(arena, &q.statement)
+}
+
 pub fn list_targets(arena: *mem.Arena, store: *const DoorStore) []TargetRecord!io.IoErr {
-  q := try sq.prepare(store.db, "SELECT name, protocol, address, description, max_session_secs, require_approval, record_session, allowed_roles, updated_at FROM targets ORDER BY name")
+  q := try sq.prepare(store.db, strings.format(arena, "SELECT {} FROM targets ORDER BY name", TargetCols))
   defer sq.finalize(&q.statement)
   rows := array.make<TargetRecord>(arena)
   for try sq.next(&q.statement) {
-    array.push(&rows, TargetRecord{
-      name: sq.text(arena, &q.statement, 0),
-      protocol: sq.text(arena, &q.statement, 1),
-      address: sq.text(arena, &q.statement, 2),
-      description: sq.text(arena, &q.statement, 3),
-      max_session_secs: sq.integer(&q.statement, 4),
-      require_approval: sq.integer(&q.statement, 5) != 0,
-      record_session: sq.integer(&q.statement, 6) != 0,
-      allowed_roles: sq.text(arena, &q.statement, 7),
-      updated_at: sq.integer(&q.statement, 8),
-    })
+    array.push(&rows, read_target_row(arena, &q.statement))
   }
   return rows.items
 }
 
-pub fn delete_target(store: *const DoorStore, name: str) !io.IoErr {
+// Deletes a target; returns whether it existed.
+pub fn delete_target(store: *const DoorStore, name: str) bool!io.IoErr {
   prep := try sq.prepare(store.db, "DELETE FROM targets WHERE name = ?")
   defer sq.finalize(&prep.statement)
   try sq.bind_text(&prep.statement, 1, name)
   _ = try sq.step(&prep.statement)
+  return sq.changes(store.db) > 0
 }
 
 // --- Sessions ---
@@ -215,53 +307,76 @@ pub fn create_session(store: *const DoorStore, s: *const SessionRecord) !io.IoEr
   _ = try sq.step(&prep.statement)
 }
 
-pub fn get_session(arena: *mem.Arena, store: *const DoorStore, id: str) SessionRecord!io.IoErr {
-  q := try sq.prepare(store.db, "SELECT id, subject, target_name, target_address, protocol, grant_hash, status, reason, bytes_in, bytes_out, recording, expires_at, created_at, ended_at FROM sessions WHERE id = ?")
-  defer sq.finalize(&q.statement)
-  try sq.bind_text(&q.statement, 1, id)
-  if !(try sq.next(&q.statement)) { fail .NotFound }
+const SessionCols: str = "id, subject, target_name, target_address, protocol, grant_hash, status, reason, bytes_in, bytes_out, recording, expires_at, created_at, ended_at"
+
+fn read_session_row(arena: *mem.Arena, st: *const sq.Statement) SessionRecord {
   return SessionRecord{
-    id: sq.text(arena, &q.statement, 0),
-    subject: sq.text(arena, &q.statement, 1),
-    target_name: sq.text(arena, &q.statement, 2),
-    target_address: sq.text(arena, &q.statement, 3),
-    protocol: sq.text(arena, &q.statement, 4),
-    grant_hash: sq.text(arena, &q.statement, 5),
-    status: sq.text(arena, &q.statement, 6),
-    reason: sq.text(arena, &q.statement, 7),
-    bytes_in: sq.integer(&q.statement, 8),
-    bytes_out: sq.integer(&q.statement, 9),
-    recording: sq.text(arena, &q.statement, 10),
-    expires_at: sq.integer(&q.statement, 11),
-    created_at: sq.integer(&q.statement, 12),
-    ended_at: sq.integer(&q.statement, 13),
+    id: sq.text(arena, st, 0),
+    subject: sq.text(arena, st, 1),
+    target_name: sq.text(arena, st, 2),
+    target_address: sq.text(arena, st, 3),
+    protocol: sq.text(arena, st, 4),
+    grant_hash: sq.text(arena, st, 5),
+    status: sq.text(arena, st, 6),
+    reason: sq.text(arena, st, 7),
+    bytes_in: sq.integer(st, 8),
+    bytes_out: sq.integer(st, 9),
+    recording: sq.text(arena, st, 10),
+    expires_at: sq.integer(st, 11),
+    created_at: sq.integer(st, 12),
+    ended_at: sq.integer(st, 13),
   }
 }
 
-pub fn list_sessions(arena: *mem.Arena, store: *const DoorStore, limit: i64) []SessionRecord!io.IoErr {
-  q := try sq.prepare(store.db, "SELECT id, subject, target_name, target_address, protocol, grant_hash, status, reason, bytes_in, bytes_out, recording, expires_at, created_at, ended_at FROM sessions ORDER BY created_at DESC LIMIT ?")
+pub fn get_session(arena: *mem.Arena, store: *const DoorStore, id: str) SessionRecord!io.IoErr {
+  q := try sq.prepare(store.db, strings.format(arena, "SELECT {} FROM sessions WHERE id = ?", SessionCols))
   defer sq.finalize(&q.statement)
-  try sq.bind_i64(&q.statement, 1, limit)
+  try sq.bind_text(&q.statement, 1, id)
+  if !(try sq.next(&q.statement)) { fail .NotFound }
+  return read_session_row(arena, &q.statement)
+}
+
+pub fn list_sessions(arena: *mem.Arena, store: *const DoorStore, limit: i64) []SessionRecord!io.IoErr {
+  return try list_sessions_scoped(arena, store, limit, "", true)
+}
+
+// Sessions visible to a caller: every session when `all`, otherwise only `subject`'s own.
+pub fn list_sessions_scoped(arena: *mem.Arena, store: *const DoorStore, limit: i64, subject: str, all: bool) []SessionRecord!io.IoErr {
+  where: str = "WHERE subject = ?"
+  if all { where = "" }
+  q := try sq.prepare(store.db, strings.format(arena, "SELECT {} FROM sessions {} ORDER BY created_at DESC LIMIT ?", SessionCols, where))
+  defer sq.finalize(&q.statement)
+  if all {
+    try sq.bind_i64(&q.statement, 1, limit)
+  } else {
+    try sq.bind_text(&q.statement, 1, subject)
+    try sq.bind_i64(&q.statement, 2, limit)
+  }
   rows := array.make<SessionRecord>(arena)
   for try sq.next(&q.statement) {
-    array.push(&rows, SessionRecord{
-      id: sq.text(arena, &q.statement, 0),
-      subject: sq.text(arena, &q.statement, 1),
-      target_name: sq.text(arena, &q.statement, 2),
-      target_address: sq.text(arena, &q.statement, 3),
-      protocol: sq.text(arena, &q.statement, 4),
-      grant_hash: sq.text(arena, &q.statement, 5),
-      status: sq.text(arena, &q.statement, 6),
-      reason: sq.text(arena, &q.statement, 7),
-      bytes_in: sq.integer(&q.statement, 8),
-      bytes_out: sq.integer(&q.statement, 9),
-      recording: sq.text(arena, &q.statement, 10),
-      expires_at: sq.integer(&q.statement, 11),
-      created_at: sq.integer(&q.statement, 12),
-      ended_at: sq.integer(&q.statement, 13),
-    })
+    array.push(&rows, read_session_row(arena, &q.statement))
   }
   return rows.items
+}
+
+// Atomically consumes a single-use grant: authorized -> active. False when the session
+// was already used, terminated or revoked in the meantime.
+pub fn activate_session(store: *const DoorStore, id: str) bool!io.IoErr {
+  prep := try sq.prepare(store.db, "UPDATE sessions SET status = 'active' WHERE id = ? AND status = 'authorized'")
+  defer sq.finalize(&prep.statement)
+  try sq.bind_text(&prep.statement, 1, id)
+  _ = try sq.step(&prep.statement)
+  return sq.changes(store.db) == 1
+}
+
+// Sets the grant hash of an approved JIT session exactly once (requester pickup).
+pub fn set_session_grant_once(store: *const DoorStore, id: str, grant_hash: str) bool!io.IoErr {
+  prep := try sq.prepare(store.db, "UPDATE sessions SET grant_hash = ? WHERE id = ? AND grant_hash = '' AND status = 'authorized'")
+  defer sq.finalize(&prep.statement)
+  try sq.bind_text(&prep.statement, 1, grant_hash)
+  try sq.bind_text(&prep.statement, 2, id)
+  _ = try sq.step(&prep.statement)
+  return sq.changes(store.db) == 1
 }
 
 pub fn update_session_state(store: *const DoorStore, id: str, status: str, bytes_in: i64, bytes_out: i64, recording: str, ended_at: i64) !io.IoErr {
@@ -281,68 +396,96 @@ pub fn update_session_state(store: *const DoorStore, id: str, status: str, bytes
 // --- JIT Break-Glass Approval Requests ---
 
 pub fn create_access_request(store: *const DoorStore, r: *const AccessRequestRecord) !io.IoErr {
-  prep := try sq.prepare(store.db, "INSERT INTO access_requests (id, subject, target_name, reason, status, reviewer, session_id, created_at, decided_at) VALUES (?, ?, ?, ?, 'pending', '', '', ?, 0)")
+  prep := try sq.prepare(store.db, "INSERT INTO access_requests (id, subject, target_name, reason, status, reviewer, session_id, created_at, decided_at, requester_roles, requester_token_id, requester_cert_targets, via_cert) VALUES (?, ?, ?, ?, 'pending', '', '', ?, 0, ?, ?, ?, ?)")
   defer sq.finalize(&prep.statement)
+  vc: i64 = 0
+  if r.via_cert { vc = 1 }
   try sq.bind_text(&prep.statement, 1, r.id)
   try sq.bind_text(&prep.statement, 2, r.subject)
   try sq.bind_text(&prep.statement, 3, r.target_name)
   try sq.bind_text(&prep.statement, 4, r.reason)
   try sq.bind_i64(&prep.statement, 5, r.created_at)
+  try sq.bind_text(&prep.statement, 6, r.requester_roles)
+  try sq.bind_text(&prep.statement, 7, r.requester_token_id)
+  try sq.bind_text(&prep.statement, 8, r.requester_cert_targets)
+  try sq.bind_i64(&prep.statement, 9, vc)
   _ = try sq.step(&prep.statement)
 }
 
-pub fn get_access_request(arena: *mem.Arena, store: *const DoorStore, id: str) AccessRequestRecord!io.IoErr {
-  q := try sq.prepare(store.db, "SELECT id, subject, target_name, reason, status, reviewer, session_id, created_at, decided_at FROM access_requests WHERE id = ?")
-  defer sq.finalize(&q.statement)
-  try sq.bind_text(&q.statement, 1, id)
-  if !(try sq.next(&q.statement)) { fail .NotFound }
+const RequestCols: str = "id, subject, target_name, reason, status, reviewer, session_id, created_at, decided_at, requester_roles, requester_token_id, requester_cert_targets, via_cert"
+
+fn read_request_row(arena: *mem.Arena, st: *const sq.Statement) AccessRequestRecord {
   return AccessRequestRecord{
-    id: sq.text(arena, &q.statement, 0),
-    subject: sq.text(arena, &q.statement, 1),
-    target_name: sq.text(arena, &q.statement, 2),
-    reason: sq.text(arena, &q.statement, 3),
-    status: sq.text(arena, &q.statement, 4),
-    reviewer: sq.text(arena, &q.statement, 5),
-    session_id: sq.text(arena, &q.statement, 6),
-    created_at: sq.integer(&q.statement, 7),
-    decided_at: sq.integer(&q.statement, 8),
+    id: sq.text(arena, st, 0),
+    subject: sq.text(arena, st, 1),
+    target_name: sq.text(arena, st, 2),
+    reason: sq.text(arena, st, 3),
+    status: sq.text(arena, st, 4),
+    reviewer: sq.text(arena, st, 5),
+    session_id: sq.text(arena, st, 6),
+    created_at: sq.integer(st, 7),
+    decided_at: sq.integer(st, 8),
+    requester_roles: sq.text(arena, st, 9),
+    requester_token_id: sq.text(arena, st, 10),
+    requester_cert_targets: sq.text(arena, st, 11),
+    via_cert: sq.integer(st, 12) != 0,
   }
 }
 
-pub fn list_access_requests(arena: *mem.Arena, store: *const DoorStore) []AccessRequestRecord!io.IoErr {
-  q := try sq.prepare(store.db, "SELECT id, subject, target_name, reason, status, reviewer, session_id, created_at, decided_at FROM access_requests ORDER BY created_at DESC LIMIT 100")
+pub fn get_access_request(arena: *mem.Arena, store: *const DoorStore, id: str) AccessRequestRecord!io.IoErr {
+  q := try sq.prepare(store.db, strings.format(arena, "SELECT {} FROM access_requests WHERE id = ?", RequestCols))
   defer sq.finalize(&q.statement)
+  try sq.bind_text(&q.statement, 1, id)
+  if !(try sq.next(&q.statement)) { fail .NotFound }
+  return read_request_row(arena, &q.statement)
+}
+
+pub fn list_access_requests(arena: *mem.Arena, store: *const DoorStore) []AccessRequestRecord!io.IoErr {
+  return try list_access_requests_scoped(arena, store, "", true)
+}
+
+// Requests visible to a caller: every request when `all`, otherwise only `subject`'s own.
+pub fn list_access_requests_scoped(arena: *mem.Arena, store: *const DoorStore, subject: str, all: bool) []AccessRequestRecord!io.IoErr {
+  where: str = "WHERE subject = ?"
+  if all { where = "" }
+  q := try sq.prepare(store.db, strings.format(arena, "SELECT {} FROM access_requests {} ORDER BY created_at DESC LIMIT 100", RequestCols, where))
+  defer sq.finalize(&q.statement)
+  if !all { try sq.bind_text(&q.statement, 1, subject) }
   rows := array.make<AccessRequestRecord>(arena)
   for try sq.next(&q.statement) {
-    array.push(&rows, AccessRequestRecord{
-      id: sq.text(arena, &q.statement, 0),
-      subject: sq.text(arena, &q.statement, 1),
-      target_name: sq.text(arena, &q.statement, 2),
-      reason: sq.text(arena, &q.statement, 3),
-      status: sq.text(arena, &q.statement, 4),
-      reviewer: sq.text(arena, &q.statement, 5),
-      session_id: sq.text(arena, &q.statement, 6),
-      created_at: sq.integer(&q.statement, 7),
-      decided_at: sq.integer(&q.statement, 8),
-    })
+    array.push(&rows, read_request_row(arena, &q.statement))
   }
   return rows.items
 }
 
-pub fn decide_access_request(store: *const DoorStore, id: str, status: str, reviewer: str, session_id: str) !io.IoErr {
-  prep := try sq.prepare(store.db, "UPDATE access_requests SET status = ?, reviewer = ?, session_id = ?, decided_at = ? WHERE id = ?")
+// Atomically moves a request from `from_status` to `to_status`. Returns false (and changes
+// nothing) when the request no longer has `from_status`, e.g. it was already decided.
+pub fn transition_access_request(store: *const DoorStore, id: str, from_status: str, to_status: str, reviewer: str) bool!io.IoErr {
+  prep := try sq.prepare(store.db, "UPDATE access_requests SET status = ?, reviewer = ?, decided_at = ? WHERE id = ? AND status = ?")
   defer sq.finalize(&prep.statement)
-  try sq.bind_text(&prep.statement, 1, status)
+  try sq.bind_text(&prep.statement, 1, to_status)
   try sq.bind_text(&prep.statement, 2, reviewer)
-  try sq.bind_text(&prep.statement, 3, session_id)
-  try sq.bind_i64(&prep.statement, 4, now_unix_secs())
-  try sq.bind_text(&prep.statement, 5, id)
+  try sq.bind_i64(&prep.statement, 3, now_unix_secs())
+  try sq.bind_text(&prep.statement, 4, id)
+  try sq.bind_text(&prep.statement, 5, from_status)
+  _ = try sq.step(&prep.statement)
+  return sq.changes(store.db) == 1
+}
+
+pub fn set_access_request_session(store: *const DoorStore, id: str, session_id: str) !io.IoErr {
+  prep := try sq.prepare(store.db, "UPDATE access_requests SET session_id = ? WHERE id = ?")
+  defer sq.finalize(&prep.statement)
+  try sq.bind_text(&prep.statement, 1, session_id)
+  try sq.bind_text(&prep.statement, 2, id)
   _ = try sq.step(&prep.statement)
 }
 
 // --- Tokens ---
 
+// ttl_secs == 0 stores a token that never expires (callers must opt in explicitly);
+// negative or over-long TTLs are rejected.
 pub fn upsert_door_token(arena: *mem.Arena, store: *const DoorStore, id: str, subject: str, roles: str, raw_token: str, ttl_secs: i64) !io.IoErr {
+  if ttl_secs < 0 || ttl_secs > MaxTokenTtlSecs { fail .InvalidInput }
   now := now_unix_secs()
   exp: i64 = 0
   if ttl_secs > 0 { exp = now + ttl_secs }
@@ -358,70 +501,177 @@ pub fn upsert_door_token(arena: *mem.Arena, store: *const DoorStore, id: str, su
   _ = try sq.step(&prep.statement)
 }
 
+const TokenCols: str = "id, subject, roles, token_hash, expires_at, revoked, created_at"
+
+fn read_token_row(arena: *mem.Arena, st: *const sq.Statement) DoorTokenRecord {
+  return DoorTokenRecord{
+    id: sq.text(arena, st, 0),
+    subject: sq.text(arena, st, 1),
+    roles: sq.text(arena, st, 2),
+    token_hash: sq.text(arena, st, 3),
+    expires_at: sq.integer(st, 4),
+    revoked: sq.integer(st, 5) != 0,
+    created_at: sq.integer(st, 6),
+  }
+}
+
+fn token_usable(rec: *const DoorTokenRecord) bool {
+  if rec.revoked { return false }
+  if rec.expires_at > 0 && now_unix_secs() > rec.expires_at { return false }
+  return true
+}
+
 pub fn lookup_door_token(arena: *mem.Arena, store: *const DoorStore, raw_token: str) DoorTokenRecord!io.IoErr {
   if raw_token.len == 0 { fail .PermissionDenied }
   th := sha256_hex(arena, raw_token)
-  q := try sq.prepare(store.db, "SELECT id, subject, roles, token_hash, expires_at, revoked, created_at FROM tokens WHERE token_hash = ?")
+  q := try sq.prepare(store.db, strings.format(arena, "SELECT {} FROM tokens WHERE token_hash = ?", TokenCols))
   defer sq.finalize(&q.statement)
   try sq.bind_text(&q.statement, 1, th)
   if !(try sq.next(&q.statement)) { fail .PermissionDenied }
-  rec := DoorTokenRecord{
-    id: sq.text(arena, &q.statement, 0),
-    subject: sq.text(arena, &q.statement, 1),
-    roles: sq.text(arena, &q.statement, 2),
-    token_hash: sq.text(arena, &q.statement, 3),
-    expires_at: sq.integer(&q.statement, 4),
-    revoked: sq.integer(&q.statement, 5) != 0,
-    created_at: sq.integer(&q.statement, 6),
-  }
-  if rec.revoked { fail .PermissionDenied }
-  if rec.expires_at > 0 && now_unix_secs() > rec.expires_at { fail .PermissionDenied }
+  rec := read_token_row(arena, &q.statement)
+  if !token_usable(&rec) { fail .PermissionDenied }
+  return rec
+}
+
+// A token by id that is still usable (not revoked, not expired).
+pub fn get_usable_door_token(arena: *mem.Arena, store: *const DoorStore, id: str) DoorTokenRecord!io.IoErr {
+  q := try sq.prepare(store.db, strings.format(arena, "SELECT {} FROM tokens WHERE id = ?", TokenCols))
+  defer sq.finalize(&q.statement)
+  try sq.bind_text(&q.statement, 1, id)
+  if !(try sq.next(&q.statement)) { fail .NotFound }
+  rec := read_token_row(arena, &q.statement)
+  if !token_usable(&rec) { fail .PermissionDenied }
   return rec
 }
 
 pub fn list_door_tokens(arena: *mem.Arena, store: *const DoorStore) []DoorTokenRecord!io.IoErr {
-  q := try sq.prepare(store.db, "SELECT id, subject, roles, token_hash, expires_at, revoked, created_at FROM tokens ORDER BY created_at DESC")
+  q := try sq.prepare(store.db, strings.format(arena, "SELECT {} FROM tokens ORDER BY created_at DESC", TokenCols))
   defer sq.finalize(&q.statement)
   rows := array.make<DoorTokenRecord>(arena)
   for try sq.next(&q.statement) {
-    array.push(&rows, DoorTokenRecord{
-      id: sq.text(arena, &q.statement, 0),
-      subject: sq.text(arena, &q.statement, 1),
-      roles: sq.text(arena, &q.statement, 2),
-      token_hash: sq.text(arena, &q.statement, 3),
-      expires_at: sq.integer(&q.statement, 4),
-      revoked: sq.integer(&q.statement, 5) != 0,
-      created_at: sq.integer(&q.statement, 6),
-    })
+    array.push(&rows, read_token_row(arena, &q.statement))
   }
   return rows.items
 }
 
-pub fn revoke_door_token(store: *const DoorStore, id: str) !io.IoErr {
+// Revokes a token by id; returns whether the token exists.
+pub fn revoke_door_token(store: *const DoorStore, id: str) bool!io.IoErr {
   prep := try sq.prepare(store.db, "UPDATE tokens SET revoked = 1 WHERE id = ?")
   defer sq.finalize(&prep.statement)
   try sq.bind_text(&prep.statement, 1, id)
   _ = try sq.step(&prep.statement)
+  return sq.changes(store.db) > 0
+}
+
+// Revokes the well-known `--dev` admin token if it is still active. Returns how many
+// tokens were revoked. Called on every non-dev start.
+pub fn revoke_dev_admin_token(store: *const DoorStore) i64!io.IoErr {
+  a := mem.arena_alloc(0)
+  defer mem.arena_release(a)
+  prep := try sq.prepare(store.db, "UPDATE tokens SET revoked = 1 WHERE token_hash = ? AND revoked = 0")
+  defer sq.finalize(&prep.statement)
+  try sq.bind_text(&prep.statement, 1, sha256_hex(a, DevAdminToken))
+  _ = try sq.step(&prep.statement)
+  return sq.changes(store.db)
 }
 
 // --- Tamper-Evident SHA-256 Audit Chain ---
+//
+// Each row stores prev_hash (the previous row's entry_hash, or "genesis") and
+// entry_hash = sha256(preimage). The preimage scheme is versioned per row:
+//   v1 (legacy): "prev|ts|subject|action|target|outcome|detail" — ambiguous, kept so old logs verify.
+//   v2: "door-audit-v2;" then each of id, prev_hash, ts, subject, action, target, outcome,
+//       detail as "<byte length>:<bytes>;". Unambiguous and bound to the row id.
+// Once a v2 row exists, a v1 row may not follow it.
+// The head (last id, row count, head hash) is checkpointed in the `meta` table, and
+// optionally in a sidecar file, so truncating the newest rows is detected.
+
+pub fn audit_preimage_v1(arena: *mem.Arena, prev_hash: str, ts: i64, subject: str, action: str, target: str, outcome: str, detail: str) str {
+  return strings.format(arena, "{}|{}|{}|{}|{}|{}|{}", prev_hash, ts, subject, action, target, outcome, detail)
+}
+
+fn lp_field(arena: *mem.Arena, b: *strings.Builder, field: []const u8) {
+  strings.append(arena, b, strings.format(arena, "{}:", field.len))
+  strings.append(arena, b, field)
+  strings.append(arena, b, ";")
+}
+
+pub fn audit_preimage_v2(arena: *mem.Arena, id: i64, prev_hash: str, ts: i64, subject: str, action: str, target: str, outcome: str, detail: str) str {
+  b := strings.Builder{}
+  strings.append(arena, &b, "door-audit-v2;")
+  lp_field(arena, &b, strings.format(arena, "{}", id))
+  lp_field(arena, &b, prev_hash)
+  lp_field(arena, &b, strings.format(arena, "{}", ts))
+  lp_field(arena, &b, subject)
+  lp_field(arena, &b, action)
+  lp_field(arena, &b, target)
+  lp_field(arena, &b, outcome)
+  lp_field(arena, &b, detail)
+  return strings.bytes(&b)
+}
+
+pub fn format_audit_checkpoint(arena: *mem.Arena, ck: *const AuditCheckpoint) str {
+  return strings.format(arena, "{} {} {}", ck.last_id, ck.count, ck.head_hash)
+}
+
+pub fn parse_audit_checkpoint(arena: *mem.Arena, raw: []const u8) AuditCheckpoint {
+  parts := strings.split(arena, trim_ascii(raw), " ")
+  if parts.len != 3 { return AuditCheckpoint{} }
+  lid := parse.value<i64>(parts[0]) catch -1
+  cnt := parse.value<i64>(parts[1]) catch -1
+  if lid <= 0 || cnt <= 0 || parts[2].len == 0 { return AuditCheckpoint{} }
+  return AuditCheckpoint{ present: true, last_id: lid, count: cnt, head_hash: parts[2] }
+}
+
+fn read_meta_checkpoint(arena: *mem.Arena, store: *const DoorStore) AuditCheckpoint!io.IoErr {
+  q := try sq.prepare(store.db, "SELECT value FROM meta WHERE key = 'audit_checkpoint'")
+  defer sq.finalize(&q.statement)
+  if !(try sq.next(&q.statement)) { return AuditCheckpoint{} }
+  return parse_audit_checkpoint(arena, sq.text(arena, &q.statement, 0))
+}
+
+fn write_meta_checkpoint(arena: *mem.Arena, store: *const DoorStore, ck: *const AuditCheckpoint) !io.IoErr {
+  prep := try sq.prepare(store.db, "INSERT INTO meta (key, value) VALUES ('audit_checkpoint', ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value")
+  defer sq.finalize(&prep.statement)
+  try sq.bind_text(&prep.statement, 1, format_audit_checkpoint(arena, ck))
+  _ = try sq.step(&prep.statement)
+}
+
+// The current newest audit row as a checkpoint (present=false for an empty log).
+fn read_audit_head(arena: *mem.Arena, store: *const DoorStore) AuditCheckpoint!io.IoErr {
+  q := try sq.prepare(store.db, "SELECT id, entry_hash, (SELECT COUNT(*) FROM audit_log) FROM audit_log ORDER BY id DESC LIMIT 1")
+  defer sq.finalize(&q.statement)
+  if !(try sq.next(&q.statement)) { return AuditCheckpoint{} }
+  return AuditCheckpoint{ present: true, last_id: sq.integer(&q.statement, 0), head_hash: sq.text(arena, &q.statement, 1), count: sq.integer(&q.statement, 2) }
+}
+
+fn write_anchor_file(arena: *mem.Arena, path: str, ck: *const AuditCheckpoint) !io.IoErr {
+  try fs.write_all(path, strings.format(arena, "{}\n", format_audit_checkpoint(arena, ck)))
+}
+
+// Configures the optional sidecar checkpoint file. When the file does not exist yet it is
+// initialised from the current audit head (if any), so later verifies can compare against it.
+pub fn set_audit_anchor_path(store: *DoorStore, arena: *mem.Arena, path: str) !io.IoErr {
+  store.audit_anchor_path = strings.clone(arena, path)
+  if path.len == 0 || fs.exists(path) { return }
+  a := mem.arena_alloc(0)
+  defer mem.arena_release(a)
+  head := try read_audit_head(a, store)
+  if head.present { try write_anchor_file(a, path, &head) }
+}
 
 pub fn record_door_audit(store: *const DoorStore, subject: str, action: str, target: str, outcome: str, detail: str) !io.IoErr {
   a := mem.arena_alloc(0)
   defer mem.arena_release(a)
+  try sq.begin(store.db, sq.TransactionMode.Immediate)
+  errdefer sq.rollback(store.db) catch {}
+
+  prev := try read_audit_head(a, store)
   prev_hash: str = "genesis"
-  pq := try sq.prepare(store.db, "SELECT entry_hash FROM audit_log ORDER BY id DESC LIMIT 1")
-  if try sq.next(&pq.statement) {
-    ph := sq.text(a, &pq.statement, 0)
-    if ph.len > 0 { prev_hash = ph }
-  }
-  sq.finalize(&pq.statement)
+  if prev.present && prev.head_hash.len > 0 { prev_hash = prev.head_hash }
 
   ts := now_unix_secs()
-  preimage := strings.format(a, "{}|{}|{}|{}|{}|{}|{}", prev_hash, ts, subject, action, target, outcome, detail)
-  eh := sha256_hex(a, preimage)
-
-  ins := try sq.prepare(store.db, "INSERT INTO audit_log (subject, action, target, outcome, detail, created_at, prev_hash, entry_hash) VALUES (?, ?, ?, ?, ?, ?, ?, ?)")
+  ins := try sq.prepare(store.db, "INSERT INTO audit_log (subject, action, target, outcome, detail, created_at, prev_hash, entry_hash, hash_version) VALUES (?, ?, ?, ?, ?, ?, ?, '', ?)")
   defer sq.finalize(&ins.statement)
   try sq.bind_text(&ins.statement, 1, subject)
   try sq.bind_text(&ins.statement, 2, action)
@@ -430,14 +680,58 @@ pub fn record_door_audit(store: *const DoorStore, subject: str, action: str, tar
   try sq.bind_text(&ins.statement, 5, detail)
   try sq.bind_i64(&ins.statement, 6, ts)
   try sq.bind_text(&ins.statement, 7, prev_hash)
-  try sq.bind_text(&ins.statement, 8, eh)
+  try sq.bind_i64(&ins.statement, 8, AuditHashVersion)
   _ = try sq.step(&ins.statement)
+  id := sq.last_insert_rowid(store.db)
+
+  eh := sha256_hex(a, audit_preimage_v2(a, id, prev_hash, ts, subject, action, target, outcome, detail))
+  upd := try sq.prepare(store.db, "UPDATE audit_log SET entry_hash = ? WHERE id = ?")
+  defer sq.finalize(&upd.statement)
+  try sq.bind_text(&upd.statement, 1, eh)
+  try sq.bind_i64(&upd.statement, 2, id)
+  _ = try sq.step(&upd.statement)
+
+  // Advance a checkpoint only when it still describes the head we just chained onto.
+  // A checkpoint that no longer matches (rows truncated or rewritten) is left alone, so
+  // later writes cannot silently re-anchor over the tampering and verify keeps failing.
+  ck := AuditCheckpoint{ present: true, last_id: id, count: prev.count + 1, head_hash: eh }
+  old_ck := try read_meta_checkpoint(a, store)
+  if !old_ck.present || checkpoint_is_head(&old_ck, &prev) {
+    try write_meta_checkpoint(a, store, &ck)
+  }
+  try sq.commit(store.db)
+  if store.audit_anchor_path.len > 0 {
+    empty_f: []u8
+    raw := fs.read_all(a, store.audit_anchor_path, 4096) catch empty_f
+    file_ck := parse_audit_checkpoint(a, raw)
+    // A missing file is only (re)created for an empty log; otherwise it was removed or
+    // damaged after being anchored, which verify must keep reporting.
+    if (raw.len == 0 && !prev.present) || checkpoint_is_head(&file_ck, &prev) {
+      _ = write_anchor_file(a, store.audit_anchor_path, &ck) catch {}
+    }
+  }
+}
+
+fn checkpoint_is_head(ck: *const AuditCheckpoint, head: *const AuditCheckpoint) bool {
+  return ck.present && head.present && ck.last_id == head.last_id && ck.count == head.count && bytes.equal(ck.head_hash, head.head_hash)
 }
 
 pub fn list_door_audit(arena: *mem.Arena, store: *const DoorStore, limit: i64) []AuditRecord!io.IoErr {
-  q := try sq.prepare(store.db, "SELECT id, subject, action, target, outcome, detail, created_at, prev_hash, entry_hash FROM audit_log ORDER BY id DESC LIMIT ?")
+  return try list_door_audit_scoped(arena, store, limit, "", true)
+}
+
+// Audit rows visible to a caller: every row when `all`, otherwise only rows about `subject`.
+pub fn list_door_audit_scoped(arena: *mem.Arena, store: *const DoorStore, limit: i64, subject: str, all: bool) []AuditRecord!io.IoErr {
+  where: str = "WHERE subject = ?"
+  if all { where = "" }
+  q := try sq.prepare(store.db, strings.format(arena, "SELECT id, subject, action, target, outcome, detail, created_at, prev_hash, entry_hash, hash_version FROM audit_log {} ORDER BY id DESC LIMIT ?", where))
   defer sq.finalize(&q.statement)
-  try sq.bind_i64(&q.statement, 1, limit)
+  if all {
+    try sq.bind_i64(&q.statement, 1, limit)
+  } else {
+    try sq.bind_text(&q.statement, 1, subject)
+    try sq.bind_i64(&q.statement, 2, limit)
+  }
   rows := array.make<AuditRecord>(arena)
   for try sq.next(&q.statement) {
     array.push(&rows, AuditRecord{
@@ -450,20 +744,68 @@ pub fn list_door_audit(arena: *mem.Arena, store: *const DoorStore, limit: i64) [
       created_at: sq.integer(&q.statement, 6),
       prev_hash: sq.text(arena, &q.statement, 7),
       entry_hash: sq.text(arena, &q.statement, 8),
+      hash_version: sq.integer(&q.statement, 9),
     })
   }
   return rows.items
 }
 
+struct CheckpointProbe {
+  ck: AuditCheckpoint,
+  seen: bool,
+  matched: bool,
+}
+
+fn probe_row(p: *CheckpointProbe, id: i64, eh: str, count: i64) {
+  if !p.ck.present || id != p.ck.last_id { return }
+  p.seen = true
+  p.matched = bytes.equal(eh, p.ck.head_hash) && count == p.ck.count
+}
+
+fn probe_error(arena: *mem.Arena, p: *const CheckpointProbe, label: str, last_id: i64) str {
+  if !p.ck.present { return "" }
+  if p.ck.last_id > last_id {
+    return strings.format(arena, "audit log truncated: {} checkpoint is at id {} but the log ends at id {}", label, p.ck.last_id, last_id)
+  }
+  if !p.seen {
+    return strings.format(arena, "audit log rewritten: {} checkpoint row id {} is missing", label, p.ck.last_id)
+  }
+  if !p.matched {
+    return strings.format(arena, "audit log rewritten: {} checkpoint at id {} does not match", label, p.ck.last_id)
+  }
+  return ""
+}
+
 pub fn verify_door_audit_chain(arena: *mem.Arena, store: *const DoorStore) AuditVerifyResult {
-  q := sq.prepare(store.db, "SELECT id, subject, action, target, outcome, detail, created_at, prev_hash, entry_hash FROM audit_log ORDER BY id ASC") catch {
-    return AuditVerifyResult{ ok: false, error: "failed to query audit_log" }
+  meta_ck := read_meta_checkpoint(arena, store) catch {
+    return AuditVerifyResult{ ok: false, checkpoint: "none", error: "failed to read audit checkpoint" }
+  }
+  meta := CheckpointProbe{ ck: meta_ck }
+  file := CheckpointProbe{}
+  label: str = "none"
+  if meta_ck.present { label = "meta" }
+  if store.audit_anchor_path.len > 0 {
+    empty_f: []u8
+    raw := fs.read_all(arena, store.audit_anchor_path, 4096) catch empty_f
+    file.ck = parse_audit_checkpoint(arena, raw)
+    if !file.ck.present {
+      return AuditVerifyResult{ ok: false, checkpoint: label, error: strings.format(arena, "audit anchor file '{}' is missing or unreadable", store.audit_anchor_path) }
+    }
+    if meta_ck.present { label = "meta+file" } else { label = "file" }
+  }
+
+  q := sq.prepare(store.db, "SELECT id, subject, action, target, outcome, detail, created_at, prev_hash, entry_hash, hash_version FROM audit_log ORDER BY id ASC") catch {
+    return AuditVerifyResult{ ok: false, checkpoint: label, error: "failed to query audit_log" }
   }
   defer sq.finalize(&q.statement)
   expected_prev: str = "genesis"
   checked: usize = 0
+  last_id: i64 = 0
+  seen_v2 := false
   for {
-    has := sq.next(&q.statement) catch { break }
+    has := sq.next(&q.statement) catch {
+      return AuditVerifyResult{ ok: false, checked: checked, broken_id: last_id, last_id: last_id, head_hash: expected_prev, checkpoint: label, error: strings.format(arena, "failed to read audit_log after id {}", last_id) }
+    }
     if !has { break }
     id := sq.integer(&q.statement, 0)
     subj := sq.text(arena, &q.statement, 1)
@@ -474,15 +816,34 @@ pub fn verify_door_audit_chain(arena: *mem.Arena, store: *const DoorStore) Audit
     ts := sq.integer(&q.statement, 6)
     ph := sq.text(arena, &q.statement, 7)
     eh := sq.text(arena, &q.statement, 8)
+    ver := sq.integer(&q.statement, 9)
     if !bytes.equal(ph, expected_prev) {
-      return AuditVerifyResult{ ok: false, checked: checked, broken_id: id, error: strings.format(arena, "chain broken at id {}", id) }
+      return AuditVerifyResult{ ok: false, checked: checked, broken_id: id, last_id: last_id, head_hash: expected_prev, checkpoint: label, error: strings.format(arena, "chain broken at id {}", id) }
     }
-    calc := sha256_hex(arena, strings.format(arena, "{}|{}|{}|{}|{}|{}|{}", ph, ts, subj, act, tgt, outc, det))
-    if !bytes.equal(calc, eh) {
-      return AuditVerifyResult{ ok: false, checked: checked, broken_id: id, error: strings.format(arena, "entry tampered at id {}", id) }
+    preimage: str = ""
+    if ver == AuditHashVersion {
+      seen_v2 = true
+      preimage = audit_preimage_v2(arena, id, ph, ts, subj, act, tgt, outc, det)
+    } else if ver == AuditHashVersionLegacy && !seen_v2 {
+      preimage = audit_preimage_v1(arena, ph, ts, subj, act, tgt, outc, det)
+    } else {
+      return AuditVerifyResult{ ok: false, checked: checked, broken_id: id, last_id: last_id, head_hash: expected_prev, checkpoint: label, error: strings.format(arena, "invalid hash_version {} at id {}", ver, id) }
+    }
+    if !bytes.equal(sha256_hex(arena, preimage), eh) {
+      return AuditVerifyResult{ ok: false, checked: checked, broken_id: id, last_id: last_id, head_hash: expected_prev, checkpoint: label, error: strings.format(arena, "entry tampered at id {}", id) }
     }
     expected_prev = eh
     checked += 1
+    last_id = id
+    probe_row(&meta, id, eh, #cast(i64, checked))
+    probe_row(&file, id, eh, #cast(i64, checked))
   }
-  return AuditVerifyResult{ ok: true, checked: checked, head_hash: expected_prev }
+  head: str = ""
+  if checked > 0 { head = expected_prev }
+  merr := probe_error(arena, &meta, "meta", last_id)
+  if merr.len == 0 { merr = probe_error(arena, &file, "anchor file", last_id) }
+  if merr.len > 0 {
+    return AuditVerifyResult{ ok: false, checked: checked, broken_id: last_id, last_id: last_id, head_hash: head, checkpoint: label, error: merr }
+  }
+  return AuditVerifyResult{ ok: true, checked: checked, last_id: last_id, head_hash: head, checkpoint: label }
 }

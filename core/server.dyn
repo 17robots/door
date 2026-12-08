@@ -20,6 +20,8 @@ pub struct DoorServerConfig {
   tunnel_port: u16,
   enable_ui: bool,
   dial_ca_pubkey: str,
+  // `roles { ... subjects }` from door.dcf; grants roles to dial-cert subjects.
+  roles: []RoleSpec,
 }
 
 struct DoorAuthSubject {
@@ -28,6 +30,7 @@ struct DoorAuthSubject {
   roles: str,
   cert_targets: []str,
   via_cert: bool,
+  token_id: str,
 }
 
 struct DoorServerState {
@@ -36,10 +39,11 @@ struct DoorServerState {
   tunnel_port: u16,
   enable_ui: bool,
   dial_ca_pubkey: str,
+  roles: []RoleSpec,
   lock: sync.Mutex,
 }
 
-door_routes: [18]http.Route<DoorServerState> = [
+door_routes: [21]http.Route<DoorServerState> = [
   http.get("/ui", d_web_ui),
   http.get("/ui/", d_web_ui),
   http.get("/v1/health", d_health),
@@ -52,12 +56,15 @@ door_routes: [18]http.Route<DoorServerState> = [
   http.post("/v1/sessions/:id/terminate", d_session_terminate),
   http.get("/v1/sessions/:id/recording", d_session_recording),
   http.get("/v1/requests", d_requests_list),
+  http.get("/v1/requests/:id", d_request_get),
   http.post("/v1/requests/:id/approve", d_request_approve),
   http.post("/v1/requests/:id/deny", d_request_deny),
   http.get("/v1/tokens", d_tokens_list),
   http.post("/v1/tokens", d_token_create),
+  http.post("/v1/tokens/:id/revoke", d_token_revoke),
   http.get("/v1/audit", d_audit_list),
   http.get("/v1/audit/verify", d_audit_verify),
+  http.get("/v1/whoami", d_whoami),
 ]
 
 fn send_json(res: *http.Response, status: u16, body: []const u8) !io.IoErr {
@@ -80,7 +87,8 @@ fn door_authenticate(arena: *mem.Arena, req: *const http.Request, st: *DoorServe
         return DoorAuthSubject{
           ok: true,
           subject: vc.subject,
-          roles: "",
+          // Roles come from door.dcf `roles { <role> { subjects = [...] } }`.
+          roles: roles_for_subject(arena, st.roles, vc.subject),
           cert_targets: vc.targets,
           via_cert: true,
         }
@@ -102,11 +110,111 @@ fn door_authenticate(arena: *mem.Arena, req: *const http.Request, st: *DoorServe
   tok := lookup_door_token(arena, st.store, raw_tok) catch empty_t
   sync.unlock(&st.lock)
   if tok.id.len == 0 { return DoorAuthSubject{ ok: false } }
-  return DoorAuthSubject{ ok: true, subject: tok.subject, roles: tok.roles, via_cert: false }
+  return DoorAuthSubject{ ok: true, subject: tok.subject, roles: tok.roles, via_cert: false, token_id: tok.id }
 }
 
 fn subject_is_admin(s: *const DoorAuthSubject) bool {
   return !s.via_cert && roles_csv_allows(s.roles, "admin")
+}
+
+// Admins see everything; other callers only items that belong to their own subject.
+fn subject_can_see(s: *const DoorAuthSubject, owner: str) bool {
+  return subject_is_admin(s) || bytes.equal(s.subject, owner)
+}
+
+// Identity policy for opening a tunnel: dial certs must also be scoped to the target,
+// and every caller's roles must match the target's allow-list.
+fn access_allowed(roles: str, via_cert: bool, cert_targets: []const str, tgt: *const TargetRecord) bool {
+  if via_cert && !cert_allows_target(cert_targets, tgt.name) { return false }
+  return roles_csv_allows(roles, tgt.allowed_roles)
+}
+
+// --- Strict JSON body field readers (wrong types are a 400, never a silent default) ---
+
+struct BodyCheck {
+  arena: *mem.Arena,
+  error: str,
+}
+
+fn bc_fail(c: *BodyCheck, key: str, msg: str) {
+  if c.error.len == 0 { c.error = strings.format(c.arena, "field '{}' {}", key, msg) }
+}
+
+fn bc_present(obj: *const json.Value, key: str) bool {
+  k := json.kind(json.object_get(obj, key))
+  return k != .Missing && k != .Null
+}
+
+fn bc_str(c: *BodyCheck, obj: *const json.Value, key: str, fallback: str) str {
+  v := json.object_get(obj, key)
+  k := json.kind(v)
+  if k == .Missing || k == .Null { return fallback }
+  if k != .String {
+    bc_fail(c, key, "must be a string")
+    return fallback
+  }
+  return v.text
+}
+
+fn bc_bool(c: *BodyCheck, obj: *const json.Value, key: str, fallback: bool) bool {
+  v := json.object_get(obj, key)
+  k := json.kind(v)
+  if k == .Missing || k == .Null { return fallback }
+  if k != .Bool {
+    bc_fail(c, key, "must be true or false")
+    return fallback
+  }
+  return v.boolean
+}
+
+fn bc_i64(c: *BodyCheck, obj: *const json.Value, key: str, fallback: i64) i64 {
+  v := json.object_get(obj, key)
+  k := json.kind(v)
+  if k == .Missing || k == .Null { return fallback }
+  if k != .Number {
+    bc_fail(c, key, "must be an integer")
+    return fallback
+  }
+  n := json.as<i64>(v) catch {
+    bc_fail(c, key, "must be a whole number that fits in 64 bits")
+    return fallback
+  }
+  return n
+}
+
+// allowed_roles: a comma-separated string or an array of strings.
+fn bc_roles(c: *BodyCheck, obj: *const json.Value, key: str, fallback: str) str {
+  v := json.object_get(obj, key)
+  k := json.kind(v)
+  if k == .Missing || k == .Null { return fallback }
+  if k == .String { return v.text }
+  if k != .Array {
+    bc_fail(c, key, "must be a string or an array of strings")
+    return fallback
+  }
+  items := array.make<str>(c.arena)
+  for i in 0..json.count(v) {
+    e := json.at(v, i)
+    if json.kind(e) != .String {
+      bc_fail(c, key, "must contain only strings")
+      return fallback
+    }
+    if e.text.len > 0 { array.push(&items, e.text) }
+  }
+  return join_csv(c.arena, items.items)
+}
+
+// Parses the request body as a JSON object; on failure sends 400 and returns nil.
+fn parse_object_body(arena: *mem.Arena, res: *http.Response, req: *const http.Request) *const json.Value!io.IoErr {
+  parsed := json.parse(arena, req.body) catch {
+    try send_json(res, 400, json_err(arena, "invalid JSON"))
+    return nil
+  }
+  if json.kind(parsed) != .Object {
+    try send_json(res, 400, json_err(arena, "request body must be a JSON object"))
+    return nil
+  }
+  return parsed
 }
 
 fn d_web_ui(res: *http.Response, _req: *const http.Request, st: *DoorServerState) !io.IoErr {
@@ -129,6 +237,21 @@ fn d_health(res: *http.Response, _req: *const http.Request, st: *DoorServerState
   has_ca: str = "false"
   if st.dial_ca_pubkey.len > 0 { has_ca = "true" }
   try send_json(res, 200, strings.format(arena, "{{\"status\":\"ok\",\"tunnel_port\":{},\"dial_ca_configured\":{}}}", st.tunnel_port, has_ca))
+}
+
+fn d_whoami(res: *http.Response, req: *const http.Request, st: *DoorServerState) !io.IoErr {
+  arena := mem.arena_alloc(0)
+  defer mem.arena_release(arena)
+  sub := door_authenticate(arena, req, st)
+  if !sub.ok {
+    try send_json(res, 401, json_err(arena, "unauthorized"))
+    return
+  }
+  adm: str = "false"
+  if subject_is_admin(&sub) { adm = "true" }
+  vc: str = "false"
+  if sub.via_cert { vc = "true" }
+  try send_json(res, 200, strings.format(arena, "{{\"subject\":{},\"roles\":{},\"admin\":{},\"via_cert\":{}}}", json.write_string(arena, sub.subject), json.write_string(arena, sub.roles), adm, vc))
 }
 
 fn d_metrics(res: *http.Response, _req: *const http.Request, st: *DoorServerState) !io.IoErr {
@@ -171,7 +294,7 @@ fn d_targets_list(res: *http.Response, req: *const http.Request, st: *DoorServer
       &b,
       strings.format(
       arena,
-      "{{\"name\":{},\"protocol\":{},\"address\":{},\"description\":{},\"max_session_secs\":{},\"require_approval\":{},\"record_session\":{},\"allowed_roles\":{}}}",
+      "{{\"name\":{},\"protocol\":{},\"address\":{},\"description\":{},\"max_session_secs\":{},\"require_approval\":{},\"record_session\":{},\"allowed_roles\":{},\"source\":{}}}",
       json.write_string(arena, t.name),
       json.write_string(arena, t.protocol),
       json.write_string(arena, t.address),
@@ -180,6 +303,7 @@ fn d_targets_list(res: *http.Response, req: *const http.Request, st: *DoorServer
       ra,
       rs,
       json.write_string(arena, t.allowed_roles),
+      json.write_string(arena, t.source),
     ),
     )
   }
@@ -195,28 +319,42 @@ fn d_targets_upsert(res: *http.Response, req: *const http.Request, st: *DoorServ
     try send_json(res, 403, json_err(arena, "admin role required"))
     return
   }
-  parsed := json.parse(arena, req.body) catch {
-    try send_json(res, 400, json_err(arena, "invalid JSON"))
-    return
-  }
+  parsed := try parse_object_body(arena, res, req)
+  if parsed == nil { return }
+  c := BodyCheck{ arena: arena }
   rec := TargetRecord{
-    name: json.get<str>(parsed, "name") catch "",
-    protocol: json.get<str>(parsed, "protocol") catch "tcp",
-    address: json.get<str>(parsed, "address") catch "",
-    description: json.get<str>(parsed, "description") catch "",
-    max_session_secs: json.get<i64>(parsed, "max_session_secs") catch 3600,
-    require_approval: json.get<bool>(parsed, "require_approval") catch false,
-    record_session: json.get<bool>(parsed, "record_session") catch true,
-    allowed_roles: json.get<str>(parsed, "allowed_roles") catch "admin",
+    name: bc_str(&c, parsed, "name", ""),
+    protocol: bc_str(&c, parsed, "protocol", "tcp"),
+    address: bc_str(&c, parsed, "address", ""),
+    description: bc_str(&c, parsed, "description", ""),
+    max_session_secs: bc_i64(&c, parsed, "max_session_secs", 3600),
+    require_approval: bc_bool(&c, parsed, "require_approval", false),
+    record_session: bc_bool(&c, parsed, "record_session", true),
+    allowed_roles: bc_roles(&c, parsed, "allowed_roles", "admin"),
+  }
+  if c.error.len > 0 {
+    try send_json(res, 400, json_err(arena, c.error))
+    return
   }
   if rec.name.len == 0 || rec.address.len == 0 {
     try send_json(res, 400, json_err(arena, "missing target name or address"))
     return
   }
+  if rec.max_session_secs < 1 || rec.max_session_secs > MaxSessionSecs {
+    try send_json(res, 400, json_err(arena, strings.format(arena, "max_session_secs must be between 1 and {}", MaxSessionSecs)))
+    return
+  }
   sync.lock(&st.lock)
-  _ = upsert_target(st.store, &rec) catch {}
-  _ = record_door_audit(st.store, sub.subject, "target_upsert", rec.name, "ok", rec.address) catch {}
+  ok := true
+  upsert_target(st.store, &rec) catch { ok = false }
+  if ok {
+    _ = record_door_audit(st.store, sub.subject, "target_upsert", rec.name, "ok", rec.address) catch {}
+  }
   sync.unlock(&st.lock)
+  if !ok {
+    try send_json(res, 500, json_err(arena, "failed to store target"))
+    return
+  }
   try send_json(res, 200, "{\"ok\":true}")
 }
 
@@ -228,31 +366,57 @@ fn d_targets_delete(res: *http.Response, req: *const http.Request, st: *DoorServ
     try send_json(res, 403, json_err(arena, "admin role required"))
     return
   }
-  parsed := json.parse(arena, req.body) catch {
-    try send_json(res, 400, json_err(arena, "invalid JSON"))
+  parsed := try parse_object_body(arena, res, req)
+  if parsed == nil { return }
+  c := BodyCheck{ arena: arena }
+  name := bc_str(&c, parsed, "name", "")
+  if c.error.len > 0 || name.len == 0 {
+    msg := c.error
+    if msg.len == 0 { msg = "missing target name" }
+    try send_json(res, 400, json_err(arena, msg))
     return
   }
-  name := json.get<str>(parsed, "name") catch ""
   sync.lock(&st.lock)
-  _ = delete_target(st.store, name) catch {}
-  _ = record_door_audit(st.store, sub.subject, "target_delete", name, "ok", "deleted") catch {}
+  existed := delete_target(st.store, name) catch false
+  if existed {
+    _ = record_door_audit(st.store, sub.subject, "target_delete", name, "ok", "deleted") catch {}
+  }
   sync.unlock(&st.lock)
+  if !existed {
+    try send_json(res, 404, json_err(arena, strings.format(arena, "target '{}' not found", name)))
+    return
+  }
   try send_json(res, 200, "{\"ok\":true}")
 }
 
-fn issue_session_locked(arena: *mem.Arena, st: *DoorServerState, subject: str, tgt: *const TargetRecord, reason: str) struct_grant {
+struct struct_grant {
+  session_id: str,
+  grant_token: str,
+  expires_at: i64,
+}
+
+// Creates an authorized session. With `with_grant` the single-use grant is minted now and
+// returned; without it (JIT approval) the grant is minted later, once, for the requester.
+fn issue_session_locked(arena: *mem.Arena, st: *DoorServerState, subject: str, tgt: *const TargetRecord, reason: str, with_grant: bool) struct_grant {
   sid := strings.format(arena, "sess_{}", random_hex(arena, 8))
-  grant := strings.format(arena, "gr_{}", random_hex(arena, 16))
+  grant: str = ""
+  grant_hash: str = ""
+  if with_grant {
+    grant = strings.format(arena, "gr_{}", random_hex(arena, 16))
+    grant_hash = sha256_hex(arena, grant)
+  }
   now := now_unix_secs()
+  // Bounded before the addition, so `now + ttl` cannot overflow even for legacy rows.
   ttl := tgt.max_session_secs
   if ttl <= 0 { ttl = 3600 }
+  if ttl > MaxSessionSecs { ttl = MaxSessionSecs }
   rec := SessionRecord{
     id: sid,
     subject: subject,
     target_name: tgt.name,
     target_address: tgt.address,
     protocol: tgt.protocol,
-    grant_hash: sha256_hex(arena, grant),
+    grant_hash: grant_hash,
     status: "authorized",
     reason: reason,
     expires_at: now + ttl,
@@ -263,12 +427,6 @@ fn issue_session_locked(arena: *mem.Arena, st: *DoorServerState, subject: str, t
   return struct_grant{ session_id: sid, grant_token: grant, expires_at: rec.expires_at }
 }
 
-struct struct_grant {
-  session_id: str,
-  grant_token: str,
-  expires_at: i64,
-}
-
 fn d_session_authorize(res: *http.Response, req: *const http.Request, st: *DoorServerState) !io.IoErr {
   arena := mem.arena_alloc(0)
   defer mem.arena_release(arena)
@@ -277,12 +435,15 @@ fn d_session_authorize(res: *http.Response, req: *const http.Request, st: *DoorS
     try send_json(res, 401, json_err(arena, "unauthorized"))
     return
   }
-  parsed := json.parse(arena, req.body) catch {
-    try send_json(res, 400, json_err(arena, "invalid JSON"))
+  parsed := try parse_object_body(arena, res, req)
+  if parsed == nil { return }
+  c := BodyCheck{ arena: arena }
+  tname := bc_str(&c, parsed, "target", "")
+  reason := bc_str(&c, parsed, "reason", "")
+  if c.error.len > 0 {
+    try send_json(res, 400, json_err(arena, c.error))
     return
   }
-  tname := json.get<str>(parsed, "target") catch ""
-  reason := json.get<str>(parsed, "reason") catch ""
   if tname.len == 0 {
     try send_json(res, 400, json_err(arena, "missing target"))
     return
@@ -297,14 +458,8 @@ fn d_session_authorize(res: *http.Response, req: *const http.Request, st: *DoorS
     return
   }
 
-  // Enforce identity policy: either `dial-access-cert-v1` target scope OR RBAC role match!
-  allowed := false
-  if sub.via_cert {
-    allowed = cert_allows_target(sub.cert_targets, tgt.name)
-  } else {
-    allowed = roles_csv_allows(sub.roles, tgt.allowed_roles)
-  }
-  if !allowed {
+  // Enforce identity policy: `dial-access-cert-v1` target scope AND RBAC role match.
+  if !access_allowed(sub.roles, sub.via_cert, sub.cert_targets, &tgt) {
     _ = record_door_audit(st.store, sub.subject, "session_authorize", tgt.name, "denied", "RBAC/cert target scope denied") catch {}
     sync.unlock(&st.lock)
     try send_json(res, 403, json_err(arena, strings.format(arena, "access denied to target '{}'", tgt.name)))
@@ -321,6 +476,10 @@ fn d_session_authorize(res: *http.Response, req: *const http.Request, st: *DoorS
       reason: reason,
       status: "pending",
       created_at: now_unix_secs(),
+      requester_roles: sub.roles,
+      requester_token_id: sub.token_id,
+      requester_cert_targets: join_csv(arena, sub.cert_targets),
+      via_cert: sub.via_cert,
     }
     _ = create_access_request(st.store, &ar) catch {}
     _ = record_door_audit(st.store, sub.subject, "jit_request", tgt.name, "pending", rid) catch {}
@@ -329,7 +488,7 @@ fn d_session_authorize(res: *http.Response, req: *const http.Request, st: *DoorS
     return
   }
 
-  g := issue_session_locked(arena, st, sub.subject, &tgt, reason)
+  g := issue_session_locked(arena, st, sub.subject, &tgt, reason, true)
   sync.unlock(&st.lock)
   try send_json(
     res,
@@ -355,7 +514,7 @@ fn d_sessions_list(res: *http.Response, req: *const http.Request, st: *DoorServe
     return
   }
   sync.lock(&st.lock)
-  sess := list_sessions(arena, st.store, 100) catch []
+  sess := list_sessions_scoped(arena, st.store, 100, sub.subject, subject_is_admin(&sub)) catch []
   sync.unlock(&st.lock)
   b := strings.Builder{}
   strings.append(arena, &b, "{\"sessions\":[")
@@ -367,7 +526,7 @@ fn d_sessions_list(res: *http.Response, req: *const http.Request, st: *DoorServe
       &b,
       strings.format(
       arena,
-      "{{\"id\":{},\"subject\":{},\"target_name\":{},\"protocol\":{},\"status\":{},\"bytes_in\":{},\"bytes_out\":{},\"created_at\":{},\"ended_at\":{}}}",
+      "{{\"id\":{},\"subject\":{},\"target_name\":{},\"protocol\":{},\"status\":{},\"bytes_in\":{},\"bytes_out\":{},\"created_at\":{},\"expires_at\":{},\"ended_at\":{}}}",
       json.write_string(arena, s.id),
       json.write_string(arena, s.subject),
       json.write_string(arena, s.target_name),
@@ -376,6 +535,7 @@ fn d_sessions_list(res: *http.Response, req: *const http.Request, st: *DoorServe
       s.bytes_in,
       s.bytes_out,
       s.created_at,
+      s.expires_at,
       s.ended_at,
     ),
     )
@@ -425,7 +585,15 @@ fn d_session_recording(res: *http.Response, req: *const http.Request, st: *DoorS
     try send_json(res, 404, json_err(arena, "session not found"))
     return
   }
+  if !subject_can_see(&sub, s.subject) {
+    try send_json(res, 403, json_err(arena, "only admins or the session's own subject may read its recording"))
+    return
+  }
   try send_json(res, 200, strings.format(arena, "{{\"id\":{},\"target\":{},\"bytes_in\":{},\"bytes_out\":{},\"recording\":{}}}", json.write_string(arena, s.id), json.write_string(arena, s.target_name), s.bytes_in, s.bytes_out, json.write_string(arena, s.recording)))
+}
+
+fn request_json(arena: *mem.Arena, r: *const AccessRequestRecord) str {
+  return strings.format(arena, "{{\"id\":{},\"subject\":{},\"target_name\":{},\"reason\":{},\"status\":{},\"reviewer\":{},\"session_id\":{},\"created_at\":{},\"decided_at\":{}}}", json.write_string(arena, r.id), json.write_string(arena, r.subject), json.write_string(arena, r.target_name), json.write_string(arena, r.reason), json.write_string(arena, r.status), json.write_string(arena, r.reviewer), json.write_string(arena, r.session_id), r.created_at, r.decided_at)
 }
 
 fn d_requests_list(res: *http.Response, req: *const http.Request, st: *DoorServerState) !io.IoErr {
@@ -437,17 +605,57 @@ fn d_requests_list(res: *http.Response, req: *const http.Request, st: *DoorServe
     return
   }
   sync.lock(&st.lock)
-  reqs := list_access_requests(arena, st.store) catch []
+  reqs := list_access_requests_scoped(arena, st.store, sub.subject, subject_is_admin(&sub)) catch []
   sync.unlock(&st.lock)
   b := strings.Builder{}
   strings.append(arena, &b, "{\"requests\":[")
   for i in 0..reqs.len {
     if i > 0 { strings.append(arena, &b, ",") }
-    r := &reqs[i]
-    strings.append(arena, &b, strings.format(arena, "{{\"id\":{},\"subject\":{},\"target_name\":{},\"reason\":{},\"status\":{},\"reviewer\":{},\"session_id\":{},\"created_at\":{}}}", json.write_string(arena, r.id), json.write_string(arena, r.subject), json.write_string(arena, r.target_name), json.write_string(arena, r.reason), json.write_string(arena, r.status), json.write_string(arena, r.reviewer), json.write_string(arena, r.session_id), r.created_at))
+    strings.append(arena, &b, request_json(arena, &reqs[i]))
   }
   strings.append(arena, &b, "]}")
   try send_json(res, 200, strings.bytes(&b))
+}
+
+// GET /v1/requests/:id — the request's status. When the caller is the requester and the
+// request is approved, the single-use session grant is minted and returned exactly once.
+fn d_request_get(res: *http.Response, req: *const http.Request, st: *DoorServerState) !io.IoErr {
+  arena := mem.arena_alloc(0)
+  defer mem.arena_release(arena)
+  sub := door_authenticate(arena, req, st)
+  if !sub.ok {
+    try send_json(res, 401, json_err(arena, "unauthorized"))
+    return
+  }
+  rid := http.param(req, "id") catch ""
+  sync.lock(&st.lock)
+  empty_r := AccessRequestRecord{}
+  ar := get_access_request(arena, st.store, rid) catch empty_r
+  if ar.id.len == 0 || !subject_can_see(&sub, ar.subject) {
+    sync.unlock(&st.lock)
+    try send_json(res, 404, json_err(arena, "request not found"))
+    return
+  }
+  is_requester := bytes.equal(sub.subject, ar.subject)
+  if is_requester && sub.via_cert && !cert_allows_target(sub.cert_targets, ar.target_name) { is_requester = false }
+  grant_part: str = ""
+  if is_requester && bytes.equal(ar.status, "approved") && ar.session_id.len > 0 {
+    empty_s := SessionRecord{}
+    s := get_session(arena, st.store, ar.session_id) catch empty_s
+    if s.id.len > 0 && bytes.equal(s.status, "authorized") && s.grant_hash.len == 0 && now_unix_secs() < s.expires_at {
+      grant := strings.format(arena, "gr_{}", random_hex(arena, 16))
+      claimed := set_session_grant_once(st.store, s.id, sha256_hex(arena, grant)) catch false
+      if claimed {
+        _ = record_door_audit(st.store, sub.subject, "jit_grant_pickup", ar.target_name, "ok", strings.format(arena, "req={} sid={}", ar.id, s.id)) catch {}
+        grant_part = strings.format(arena, ",\"grant_token\":{},\"tunnel_port\":{},\"protocol\":{},\"expires_at\":{}", json.write_string(arena, grant), st.tunnel_port, json.write_string(arena, s.protocol), s.expires_at)
+      }
+    } else if s.id.len > 0 && s.grant_hash.len > 0 {
+      grant_part = ",\"grant_picked_up\":true"
+    }
+  }
+  sync.unlock(&st.lock)
+  base := request_json(arena, &ar)
+  try send_json(res, 200, strings.format(arena, "{}{}}}", base[..base.len - 1], grant_part))
 }
 
 fn d_request_approve(res: *http.Response, req: *const http.Request, st: *DoorServerState) !io.IoErr {
@@ -467,13 +675,53 @@ fn d_request_approve(res: *http.Response, req: *const http.Request, st: *DoorSer
     try send_json(res, 404, json_err(arena, "request not found"))
     return
   }
+  if !bytes.equal(ar.status, "pending") {
+    sync.unlock(&st.lock)
+    try send_json(res, 409, json_err(arena, strings.format(arena, "request is {}, not pending", ar.status)))
+    return
+  }
   empty_t := TargetRecord{}
   tgt := get_target(arena, st.store, ar.target_name) catch empty_t
-  g := issue_session_locked(arena, st, ar.subject, &tgt, ar.reason)
-  _ = decide_access_request(st.store, rid, "approved", sub.subject, g.session_id) catch {}
+  if tgt.name.len == 0 {
+    sync.unlock(&st.lock)
+    try send_json(res, 404, json_err(arena, strings.format(arena, "target '{}' no longer exists", ar.target_name)))
+    return
+  }
+  // Re-run the access check against the requester's CURRENT credential and the
+  // target's CURRENT allow-list (either may have changed since the request).
+  roles: str = ""
+  cert_targets: []str
+  if ar.via_cert {
+    roles = roles_for_subject(arena, st.roles, ar.subject)
+    cert_targets = strings.split(arena, ar.requester_cert_targets, ",")
+  } else {
+    empty_k := DoorTokenRecord{}
+    tok := get_usable_door_token(arena, st.store, ar.requester_token_id) catch empty_k
+    if tok.id.len == 0 || !bytes.equal(tok.subject, ar.subject) {
+      _ = record_door_audit(st.store, sub.subject, "jit_approve", ar.target_name, "denied", strings.format(arena, "req={} requester credential no longer valid", rid)) catch {}
+      sync.unlock(&st.lock)
+      try send_json(res, 403, json_err(arena, "requester's token is revoked, expired or unknown"))
+      return
+    }
+    roles = tok.roles
+  }
+  if !access_allowed(roles, ar.via_cert, cert_targets, &tgt) {
+    _ = record_door_audit(st.store, sub.subject, "jit_approve", ar.target_name, "denied", strings.format(arena, "req={} requester no longer allowed", rid)) catch {}
+    sync.unlock(&st.lock)
+    try send_json(res, 403, json_err(arena, strings.format(arena, "requester is not allowed to access target '{}'", tgt.name)))
+    return
+  }
+  claimed := transition_access_request(st.store, rid, "pending", "approved", sub.subject) catch false
+  if !claimed {
+    sync.unlock(&st.lock)
+    try send_json(res, 409, json_err(arena, "request is no longer pending"))
+    return
+  }
+  g := issue_session_locked(arena, st, ar.subject, &tgt, ar.reason, false)
+  _ = set_access_request_session(st.store, rid, g.session_id) catch {}
   _ = record_door_audit(st.store, sub.subject, "jit_approve", ar.target_name, "ok", strings.format(arena, "req={} sid={}", rid, g.session_id)) catch {}
   sync.unlock(&st.lock)
-  try send_json(res, 200, strings.format(arena, "{{\"approved\":true,\"request_id\":{},\"session_id\":{},\"grant_token\":{},\"tunnel_port\":{}}}", json.write_string(arena, rid), json.write_string(arena, g.session_id), json.write_string(arena, g.grant_token), st.tunnel_port))
+  try send_json(res, 200, strings.format(arena, "{{\"approved\":true,\"request_id\":{},\"session_id\":{},\"subject\":{},\"expires_at\":{}}}", json.write_string(arena, rid), json.write_string(arena, g.session_id), json.write_string(arena, ar.subject), g.expires_at))
 }
 
 fn d_request_deny(res: *http.Response, req: *const http.Request, st: *DoorServerState) !io.IoErr {
@@ -486,10 +734,47 @@ fn d_request_deny(res: *http.Response, req: *const http.Request, st: *DoorServer
   }
   rid := http.param(req, "id") catch ""
   sync.lock(&st.lock)
-  _ = decide_access_request(st.store, rid, "denied", sub.subject, "") catch {}
-  _ = record_door_audit(st.store, sub.subject, "jit_deny", rid, "denied", "denied") catch {}
+  empty_r := AccessRequestRecord{}
+  ar := get_access_request(arena, st.store, rid) catch empty_r
+  if ar.id.len == 0 {
+    sync.unlock(&st.lock)
+    try send_json(res, 404, json_err(arena, "request not found"))
+    return
+  }
+  if bytes.equal(ar.status, "pending") {
+    ok := transition_access_request(st.store, rid, "pending", "denied", sub.subject) catch false
+    if ok {
+      _ = record_door_audit(st.store, sub.subject, "jit_deny", ar.target_name, "denied", strings.format(arena, "req={}", rid)) catch {}
+    }
+    sync.unlock(&st.lock)
+    if !ok {
+      try send_json(res, 409, json_err(arena, "request is no longer pending"))
+      return
+    }
+    try send_json(res, 200, strings.format(arena, "{{\"denied\":true,\"request_id\":{}}}", json.write_string(arena, rid)))
+    return
+  }
+  if bytes.equal(ar.status, "approved") {
+    // Changing one's mind after approval revokes the session and cuts any live tunnel.
+    ok := transition_access_request(st.store, rid, "approved", "revoked", sub.subject) catch false
+    if !ok {
+      sync.unlock(&st.lock)
+      try send_json(res, 409, json_err(arena, "request is no longer approved"))
+      return
+    }
+    empty_s := SessionRecord{}
+    s := get_session(arena, st.store, ar.session_id) catch empty_s
+    if s.id.len > 0 && (bytes.equal(s.status, "authorized") || bytes.equal(s.status, "active")) {
+      _ = update_session_state(st.store, s.id, "terminated", s.bytes_in, s.bytes_out, "", now_unix_secs()) catch {}
+    }
+    _ = record_door_audit(st.store, sub.subject, "jit_revoke", ar.target_name, "ok", strings.format(arena, "req={} sid={}", rid, ar.session_id)) catch {}
+    sync.unlock(&st.lock)
+    if ar.session_id.len > 0 { _ = tunnel_kill_session(st.tunnel, ar.session_id) }
+    try send_json(res, 200, strings.format(arena, "{{\"denied\":true,\"request_id\":{},\"revoked_session\":{}}}", json.write_string(arena, rid), json.write_string(arena, ar.session_id)))
+    return
+  }
   sync.unlock(&st.lock)
-  try send_json(res, 200, "{\"denied\":true}")
+  try send_json(res, 409, json_err(arena, strings.format(arena, "request is already {}", ar.status)))
 }
 
 fn d_tokens_list(res: *http.Response, req: *const http.Request, st: *DoorServerState) !io.IoErr {
@@ -508,7 +793,9 @@ fn d_tokens_list(res: *http.Response, req: *const http.Request, st: *DoorServerS
   for i in 0..toks.len {
     if i > 0 { strings.append(arena, &b, ",") }
     t := &toks[i]
-    strings.append(arena, &b, strings.format(arena, "{{\"id\":{},\"subject\":{},\"roles\":{},\"expires_at\":{}}}", json.write_string(arena, t.id), json.write_string(arena, t.subject), json.write_string(arena, t.roles), t.expires_at))
+    rv: str = "false"
+    if t.revoked { rv = "true" }
+    strings.append(arena, &b, strings.format(arena, "{{\"id\":{},\"subject\":{},\"roles\":{},\"expires_at\":{},\"revoked\":{}}}", json.write_string(arena, t.id), json.write_string(arena, t.subject), json.write_string(arena, t.roles), t.expires_at, rv))
   }
   strings.append(arena, &b, "]}")
   try send_json(res, 200, strings.bytes(&b))
@@ -522,20 +809,69 @@ fn d_token_create(res: *http.Response, req: *const http.Request, st: *DoorServer
     try send_json(res, 403, json_err(arena, "admin role required"))
     return
   }
-  parsed := json.parse(arena, req.body) catch {
-    try send_json(res, 400, json_err(arena, "invalid JSON"))
+  parsed := try parse_object_body(arena, res, req)
+  if parsed == nil { return }
+  c := BodyCheck{ arena: arena }
+  subject := bc_str(&c, parsed, "subject", "user")
+  roles := bc_str(&c, parsed, "roles", "viewer")
+  ttl := bc_i64(&c, parsed, "ttl_secs", 86400)
+  no_expiry := bc_bool(&c, parsed, "no_expiry", false)
+  if c.error.len > 0 {
+    try send_json(res, 400, json_err(arena, c.error))
     return
   }
-  subject := json.get<str>(parsed, "subject") catch "user"
-  roles := json.get<str>(parsed, "roles") catch "viewer"
-  ttl := json.get<i64>(parsed, "ttl_secs") catch 86400
+  if subject.len == 0 {
+    try send_json(res, 400, json_err(arena, "subject must not be empty"))
+    return
+  }
+  if no_expiry {
+    if bc_present(parsed, "ttl_secs") && ttl != 0 {
+      try send_json(res, 400, json_err(arena, "ttl_secs cannot be combined with no_expiry"))
+      return
+    }
+    ttl = 0
+  } else if ttl <= 0 || ttl > MaxTokenTtlSecs {
+    try send_json(res, 400, json_err(arena, strings.format(arena, "ttl_secs must be between 1 and {} (send \"no_expiry\":true for a token that never expires)", MaxTokenTtlSecs)))
+    return
+  }
   tid := strings.format(arena, "dtok_{}", random_hex(arena, 6))
   sync.lock(&st.lock)
   raw := mint_door_token(arena, &st.store.signing_key, tid, subject)
-  _ = upsert_door_token(arena, st.store, tid, subject, roles, raw, ttl) catch {}
-  _ = record_door_audit(st.store, sub.subject, "token_create", subject, "ok", roles) catch {}
+  ok := true
+  upsert_door_token(arena, st.store, tid, subject, roles, raw, ttl) catch { ok = false }
+  if ok {
+    _ = record_door_audit(st.store, sub.subject, "token_create", subject, "ok", strings.format(arena, "id={} roles={} ttl={}", tid, roles, ttl)) catch {}
+  }
   sync.unlock(&st.lock)
-  try send_json(res, 200, strings.format(arena, "{{\"id\":{},\"subject\":{},\"roles\":{},\"token\":{}}}", json.write_string(arena, tid), json.write_string(arena, subject), json.write_string(arena, roles), json.write_string(arena, raw)))
+  if !ok {
+    try send_json(res, 500, json_err(arena, "failed to store token"))
+    return
+  }
+  exp: i64 = 0
+  if ttl > 0 { exp = now_unix_secs() + ttl }
+  try send_json(res, 200, strings.format(arena, "{{\"id\":{},\"subject\":{},\"roles\":{},\"expires_at\":{},\"token\":{}}}", json.write_string(arena, tid), json.write_string(arena, subject), json.write_string(arena, roles), exp, json.write_string(arena, raw)))
+}
+
+fn d_token_revoke(res: *http.Response, req: *const http.Request, st: *DoorServerState) !io.IoErr {
+  arena := mem.arena_alloc(0)
+  defer mem.arena_release(arena)
+  sub := door_authenticate(arena, req, st)
+  if !sub.ok || !subject_is_admin(&sub) {
+    try send_json(res, 403, json_err(arena, "admin role required"))
+    return
+  }
+  tid := http.param(req, "id") catch ""
+  sync.lock(&st.lock)
+  found := revoke_door_token(st.store, tid) catch false
+  if found {
+    _ = record_door_audit(st.store, sub.subject, "token_revoke", tid, "ok", "revoked") catch {}
+  }
+  sync.unlock(&st.lock)
+  if !found {
+    try send_json(res, 404, json_err(arena, "token not found"))
+    return
+  }
+  try send_json(res, 200, strings.format(arena, "{{\"revoked\":true,\"id\":{}}}", json.write_string(arena, tid)))
 }
 
 fn d_audit_list(res: *http.Response, req: *const http.Request, st: *DoorServerState) !io.IoErr {
@@ -547,14 +883,14 @@ fn d_audit_list(res: *http.Response, req: *const http.Request, st: *DoorServerSt
     return
   }
   sync.lock(&st.lock)
-  recs := list_door_audit(arena, st.store, 100) catch []
+  recs := list_door_audit_scoped(arena, st.store, 100, sub.subject, subject_is_admin(&sub)) catch []
   sync.unlock(&st.lock)
   b := strings.Builder{}
   strings.append(arena, &b, "{\"audit\":[")
   for i in 0..recs.len {
     if i > 0 { strings.append(arena, &b, ",") }
     a := &recs[i]
-    strings.append(arena, &b, strings.format(arena, "{{\"id\":{},\"subject\":{},\"action\":{},\"target\":{},\"outcome\":{},\"detail\":{},\"created_at\":{},\"entry_hash\":{}}}", a.id, json.write_string(arena, a.subject), json.write_string(arena, a.action), json.write_string(arena, a.target), json.write_string(arena, a.outcome), json.write_string(arena, a.detail), a.created_at, json.write_string(arena, a.entry_hash)))
+    strings.append(arena, &b, strings.format(arena, "{{\"id\":{},\"subject\":{},\"action\":{},\"target\":{},\"outcome\":{},\"detail\":{},\"created_at\":{},\"entry_hash\":{},\"hash_version\":{}}}", a.id, json.write_string(arena, a.subject), json.write_string(arena, a.action), json.write_string(arena, a.target), json.write_string(arena, a.outcome), json.write_string(arena, a.detail), a.created_at, json.write_string(arena, a.entry_hash), a.hash_version))
   }
   strings.append(arena, &b, "]}")
   try send_json(res, 200, strings.bytes(&b))
@@ -572,10 +908,10 @@ fn d_audit_verify(res: *http.Response, req: *const http.Request, st: *DoorServer
   vr := verify_door_audit_chain(arena, st.store)
   sync.unlock(&st.lock)
   if !vr.ok {
-    try send_json(res, 409, strings.format(arena, "{{\"ok\":false,\"checked\":{},\"broken_id\":{},\"error\":{}}}", vr.checked, vr.broken_id, json.write_string(arena, vr.error)))
+    try send_json(res, 409, strings.format(arena, "{{\"ok\":false,\"checked\":{},\"count\":{},\"broken_id\":{},\"last_id\":{},\"head_hash\":{},\"checkpoint\":{},\"error\":{}}}", vr.checked, vr.checked, vr.broken_id, vr.last_id, json.write_string(arena, vr.head_hash), json.write_string(arena, vr.checkpoint), json.write_string(arena, vr.error)))
     return
   }
-  try send_json(res, 200, strings.format(arena, "{{\"ok\":true,\"checked\":{},\"head_hash\":{}}}", vr.checked, json.write_string(arena, vr.head_hash)))
+  try send_json(res, 200, strings.format(arena, "{{\"ok\":true,\"checked\":{},\"count\":{},\"last_id\":{},\"head_hash\":{},\"checkpoint\":{}}}", vr.checked, vr.checked, vr.last_id, json.write_string(arena, vr.head_hash), json.write_string(arena, vr.checkpoint)))
 }
 
 fn d_fallback(res: *http.Response, _req: *const http.Request, _st: *DoorServerState) !io.IoErr {
@@ -594,6 +930,7 @@ pub fn serve_door(store: *DoorStore, cfg: *const DoorServerConfig) !io.IoErr {
     tunnel_port: cfg.tunnel_port,
     enable_ui: cfg.enable_ui,
     dial_ca_pubkey: cfg.dial_ca_pubkey,
+    roles: cfg.roles,
     lock: sync.mutex(),
   }
   ts := try start_tunnel_server(t_arena, store, &st.lock, cfg.bind_addr, cfg.tunnel_port)

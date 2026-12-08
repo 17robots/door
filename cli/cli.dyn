@@ -10,6 +10,7 @@ use "heap/strings"
 use "std/console"
 use "std/fs"
 use "std/process"
+use "std/time"
 use core "../core"
 use dcf "../deps/dcf"
 use schemas "../schemas"
@@ -85,7 +86,7 @@ pub fn run(arena: *mem.Arena, args: [][]const u8) i32 {
   if bytes.equal(cmd, "connect") { return cmd_connect(arena, rest) }
   if bytes.equal(cmd, "sessions") { return cmd_sessions(arena, rest) }
   if bytes.equal(cmd, "requests") { return cmd_requests(arena, rest) }
-  if bytes.equal(cmd, "token") { return cmd_token(arena, rest) }
+  if bytes.equal(cmd, "token") || bytes.equal(cmd, "tokens") { return cmd_token(arena, rest) }
   if bytes.equal(cmd, "audit") { return cmd_audit(arena, rest) }
   if bytes.equal(cmd, "schemas") { return cmd_schemas(arena) }
   if bytes.equal(cmd, "validate") { return cmd_validate(arena, rest) }
@@ -99,12 +100,12 @@ fn print_usage() {
   console.println("door {} — Zero-Trust Identity-Aware Access Gateway (SSH/DB/TCP/HTTP)", core.door_version())
   console.println("")
   console.println("Usage:")
-  console.println("  door server   [--config door.dcf] [--port 9200] [--tunnel-port 9202] [--dial-addr URL] [--dev] [--ui]")
+  console.println("  door server   [--config door.dcf] [--port 9200] [--tunnel-port 9202] [--dial-addr URL] [--audit-anchor FILE] [--dev] [--ui]")
   console.println("  door targets  list|add|rm ...")
-  console.println("  door connect  <target> [--via-dial] [--listen-port 19222] [--reason TEXT] [--cert FILE]")
+  console.println("  door connect  <target> [--via-dial] [--listen-port 19222] [--reason TEXT] [--cert FILE] [--wait 300|--no-wait] [--request ID]")
   console.println("  door sessions list|kill|recording <id>")
-  console.println("  door requests list|approve|deny <id>")
-  console.println("  door token    create|list")
+  console.println("  door requests list|show|approve|deny <id>")
+  console.println("  door token    create [--subject S] [--roles R] [--ttl SECS|--no-expiry] | list | revoke <id>")
   console.println("  door audit    [--verify]")
   console.println("  door validate <door.dcf>")
   console.println("  door schemas  [install]")
@@ -130,42 +131,52 @@ fn cmd_server(arena: *mem.Arena, args: [][]const u8) i32 {
     }
   }
 
+  if !dev_mode && bytes.equal(admin_tok, core.DevAdminToken) {
+    console.eprintln("error: refusing the well-known dev admin token '{}' without --dev; pass a secret --admin-token", core.DevAdminToken)
+    return 2
+  }
+
   store := core.open_door_store(arena, state_path) catch {
     console.eprintln("error: failed to open door store '{}'", state_path)
     return 1
   }
   defer core.close_door_store(&store)
 
+  anchor := find_flag(args, "--audit-anchor", "")
+  if anchor.len > 0 {
+    core.set_audit_anchor_path(&store, arena, anchor) catch {
+      console.eprintln("error: cannot initialise audit anchor file '{}'", anchor)
+      return 1
+    }
+  }
+
+  if !dev_mode {
+    // A state DB that was once run with --dev must not keep accepting `door-dev-admin`.
+    revoked := core.revoke_dev_admin_token(&store) catch 0
+    if revoked > 0 {
+      _ = core.record_door_audit(&store, "system", "token_revoke", "admin", "ok", "well-known --dev admin token revoked on non-dev start") catch {}
+      console.println("door: revoked the well-known --dev admin token left in '{}'", state_path)
+    }
+  }
+
   if admin_tok.len > 0 {
     _ = core.upsert_door_token(arena, &store, "admin", "root", "admin", admin_tok, 0) catch {}
     console.println("door admin token ready (ui=http://{}:{}/ui)", bind_addr, port)
   }
 
+  cfg_roles: []core.RoleSpec
   if cfg_file.len > 0 {
     loaded := core.load_door_config_file(arena, cfg_file)
     if !loaded.ok {
       console.eprintln("error: invalid config '{}': {}", cfg_file, loaded.error)
       return 1
     }
-    for t in loaded.config.targets {
-      rb := strings.Builder{}
-      for i in 0..t.allowed_roles.len {
-        if i > 0 { strings.append(arena, &rb, ",") }
-        strings.append(arena, &rb, t.allowed_roles[i])
-      }
-      rec := core.TargetRecord{
-        name: t.name,
-        protocol: t.protocol,
-        address: t.address,
-        description: t.description,
-        max_session_secs: t.max_session_secs,
-        require_approval: t.require_approval,
-        record_session: t.record_session,
-        allowed_roles: strings.bytes(&rb),
-      }
-      _ = core.upsert_target(&store, &rec) catch {}
+    sync_res := core.sync_config_targets(arena, &store, loaded.config.targets, cfg_file) catch {
+      console.eprintln("error: failed to apply targets from '{}'", cfg_file)
+      return 1
     }
-    console.println("door: loaded {} target(s) from '{}'", loaded.config.targets.len, cfg_file)
+    cfg_roles = loaded.config.roles
+    console.println("door: loaded {} target(s) from '{}' ({} changed, {} unchanged, {} removed)", loaded.config.targets.len, cfg_file, sync_res.upserted, sync_res.unchanged, sync_res.deleted)
   }
 
   scfg := core.DoorServerConfig{
@@ -174,6 +185,7 @@ fn cmd_server(arena: *mem.Arena, args: [][]const u8) i32 {
     tunnel_port: tport,
     enable_ui: ui_on,
     dial_ca_pubkey: dial_pub,
+    roles: cfg_roles,
   }
   core.serve_door(&store, &scfg) catch { return 1 }
   return 0
@@ -227,7 +239,7 @@ fn extract_host_from_url(url: str) str {
 
 fn cmd_connect(arena: *mem.Arena, args: [][]const u8) i32 {
   if args.len < 1 {
-    console.eprintln("usage: door connect <target> [--via-dial] [--dial-addr URL] [--cert-ttl 300] [--listen-port 19222] [--reason TEXT] [--cert FILE]")
+    console.eprintln("usage: door connect <target> [--via-dial] [--dial-addr URL] [--cert-ttl 300] [--listen-port 19222] [--reason TEXT] [--cert FILE] [--wait 300|--no-wait] [--request ID]")
     return 2
   }
   target := args[0]
@@ -255,23 +267,53 @@ fn cmd_connect(arena: *mem.Arena, args: [][]const u8) i32 {
     console.println("door: minted {}s Ed25519 access cert from dial ({}) for '{}' -> '{}'", ttl, dial_addr, subj, target)
   }
 
-  body := strings.format(arena, "{{\"target\":{},\"reason\":{}}}", json.write_string(arena, target), json.write_string(arena, reason))
-  resp := core.door_api_request(arena, srv, tok, cert, "POST", "/v1/sessions/authorize", body) catch {
-    console.eprintln("error: cannot reach door gateway at {}", srv)
-    return 1
+  wait_secs := parse.value<i64>(find_flag(args, "--wait", "300")) catch -1
+  if wait_secs < 0 {
+    console.eprintln("error: --wait must be a non-negative number of seconds")
+    return 2
   }
-  if resp.status == 202 {
-    console.println("JIT approval required: {}", resp.body)
-    return 0
+  if has_flag(args, "--no-wait") { wait_secs = 0 }
+
+  sid: str = ""
+  grant: str = ""
+  tport: i64 = 9202
+  rid := find_flag(args, "--request", "")
+  if rid.len == 0 {
+    body := strings.format(arena, "{{\"target\":{},\"reason\":{}}}", json.write_string(arena, target), json.write_string(arena, reason))
+    resp := core.door_api_request(arena, srv, tok, cert, "POST", "/v1/sessions/authorize", body) catch {
+      console.eprintln("error: cannot reach door gateway at {}", srv)
+      return 1
+    }
+    if resp.status == 202 {
+      console.println("JIT approval required: {}", resp.body)
+      jp := json.parse(arena, resp.body) catch { return 1 }
+      rid = json.get<str>(jp, "request_id") catch ""
+      if rid.len == 0 { return 1 }
+      if wait_secs == 0 {
+        console.println("door: once approved, run: door connect {} --request {}", target, rid)
+        return 0
+      }
+    } else {
+      if !resp.ok {
+        console.eprintln("authorization failed (HTTP {}): {}", resp.status, resp.body)
+        return 1
+      }
+      parsed := json.parse(arena, resp.body) catch { return 1 }
+      sid = json.get<str>(parsed, "session_id") catch ""
+      grant = json.get<str>(parsed, "grant_token") catch ""
+      tport = json.get<i64>(parsed, "tunnel_port") catch 9202
+    }
   }
-  if !resp.ok {
-    console.eprintln("authorization failed (HTTP {}): {}", resp.status, resp.body)
-    return 1
+  if rid.len > 0 {
+    g := await_jit_grant(arena, srv, tok, cert, rid, wait_secs)
+    if !g.ok {
+      console.eprintln("error: {}", g.error)
+      return 1
+    }
+    sid = g.session_id
+    grant = g.grant_token
+    tport = g.tunnel_port
   }
-  parsed := json.parse(arena, resp.body) catch { return 1 }
-  sid := json.get<str>(parsed, "session_id") catch ""
-  grant := json.get<str>(parsed, "grant_token") catch ""
-  tport := json.get<i64>(parsed, "tunnel_port") catch 9202
   host := extract_host_from_url(srv)
   if host.len == 0 { host = "127.0.0.1" }
   taddr := strings.format(arena, "{}:{}", host, tport)
@@ -281,6 +323,59 @@ fn cmd_connect(arena: *mem.Arena, args: [][]const u8) i32 {
     return 1
   }
   return 0
+}
+
+struct JitGrant {
+  ok: bool,
+  error: str,
+  session_id: str,
+  grant_token: str,
+  tunnel_port: i64,
+}
+
+// Polls GET /v1/requests/<id> until the request is approved (and picks up the single-use
+// grant, which the gateway hands out exactly once to the requester), denied, or `wait_secs` pass.
+fn await_jit_grant(arena: *mem.Arena, srv: str, tok: str, cert: str, rid: str, wait_secs: i64) JitGrant {
+  path := strings.format(arena, "/v1/requests/{}", rid)
+  waited: i64 = 0
+  announced := false
+  for {
+    resp := core.door_api_request(arena, srv, tok, cert, "GET", path, "") catch {
+      return JitGrant{ error: strings.format(arena, "cannot reach door gateway at {}", srv) }
+    }
+    if !resp.ok {
+      return JitGrant{ error: strings.format(arena, "request {} lookup failed (HTTP {}): {}", rid, resp.status, resp.body) }
+    }
+    p := json.parse(arena, resp.body) catch {
+      return JitGrant{ error: "invalid gateway response" }
+    }
+    status := json.get<str>(p, "status") catch ""
+    if bytes.equal(status, "approved") {
+      grant := json.get<str>(p, "grant_token") catch ""
+      if grant.len == 0 {
+        return JitGrant{ error: strings.format(arena, "request {} was approved but its grant was already picked up or has expired", rid) }
+      }
+      console.println("door: request {} approved", rid)
+      return JitGrant{
+        ok: true,
+        session_id: json.get<str>(p, "session_id") catch "",
+        grant_token: grant,
+        tunnel_port: json.get<i64>(p, "tunnel_port") catch 9202,
+      }
+    }
+    if !bytes.equal(status, "pending") {
+      return JitGrant{ error: strings.format(arena, "request {} is {}", rid, status) }
+    }
+    if waited >= wait_secs {
+      return JitGrant{ error: strings.format(arena, "request {} is still pending; re-run with --request {} once approved", rid, rid) }
+    }
+    if !announced {
+      console.println("door: waiting up to {}s for approval of {} ...", wait_secs, rid)
+      announced = true
+    }
+    time.sleep(2 * time.Second)
+    waited += 2
+  }
 }
 
 fn cmd_sessions(arena: *mem.Arena, args: [][]const u8) i32 {
@@ -320,6 +415,12 @@ fn cmd_requests(arena: *mem.Arena, args: [][]const u8) i32 {
     if !resp.ok { return 1 }
     return 0
   }
+  if bytes.equal(sub, "show") && args.len >= 2 {
+    resp := core.door_api_request(arena, srv, tok, "", "GET", strings.format(arena, "/v1/requests/{}", args[1]), "") catch { return 1 }
+    console.println("{}", resp.body)
+    if !resp.ok { return 1 }
+    return 0
+  }
   if (bytes.equal(sub, "approve") || bytes.equal(sub, "deny")) && args.len >= 2 {
     resp := core.door_api_request(arena, srv, tok, "", "POST", strings.format(arena, "/v1/requests/{}/{}", args[1], sub), "{}") catch { return 1 }
     console.println("{}", resp.body)
@@ -337,8 +438,22 @@ fn cmd_token(arena: *mem.Arena, args: [][]const u8) i32 {
   if bytes.equal(sub, "create") {
     subj := find_flag(args, "--subject", "user")
     roles := find_flag(args, "--roles", "dba")
-    ttl := parse.value<i64>(find_flag(args, "--ttl", "86400")) catch 86400
-    body := strings.format(arena, "{{\"subject\":{},\"roles\":{},\"ttl_secs\":{}}}", json.write_string(arena, subj), json.write_string(arena, roles), ttl)
+    ttl_part: str = ""
+    if has_flag(args, "--no-expiry") {
+      if find_flag(args, "--ttl", "").len > 0 {
+        console.eprintln("error: --ttl and --no-expiry are mutually exclusive")
+        return 2
+      }
+      ttl_part = "\"no_expiry\":true"
+    } else {
+      ttl := parse.value<i64>(find_flag(args, "--ttl", "86400")) catch -1
+      if ttl <= 0 || ttl > core.MaxTokenTtlSecs {
+        console.eprintln("error: --ttl must be between 1 and {} seconds (use --no-expiry for a token that never expires)", core.MaxTokenTtlSecs)
+        return 2
+      }
+      ttl_part = strings.format(arena, "\"ttl_secs\":{}", ttl)
+    }
+    body := strings.format(arena, "{{\"subject\":{},\"roles\":{},{}}}", json.write_string(arena, subj), json.write_string(arena, roles), ttl_part)
     resp := core.door_api_request(arena, srv, tok, "", "POST", "/v1/tokens", body) catch { return 1 }
     console.println("{}", resp.body)
     if !resp.ok { return 1 }
@@ -346,6 +461,16 @@ fn cmd_token(arena: *mem.Arena, args: [][]const u8) i32 {
   }
   if bytes.equal(sub, "list") {
     resp := core.door_api_request(arena, srv, tok, "", "GET", "/v1/tokens", "") catch { return 1 }
+    console.println("{}", resp.body)
+    if !resp.ok { return 1 }
+    return 0
+  }
+  if bytes.equal(sub, "revoke") {
+    if args.len < 2 || bytes.starts_with(args[1], "--") {
+      console.eprintln("usage: door token revoke <token-id>")
+      return 2
+    }
+    resp := core.door_api_request(arena, srv, tok, "", "POST", strings.format(arena, "/v1/tokens/{}/revoke", args[1]), "{}") catch { return 1 }
     console.println("{}", resp.body)
     if !resp.ok { return 1 }
     return 0

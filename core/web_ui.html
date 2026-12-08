@@ -231,7 +231,7 @@ async function verifyAudit() {
   b.classList.remove("hidden");
   try {
     const r = await api("GET", "/v1/audit/verify");
-    b.innerHTML = `<span class="badge ok">CHAIN INTACT</span> &nbsp; <b>${r.checked}</b> entries verified · head <span class="mono">${esc(r.head_hash)}</span>`;
+    b.innerHTML = `<span class="badge ok">CHAIN INTACT</span> &nbsp; <b>${r.checked}</b> entries verified · last id <b>${r.last_id}</b> · head <span class="mono">${esc(r.head_hash)}</span>`;
   } catch (e) { b.innerHTML = `<span class="badge err">TAMPER DETECTED</span> &nbsp; ${esc(e.message)}`; }
 }
 async function refreshAll() {
