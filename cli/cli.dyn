@@ -14,7 +14,6 @@ use core "../core"
 use dcf "../deps/dcf"
 use schemas "../schemas"
 
-pub const Version: str = "0.2.1"
 
 fn find_flag(args: [][]const u8, flag: str, fallback: str) str {
   i: usize = 0
@@ -75,7 +74,7 @@ pub fn run(arena: *mem.Arena, args: [][]const u8) i32 {
     return 0
   }
   if bytes.equal(cmd, "version") || bytes.equal(cmd, "--version") {
-    console.println("door {}", Version)
+    console.println("door {}", core.door_version())
     return 0
   }
   if bytes.equal(cmd, "server") { return cmd_server(arena, rest) }
@@ -94,7 +93,7 @@ pub fn run(arena: *mem.Arena, args: [][]const u8) i32 {
 }
 
 fn print_usage() {
-  console.println("door {} — Zero-Trust Identity-Aware Access Gateway (SSH/DB/TCP/HTTP)", Version)
+  console.println("door {} — Zero-Trust Identity-Aware Access Gateway (SSH/DB/TCP/HTTP)", core.door_version())
   console.println("")
   console.println("Usage:")
   console.println("  door server   [--config door.dcf] [--port 9200] [--tunnel-port 9202] [--dial-addr URL] [--dev] [--ui]")
@@ -416,7 +415,7 @@ fn cmd_schemas(arena: *mem.Arena) i32 {
     console.eprintln("error: failed to write schema in '{}'", dir)
     return 1
   }
-  _ = fs.write_all(strings.format(arena, "{}/.version", dir), Version) catch {}
+  _ = fs.write_all(strings.format(arena, "{}/.version", dir), core.door_version()) catch {}
   register_dcf_prefix(arena, "door", dir)
   console.println("installed DCF schemas for dcf lsp -> $door/config")
   console.println("add at top of door.dcf: //@schema $door/config")

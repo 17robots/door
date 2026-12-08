@@ -199,4 +199,4 @@ PY
 PATH=/nonexistent "$BIN" audit --verify | grep -q '"ok":true'
 curl -fsS "http://127.0.0.1:${PORT}/ui" | grep -q "door"
 
-echo "ALL SMOKE CHECKS PASSED (door v0.1.0)"
+echo "ALL SMOKE CHECKS PASSED ($("$BIN" version))"
