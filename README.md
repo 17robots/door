@@ -24,7 +24,10 @@ Part of the [`17robots`](https://github.com/17robots) pure-Dyn infrastructure pl
 
 ```bash
 # Install via mise
-mise use -g github:17robots/door@0.1.0
+mise use -g github:17robots/door@latest
+
+# Upgrade later to the newest release (SHA-256 verified; mise installs use `mise upgrade`)
+door self-update            # or: door self-update --check, door self-update 1.2.3
 
 # Start a local dev gateway (auto-trusts dial PKI CA if --dial-addr is provided)
 door server --dev --dial-addr http://127.0.0.1:8200

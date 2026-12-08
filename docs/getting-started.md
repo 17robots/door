@@ -7,7 +7,7 @@
 Install the prebuilt native binary via `mise`:
 
 ```bash
-mise use -g github:17robots/door@0.2.1
+mise use -g github:17robots/door@latest
 door version
 ```
 

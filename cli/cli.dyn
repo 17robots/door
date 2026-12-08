@@ -77,6 +77,9 @@ pub fn run(arena: *mem.Arena, args: [][]const u8) i32 {
     console.println("door {}", core.door_version())
     return 0
   }
+  if bytes.equal(cmd, "self-update") {
+    return core.run_self_update(arena, "17robots/door", "door", core.door_version(), rest, "Restart running door servers to pick up the new binary.")
+  }
   if bytes.equal(cmd, "server") { return cmd_server(arena, rest) }
   if bytes.equal(cmd, "targets") { return cmd_targets(arena, rest) }
   if bytes.equal(cmd, "connect") { return cmd_connect(arena, rest) }
@@ -105,6 +108,7 @@ fn print_usage() {
   console.println("  door audit    [--verify]")
   console.println("  door validate <door.dcf>")
   console.println("  door schemas  [install]")
+  console.println("  door self-update [VERSION] [--check] [--force]")
 }
 
 fn cmd_server(arena: *mem.Arena, args: [][]const u8) i32 {
