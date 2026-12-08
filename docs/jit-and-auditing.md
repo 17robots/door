@@ -71,3 +71,14 @@ door server --config door.dcf --audit-anchor /var/lib/door/audit.anchor
 The file holds `<last_id> <count> <head_hash>` and is compared on every verify (`"checkpoint":"meta+file"`). For stronger guarantees, ship `last_id` and `head_hash` from `door audit --verify` to an external log system regularly.
 
 A read error part-way through verification reports `"ok":false`.
+
+### Re-anchoring after an investigation
+
+When verify reports a truncated or rewritten checkpoint and you've established why (for example, you restored the state DB from a backup), an admin can accept the current log as the new trusted state:
+
+```bash
+door audit --verify                      # note head_hash in the failing output
+door audit reanchor --confirm <head_hash>
+```
+
+Re-anchoring moves the `meta` checkpoint and the `--audit-anchor` file to the current head, then records an `audit_reanchor` row naming the previous checkpoint. It is refused when the hash chain itself doesn't verify (rows were edited, not just removed), because it only resets checkpoints and can't vouch for rewritten rows. It's also refused when `--confirm` doesn't match the current head, so you always accept exactly what you inspected. The API is `POST /v1/audit/reanchor` with `{"confirm_head_hash": "..."}` (admin only).

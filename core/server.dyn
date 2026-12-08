@@ -43,7 +43,7 @@ struct DoorServerState {
   lock: sync.Mutex,
 }
 
-door_routes: [21]http.Route<DoorServerState> = [
+door_routes: [22]http.Route<DoorServerState> = [
   http.get("/ui", d_web_ui),
   http.get("/ui/", d_web_ui),
   http.get("/v1/health", d_health),
@@ -64,6 +64,7 @@ door_routes: [21]http.Route<DoorServerState> = [
   http.post("/v1/tokens/:id/revoke", d_token_revoke),
   http.get("/v1/audit", d_audit_list),
   http.get("/v1/audit/verify", d_audit_verify),
+  http.post("/v1/audit/reanchor", d_audit_reanchor),
   http.get("/v1/whoami", d_whoami),
 ]
 
@@ -912,6 +913,38 @@ fn d_audit_verify(res: *http.Response, req: *const http.Request, st: *DoorServer
     return
   }
   try send_json(res, 200, strings.format(arena, "{{\"ok\":true,\"checked\":{},\"count\":{},\"last_id\":{},\"head_hash\":{},\"checkpoint\":{}}}", vr.checked, vr.checked, vr.last_id, json.write_string(arena, vr.head_hash), json.write_string(arena, vr.checkpoint)))
+}
+
+// Admin-only: accept the current audit log as trusted after investigating a checkpoint
+// mismatch. Body: {"confirm_head_hash": "<head_hash from /v1/audit/verify>"}.
+fn d_audit_reanchor(res: *http.Response, req: *const http.Request, st: *DoorServerState) !io.IoErr {
+  arena := mem.arena_alloc(0)
+  defer mem.arena_release(arena)
+  sub := door_authenticate(arena, req, st)
+  if !sub.ok || !subject_is_admin(&sub) {
+    try send_json(res, 403, json_err(arena, "admin role required"))
+    return
+  }
+  parsed := try parse_object_body(arena, res, req)
+  if parsed == nil { return }
+  c := BodyCheck{ arena: arena }
+  confirm := bc_str(&c, parsed, "confirm_head_hash", "")
+  if c.error.len > 0 {
+    try send_json(res, 400, json_err(arena, c.error))
+    return
+  }
+  if confirm.len == 0 {
+    try send_json(res, 400, json_err(arena, "missing confirm_head_hash (the head_hash reported by /v1/audit/verify)"))
+    return
+  }
+  sync.lock(&st.lock)
+  r := reanchor_door_audit(arena, st.store, confirm, sub.subject)
+  sync.unlock(&st.lock)
+  if !r.ok {
+    try send_json(res, 409, json_err(arena, r.error))
+    return
+  }
+  try send_json(res, 200, strings.format(arena, "{{\"reanchored\":true,\"previous\":{},\"last_id\":{},\"count\":{},\"head_hash\":{}}}", json.write_string(arena, r.previous), r.last_id, r.count, json.write_string(arena, r.head_hash)))
 }
 
 fn d_fallback(res: *http.Response, _req: *const http.Request, _st: *DoorServerState) !io.IoErr {

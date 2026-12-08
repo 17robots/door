@@ -471,3 +471,45 @@ fn test_strict_json_field_types() {
   missing := bc_i64(&c6, good, "absent", 42)
   testing.expect(c6.error.len == 0 && v == 10 && missing == 42 && bytes.equal(roles, "dba,sre"), "well-typed fields and defaults")
 }
+
+fn test_audit_reanchor_after_investigation() {
+  arena := mem.arena_alloc(0)
+  defer mem.arena_release(arena)
+  store := open_mem_store(arena)
+  defer close_door_store(&store)
+  path := strings.format(arena, "/tmp/door-reanchor-test-{}", random_hex(arena, 6))
+  set_audit_anchor_path(&store, arena, path) catch { testing.expect(false, "set anchor path") }
+  _ = record_door_audit(&store, "root", "a", "t", "ok", "1") catch {}
+  _ = record_door_audit(&store, "root", "a", "t", "ok", "2") catch {}
+  _ = record_door_audit(&store, "root", "a", "t", "ok", "3") catch {}
+
+  // An empty confirm or a consistent log: nothing to accept blindly.
+  testing.expect(!reanchor_door_audit(arena, &store, "", "root").ok, "empty confirm hash refused")
+
+  // A restored backup drops the newest row: verify fails on both checkpoints.
+  exec_test_sql(arena, &store, "DELETE FROM audit_log WHERE id = 3;")
+  bad := verify_door_audit_chain(arena, &store)
+  testing.expect(!bad.ok && bytes.contains(bad.error, "truncated"), "truncation detected")
+  testing.expect(bad.head_hash.len == 64, "verify still reports the head hash")
+
+  // A wrong confirm hash is refused and changes nothing.
+  wrong := reanchor_door_audit(arena, &store, "0000", "root")
+  testing.expect(!wrong.ok && bytes.contains(wrong.error, "does not match"), wrong.error)
+  testing.expect(!verify_door_audit_chain(arena, &store).ok, "a refused re-anchor leaves verify failing")
+
+  // The operator confirms the reported head: checkpoints move, and the re-anchor is audited.
+  r := reanchor_door_audit(arena, &store, bad.head_hash, "root")
+  testing.expect(r.ok && r.last_id == 2 && !bytes.equal(r.previous, "none"), r.error)
+  good := verify_door_audit_chain(arena, &store)
+  // AUTOINCREMENT never reuses the deleted id, so the re-anchor row lands after it.
+  testing.expect(good.ok && bytes.equal(good.checkpoint, "meta+file") && good.last_id > r.last_id, good.error)
+  rows := list_door_audit(arena, &store, 1) catch []
+  testing.expect(rows.len == 1 && bytes.equal(rows[0].action, "audit_reanchor"), "re-anchor is recorded in the audit log")
+
+  // Rewritten rows break the chain itself, which re-anchoring must never paper over.
+  exec_test_sql(arena, &store, "UPDATE audit_log SET detail = 'forged' WHERE id = 1;")
+  broken := verify_door_audit_chain(arena, &store)
+  forged := reanchor_door_audit(arena, &store, broken.head_hash, "root")
+  testing.expect(!forged.ok && bytes.contains(forged.error, "chain itself"), "a tampered chain cannot be re-anchored")
+  _ = fs.remove(path) catch {}
+}

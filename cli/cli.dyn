@@ -106,7 +106,7 @@ fn print_usage() {
   console.println("  door sessions list|kill|recording <id>")
   console.println("  door requests list|show|approve|deny <id>")
   console.println("  door token    create [--subject S] [--roles R] [--ttl SECS|--no-expiry] | list | revoke <id>")
-  console.println("  door audit    [--verify]")
+  console.println("  door audit    [--verify] | reanchor --confirm <head_hash>")
   console.println("  door validate <door.dcf>")
   console.println("  door schemas  [install]")
   console.println("  door self-update [VERSION] [--check] [--force]")
@@ -482,6 +482,18 @@ fn cmd_token(arena: *mem.Arena, args: [][]const u8) i32 {
 fn cmd_audit(arena: *mem.Arena, args: [][]const u8) i32 {
   srv := resolve_server(arena, args)
   tok := resolve_token(arena, args)
+  if args.len > 0 && bytes.equal(args[0], "reanchor") {
+    confirm := find_flag(args, "--confirm", "")
+    if confirm.len == 0 {
+      console.eprintln("usage: door audit reanchor --confirm <head_hash>   (head_hash from `door audit --verify`)")
+      return 2
+    }
+    body := strings.format(arena, "{{\"confirm_head_hash\":{}}}", json.write_string(arena, confirm))
+    rr := core.door_api_request(arena, srv, tok, "", "POST", "/v1/audit/reanchor", body) catch { return 1 }
+    console.println("{}", rr.body)
+    if !rr.ok { return 1 }
+    return 0
+  }
   path: str = "/v1/audit"
   if has_flag(args, "--verify") { path = "/v1/audit/verify" }
   resp := core.door_api_request(arena, srv, tok, "", "GET", path, "") catch { return 1 }

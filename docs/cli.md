@@ -19,7 +19,7 @@ door connect  <target> [--via-dial] [--cert-ttl 300] [--listen-port 19222] [--re
 door sessions list|kill|recording <id>
 door requests list|show|approve|deny <id>
 door token    create [--subject S] [--roles R] [--ttl SECS|--no-expiry] | list | revoke <id>
-door audit    [--verify]
+door audit    [--verify] | reanchor --confirm <head_hash>
 door validate <door.dcf>
 door schemas  [install]
 ```
@@ -42,6 +42,7 @@ door schemas  [install]
 | `GET/POST` | `/v1/requests`, `/v1/requests/:id`, `/v1/requests/:id/approve`, `/v1/requests/:id/deny` | JIT break-glass approval queue; the requester collects an approved grant from `GET /v1/requests/:id` |
 | `GET/POST` | `/v1/tokens`, `/v1/tokens/:id/revoke` | Manage and revoke RBAC tokens (admin) |
 | `GET` | `/v1/audit`, `/v1/audit/verify` | Tamper-evident SHA-256 audit log & chain verification |
+| `POST` | `/v1/audit/reanchor` | Accept the current log as trusted after a checkpoint mismatch (admin; body `{"confirm_head_hash": "..."}`) |
 | `GET` | `/v1/whoami` | The caller's subject, roles and whether it is an admin |
 
 ### Visibility

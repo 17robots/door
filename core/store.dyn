@@ -793,7 +793,11 @@ pub fn verify_door_audit_chain(arena: *mem.Arena, store: *const DoorStore) Audit
     }
     if meta_ck.present { label = "meta+file" } else { label = "file" }
   }
+  return verify_audit_rows(arena, store, &meta, &file, label)
+}
 
+// Walks the whole hash chain, comparing it against the `meta` and `file` checkpoints.
+fn verify_audit_rows(arena: *mem.Arena, store: *const DoorStore, meta: *CheckpointProbe, file: *CheckpointProbe, label: str) AuditVerifyResult {
   q := sq.prepare(store.db, "SELECT id, subject, action, target, outcome, detail, created_at, prev_hash, entry_hash, hash_version FROM audit_log ORDER BY id ASC") catch {
     return AuditVerifyResult{ ok: false, checkpoint: label, error: "failed to query audit_log" }
   }
@@ -835,15 +839,66 @@ pub fn verify_door_audit_chain(arena: *mem.Arena, store: *const DoorStore) Audit
     expected_prev = eh
     checked += 1
     last_id = id
-    probe_row(&meta, id, eh, #cast(i64, checked))
-    probe_row(&file, id, eh, #cast(i64, checked))
+    probe_row(meta, id, eh, #cast(i64, checked))
+    probe_row(file, id, eh, #cast(i64, checked))
   }
   head: str = ""
   if checked > 0 { head = expected_prev }
-  merr := probe_error(arena, &meta, "meta", last_id)
-  if merr.len == 0 { merr = probe_error(arena, &file, "anchor file", last_id) }
+  merr := probe_error(arena, meta, "meta", last_id)
+  if merr.len == 0 { merr = probe_error(arena, file, "anchor file", last_id) }
   if merr.len > 0 {
     return AuditVerifyResult{ ok: false, checked: checked, broken_id: last_id, last_id: last_id, head_hash: head, checkpoint: label, error: merr }
   }
   return AuditVerifyResult{ ok: true, checked: checked, last_id: last_id, head_hash: head, checkpoint: label }
+}
+
+pub struct AuditReanchorResult {
+  ok: bool,
+  error: str,
+  // The checkpoint that was replaced ("none" when there was none).
+  previous: str,
+  last_id: i64,
+  count: i64,
+  head_hash: str,
+}
+
+/// Accepts the current audit log as the new trusted state after an operator has investigated a
+/// checkpoint mismatch (for example a restored backup). The hash chain itself must still verify:
+/// re-anchoring only moves the checkpoints and can never vouch for rewritten rows. The operator
+/// must pass the current head hash (from `door audit --verify`) to confirm what they are
+/// accepting, and the re-anchor itself is recorded in the audit log.
+pub fn reanchor_door_audit(arena: *mem.Arena, store: *const DoorStore, confirm_head: str, subject: str) AuditReanchorResult {
+  none_meta := CheckpointProbe{}
+  none_file := CheckpointProbe{}
+  chain := verify_audit_rows(arena, store, &none_meta, &none_file, "none")
+  if !chain.ok {
+    return AuditReanchorResult{ ok: false, error: strings.format(arena, "the audit hash chain itself does not verify ({}); re-anchoring only resets checkpoints and cannot vouch for rewritten rows", chain.error) }
+  }
+  if chain.checked == 0 {
+    return AuditReanchorResult{ ok: false, error: "the audit log is empty; there is nothing to anchor" }
+  }
+  if !bytes.equal(trim_ascii(confirm_head), chain.head_hash) {
+    return AuditReanchorResult{ ok: false, error: strings.format(arena, "confirm hash does not match the current audit head {} (id {}); run `door audit --verify` and pass its head_hash", chain.head_hash, chain.last_id) }
+  }
+  old := read_meta_checkpoint(arena, store) catch {
+    return AuditReanchorResult{ ok: false, error: "failed to read the audit checkpoint" }
+  }
+  previous: str = "none"
+  if old.present { previous = format_audit_checkpoint(arena, &old) }
+  head := read_audit_head(arena, store) catch {
+    return AuditReanchorResult{ ok: false, error: "failed to read the audit head" }
+  }
+  write_meta_checkpoint(arena, store, &head) catch {
+    return AuditReanchorResult{ ok: false, error: "failed to write the audit checkpoint" }
+  }
+  if store.audit_anchor_path.len > 0 {
+    write_anchor_file(arena, store.audit_anchor_path, &head) catch {
+      return AuditReanchorResult{ ok: false, error: strings.format(arena, "failed to write the audit anchor file '{}'", store.audit_anchor_path) }
+    }
+  }
+  // Recorded after the move, so this row chains on (and advances) the new checkpoint.
+  record_door_audit(store, subject, "audit_reanchor", "", "ok", strings.format(arena, "previous checkpoint: {}; accepted head: {}", previous, format_audit_checkpoint(arena, &head))) catch {
+    return AuditReanchorResult{ ok: false, error: "re-anchored, but failed to record the re-anchor in the audit log" }
+  }
+  return AuditReanchorResult{ ok: true, previous: previous, last_id: head.last_id, count: head.count, head_hash: head.head_hash }
 }

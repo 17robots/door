@@ -483,4 +483,13 @@ VERIFY3="$(curl -s "${DOOR_ADDR}/v1/audit/verify" -H "X-Door-Token: ${DOOR_TOKEN
 echo "$VERIFY3" | grep '"ok":false' >/dev/null
 echo "$VERIFY3" | grep 'checkpoint' >/dev/null
 
+# 18. After investigating, an admin re-anchors by confirming the reported head; a wrong
+#     hash is refused, and the re-anchor itself is audited.
+if PATH=/nonexistent "$BIN" audit reanchor --confirm 0000 >/dev/null 2>&1; then echo "re-anchor accepted a wrong head hash" >&2; exit 1; fi
+PATH=/nonexistent "$BIN" audit reanchor --confirm "$(jget "$VERIFY3" head_hash)" | grep '"reanchored":true' >/dev/null
+VERIFY4="$(PATH=/nonexistent "$BIN" audit --verify)"
+echo "$VERIFY4" | grep '"ok":true' >/dev/null
+[ "$(jget "$VERIFY4" last_id) $(jget "$VERIFY4" count) $(jget "$VERIFY4" head_hash)" = "$(cat "$TMP/audit.anchor")" ]
+curl -fsS "${DOOR_ADDR}/v1/audit" -H "X-Door-Token: ${DOOR_TOKEN}" | grep '"action":"audit_reanchor"' >/dev/null
+
 echo "ALL SMOKE CHECKS PASSED ($("$BIN" version))"
