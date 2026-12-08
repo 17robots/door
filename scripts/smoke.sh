@@ -105,8 +105,8 @@ export DOOR_ADDR="http://127.0.0.1:${PORT}"
 export DOOR_TOKEN="door-dev-admin"
 
 # 4. Verify CLI works with zero external shell binaries (PATH=/nonexistent)
-PATH=/nonexistent "$BIN" targets list | grep -q "echo-open"
-PATH=/nonexistent "$BIN" targets list | grep -q "prod-db"
+PATH=/nonexistent "$BIN" targets list | grep "echo-open" >/dev/null
+PATH=/nonexistent "$BIN" targets list | grep "prod-db" >/dev/null
 
 # 5. Create a scoped non-admin token for "bob" (role=dba) and verify RBAC enforcement
 BOB_JSON="$(PATH=/nonexistent "$BIN" token create --subject bob --roles dba --ttl 600)"
@@ -129,7 +129,7 @@ REQ_ID="$(python3 -c 'import json,sys; print(json.loads(sys.argv[1])["request_id
 
 # Admin approves bob's JIT request, which mints the single-use session grant directly!
 AUTH_JSON="$(PATH=/nonexistent "$BIN" requests approve "$REQ_ID")"
-echo "$AUTH_JSON" | grep -q '"approved":true'
+echo "$AUTH_JSON" | grep '"approved":true' >/dev/null
 SID="$(python3 -c 'import json,sys; print(json.loads(sys.argv[1])["session_id"])' "$AUTH_JSON")"
 GRANT="$(python3 -c 'import json,sys; print(json.loads(sys.argv[1])["grant_token"])' "$AUTH_JSON")"
 [ -n "$SID" ] && [ -n "$GRANT" ]
@@ -167,7 +167,7 @@ PY
 
 # 8. Verify session recording captured transcript
 sleep 0.2
-PATH=/nonexistent "$BIN" sessions recording "$SID" | grep -q "SELECT version();"
+PATH=/nonexistent "$BIN" sessions recording "$SID" | grep "SELECT version();" >/dev/null
 
 # 9. Test live kill-switch on an active hold-ssh session!
 HOLD_AUTH="$(curl -fsS -X POST "http://127.0.0.1:${PORT}/v1/sessions/authorize" \
@@ -196,7 +196,7 @@ assert tail == b"", f"expected EOF after kill-switch, got {tail!r}"
 PY
 
 # 10. Verify SHA-256 tamper-evident audit chain & embedded Web UI
-PATH=/nonexistent "$BIN" audit --verify | grep -q '"ok":true'
+PATH=/nonexistent "$BIN" audit --verify | grep '"ok":true' >/dev/null
 curl -fsS "http://127.0.0.1:${PORT}/ui" | grep "door" >/dev/null
 
 echo "ALL SMOKE CHECKS PASSED ($("$BIN" version))"
