@@ -14,7 +14,7 @@ use core "../core"
 use dcf "../deps/dcf"
 use schemas "../schemas"
 
-pub const Version: str = "0.1.1"
+pub const Version: str = "0.2.0"
 
 fn find_flag(args: [][]const u8, flag: str, fallback: str) str {
   i: usize = 0
@@ -99,7 +99,7 @@ fn print_usage() {
   console.println("Usage:")
   console.println("  door server   [--config door.dcf] [--port 9200] [--tunnel-port 9202] [--dial-addr URL] [--dev] [--ui]")
   console.println("  door targets  list|add|rm ...")
-  console.println("  door connect  <target> [--listen-port 15432] [--reason TEXT] [--cert FILE]")
+  console.println("  door connect  <target> [--via-dial] [--listen-port 19222] [--reason TEXT] [--cert FILE]")
   console.println("  door sessions list|kill|recording <id>")
   console.println("  door requests list|approve|deny <id>")
   console.println("  door token    create|list")
@@ -224,7 +224,7 @@ fn extract_host_from_url(url: str) str {
 
 fn cmd_connect(arena: *mem.Arena, args: [][]const u8) i32 {
   if args.len < 1 {
-    console.eprintln("usage: door connect <target> [--listen-port 15432] [--reason TEXT] [--cert FILE]")
+    console.eprintln("usage: door connect <target> [--via-dial] [--dial-addr URL] [--cert-ttl 300] [--listen-port 19222] [--reason TEXT] [--cert FILE]")
     return 2
   }
   target := args[0]
@@ -233,6 +233,24 @@ fn cmd_connect(arena: *mem.Arena, args: [][]const u8) i32 {
   cert := resolve_cert_b64(arena, args)
   reason := find_flag(args, "--reason", "cli connect")
   lport := parse.value<u16>(find_flag(args, "--listen-port", "19222")) catch 19222
+
+  explicit_dial := find_flag(args, "--dial-addr", "")
+  via_dial := has_flag(args, "--via-dial") || explicit_dial.len > 0 || bytes.equal(env_or(arena, "DOOR_VIA_DIAL", ""), "1")
+  if via_dial && cert.len == 0 {
+    dial_addr := explicit_dial
+    if dial_addr.len == 0 { dial_addr = env_or(arena, "DIAL_ADDR", "http://127.0.0.1:8200") }
+    dial_tok := find_flag(args, "--dial-token", env_or(arena, "DIAL_TOKEN", env_or(arena, "VAULT_TOKEN", "")))
+    subj := find_flag(args, "--subject", env_or(arena, "USER", "operator"))
+    ttl := parse.value<i64>(find_flag(args, "--cert-ttl", "300")) catch 300
+    minted := core.mint_dial_access_cert(arena, dial_addr, dial_tok, subj, target, ttl)
+    if !minted.ok {
+      console.eprintln("error: {}", minted.error)
+      return 1
+    }
+    cert = minted.cert_b64
+    tok = ""
+    console.println("door: minted {}s Ed25519 access cert from dial ({}) for '{}' -> '{}'", ttl, dial_addr, subj, target)
+  }
 
   body := strings.format(arena, "{{\"target\":{},\"reason\":{}}}", json.write_string(arena, target), json.write_string(arena, reason))
   resp := core.door_api_request(arena, srv, tok, cert, "POST", "/v1/sessions/authorize", body) catch {

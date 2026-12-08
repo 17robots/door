@@ -372,7 +372,9 @@ pub fn stop_tunnel_server(ts: *TunnelServer) {
   empty_c := net.Connection{}
   w := net.connect_tcp_ipv4(&waddr) catch empty_c
   if w.descriptor > 0 { net.connection_close(&w) }
-  if ts.thread != nil { _ = posix.join(ts.thread) catch {} }
+  if ts.thread != nil {
+    _ = posix.join(ts.thread) catch {}
+  }
   for _ in 0..200 {
     if atomic.load_u32(&ts.active_conns, atomic.SeqCst) == 0 { break }
     time.sleep(10 * time.Millisecond)

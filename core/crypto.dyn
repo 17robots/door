@@ -219,3 +219,54 @@ pub fn fetch_dial_ca_pubkey(arena: *mem.Arena, dial_addr: str) str {
   if parsed == nil { return "" }
   return json.get<str>(parsed, "pub_key_b64") catch ""
 }
+
+pub struct MintCertResult {
+  ok: bool,
+  cert_b64: str,
+  error: str,
+}
+
+// Mints a short-lived Ed25519 `dial-access-cert-v1` scoped strictly to `[target]`
+// directly from `dial` (`POST /v1/pki/access-cert`) for 1-command `door connect --via-dial`.
+pub fn mint_dial_access_cert(
+  arena: *mem.Arena,
+  dial_addr: str,
+  dial_token: str,
+  subject: str,
+  target: str,
+  ttl_secs: i64,
+) MintCertResult {
+  base := trim_ascii(dial_addr)
+  if base.len == 0 {
+    return MintCertResult{ ok: false, error: "DIAL_ADDR (or --dial-addr) is required for --via-dial" }
+  }
+  if dial_token.len == 0 {
+    return MintCertResult{ ok: false, error: "DIAL_TOKEN (or --dial-token) is required for --via-dial" }
+  }
+  for base.len > 0 && base[base.len - 1] == '/' { base = base[..base.len - 1] }
+  ttl := ttl_secs
+  if ttl <= 0 { ttl = 300 }
+  subj := subject
+  if subj.len == 0 { subj = "operator" }
+  body := strings.format(
+    arena,
+    "{{\"subject\":{},\"principal\":{},\"targets\":[{}],\"ttl_secs\":{}}}",
+    json.write_string(arena, subj),
+    json.write_string(arena, subj),
+    json.write_string(arena, target),
+    ttl,
+  )
+  hdrs: [2]http.Header = [
+    http.Header{ name: "Authorization", value: strings.format(arena, "Bearer {}", dial_token) },
+    http.Header{ name: "Content-Type", value: "application/json" },
+  ]
+  empty_r := NativeHttpResp{}
+  resp := native_http_do(arena, "POST", strings.format(arena, "{}/v1/pki/access-cert", base), hdrs[..], body, true, 15) catch empty_r
+  if !resp.ok {
+    return MintCertResult{
+      ok: false,
+      error: strings.format(arena, "dial access-cert mint failed (HTTP {}): {}", resp.status, trim_ascii(resp.body)),
+    }
+  }
+  return MintCertResult{ ok: true, cert_b64: base64.encode(arena, resp.body) }
+}
