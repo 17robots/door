@@ -10,7 +10,7 @@ jobs:
     env:
       DYN_VERSION: 0.1.0-preview.68
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
       - name: Install system dependencies
         run: |
@@ -40,3 +40,45 @@ jobs:
 
       - name: Run live E2E smoke suite
         run: ./scripts/smoke.sh ./build/door
+
+      - name: Self-update against the published release
+        run: ./scripts/self_update_e2e.sh ./build/door
+
+  macos:
+    # Release builds for macOS are otherwise only compiled; run them for real.
+    runs-on: macos-15
+    env:
+      DYN_VERSION: 0.1.0-preview.68
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Install system dependencies
+        run: |
+          brew install sqlite
+          SQLITE_LIB="$(brew --prefix sqlite)/lib"
+          echo "DYN_LIBRARY_PATH=${SQLITE_LIB}" >> "$GITHUB_ENV"
+          echo "LIBRARY_PATH=${SQLITE_LIB}:${LIBRARY_PATH:-}" >> "$GITHUB_ENV"
+          echo "DYLD_LIBRARY_PATH=${SQLITE_LIB}:${DYLD_LIBRARY_PATH:-}" >> "$GITHUB_ENV"
+
+      - name: Install Dyn
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release download "v$DYN_VERSION" -R 17robots/dyn \
+            -p "dyn-$DYN_VERSION-macos-aarch64.tar.gz" -D "$RUNNER_TEMP"
+          mkdir -p "$RUNNER_TEMP/dyn"
+          tar -xzf "$RUNNER_TEMP/dyn-$DYN_VERSION-macos-aarch64.tar.gz" \
+            -C "$RUNNER_TEMP/dyn" --strip-components 1
+          echo "$RUNNER_TEMP/dyn/bin" >> "$GITHUB_PATH"
+
+      - name: Test and build
+        run: |
+          dyn test core
+          mkdir -p build
+          dyn build . --release --output build/door
+
+      - name: Run smoke suite
+        run: ./scripts/smoke.sh ./build/door
+
+      - name: Self-update against the published release
+        run: ./scripts/self_update_e2e.sh ./build/door

@@ -30,7 +30,7 @@ jobs:
     env:
       DYN_VERSION: 0.1.0-preview.68
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
       - name: Install system dependencies (Linux)
         if: runner.os == 'Linux'
@@ -106,17 +106,43 @@ jobs:
           tar -C dist -czf "dist/door-${VERSION}-${{ matrix.label }}.tar.gz" "door-${VERSION}-${{ matrix.label }}"
           rm -rf "$stage"
 
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: door-${{ matrix.label }}
           path: dist/door-*.tar.gz
 
-  publish:
+  verify-linux-aarch64:
+    # The arm64 build is cross-compiled and only spot-checked under qemu; run the
+    # smoke suite on real arm64 hardware before anything is published.
     needs: build
+    runs-on: ubuntu-24.04-arm
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Install runtime dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libsqlite3-0 libssl3t64
+
+      - uses: actions/download-artifact@v8
+        with:
+          name: door-linux-aarch64
+          path: dist
+
+      - name: Run smoke suite natively on arm64
+        run: |
+          tar -xzf dist/door-*-linux-aarch64.tar.gz -C dist
+          bin="$(echo "$PWD"/dist/door-*-linux-aarch64/bin/door)"
+          file "$bin"
+          "$bin" version
+          ./scripts/smoke.sh "$bin"
+
+  publish:
+    needs: [build, verify-linux-aarch64]
     if: startsWith(github.ref, 'refs/tags/v')
     runs-on: ubuntu-24.04
     steps:
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@v8
         with:
           path: dist
           merge-multiple: true
