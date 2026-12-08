@@ -21,6 +21,11 @@ jobs:
           - os: macos-15
             label: macos-aarch64
             dyn_asset: dyn-0.1.0-preview.68-macos-aarch64.tar.gz
+          # Cross-compiled on x86 against a Debian 12 arm64 sysroot (scripts/arm64_sysroot.sh).
+          - os: ubuntu-24.04
+            label: linux-aarch64
+            dyn_asset: dyn-0.1.0-preview.68-linux-x86_64-glibc2.39.tar.gz
+            target_flag: --target aarch64-linux
     runs-on: ${{ matrix.os }}
     env:
       DYN_VERSION: 0.1.0-preview.68
@@ -53,15 +58,27 @@ jobs:
             -C "$RUNNER_TEMP/dyn" --strip-components 1
           echo "$RUNNER_TEMP/dyn/bin" >> "$GITHUB_PATH"
 
+      - name: Prepare linux-aarch64 cross sysroot
+        if: matrix.target_flag != ''
+        run: |
+          sudo apt-get install -y qemu-user
+          echo "ARM_LIBRARY_PATH=$(./scripts/arm64_sysroot.sh "$RUNNER_TEMP/arm64-sysroot")" >> "$GITHUB_ENV"
+          echo "RUN_TARGET=qemu-aarch64 -L $RUNNER_TEMP/arm64-sysroot" >> "$GITHUB_ENV"
+
       - name: Verify and build release binary
         run: |
-          dyn check .
-          dyn test core
+          if [ -z "${{ matrix.target_flag }}" ]; then
+            dyn check .
+            dyn test core
+          else
+            # Unit tests ran on the native linux-x86_64 entry; link against the arm64 sysroot.
+            export DYN_LIBRARY_PATH="$ARM_LIBRARY_PATH"
+          fi
           mkdir -p build
-          dyn build . --release --output build/door
+          dyn build . --release ${{ matrix.target_flag }} --output build/door
 
       - name: Run smoke suite (Linux)
-        if: runner.os == 'Linux'
+        if: runner.os == 'Linux' && matrix.target_flag == ''
         run: ./scripts/smoke.sh ./build/door
 
       - name: Package release archive
@@ -77,7 +94,7 @@ jobs:
               fi
               ;;
           esac
-          if [ "$(./build/door version | awk '{print $2}')" != "$VERSION" ]; then
+          if [ "$(${RUN_TARGET:-} ./build/door version | awk '{print $2}')" != "$VERSION" ]; then
             echo "::error::built door reports a version other than core/VERSION ($VERSION)"
             exit 1
           fi

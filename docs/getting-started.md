@@ -11,6 +11,8 @@ mise use -g github:17robots/door@latest
 door version
 ```
 
+Prebuilt releases cover Linux x86_64, Linux arm64 and macOS on Apple Silicon. On Linux it needs glibc 2.34+ (Debian 12, Ubuntu 22.04, Raspberry Pi OS bookworm or newer) and `libsqlite3`. Upgrade later with `door self-update`.
+
 Or build from source with `dyn`:
 
 ```bash
