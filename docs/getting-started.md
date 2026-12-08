@@ -7,7 +7,7 @@
 Install the prebuilt native binary via `mise`:
 
 ```bash
-mise use -g github:17robots/door@0.1.0
+mise use -g github:17robots/door@0.2.1
 door version
 ```
 
@@ -39,6 +39,19 @@ export DOOR_TOKEN=door-dev-admin
 
 door targets add prod-db 10.20.0.21:5432 --protocol postgres --roles dba,admin
 door connect prod-db --listen-port 15432
+```
+
+## 1-Command Zero-Static-Token Access (`--via-dial`)
+
+When `door server` trusts your **Dial** Root CA (`--dial-addr http://10.20.0.10:8200`), operators don't need a static `DOOR_TOKEN` or manual cert files at all:
+
+```bash
+# Automatically mints a 5-minute target-scoped Ed25519 cert from Dial and opens the tunnel:
+door connect prod-db --via-dial --listen-port 15432
+
+# Or enable by default in your shell:
+export DOOR_VIA_DIAL=1
+door connect prod-db
 ```
 
 Then connect your regular client (`psql -h 127.0.0.1 -p 15432`, `ssh -p 2222 user@127.0.0.1`, `redis-cli`, etc.) — the backend service never needs to be exposed on your house or public network.

@@ -244,16 +244,20 @@ async function refreshAll() {
       api("GET", "/v1/requests"),
       api("GET", "/v1/audit"),
     ]);
-    document.getElementById("hdr-tunnel").textContent = `tunnel :${h.tunnel_port}`;
-    document.getElementById("tbl-targets").innerHTML = (tgts.targets || []).map(t => `<tr>
+    document.getElementById("hdr-tunnel").textContent = h.dial_ca_configured ? `tunnel :${h.tunnel_port} · Dial CA ✓` : `tunnel :${h.tunnel_port}`;
+    const dialFlag = h.dial_ca_configured ? " --via-dial" : "";
+    document.getElementById("tbl-targets").innerHTML = (tgts.targets || []).map(t => {
+      const cmd = `door connect ${t.name}${dialFlag}`;
+      return `<tr>
       <td class="mono"><b>${esc(t.name)}</b></td>
       <td><span class="badge">${esc(t.protocol)}</span></td>
       <td class="mono">${esc(t.address)}</td>
       <td class="mono">${esc(t.allowed_roles || '*')}</td>
       <td>${t.require_approval ? '<span class="badge warn">JIT</span>' : '<span class="badge ok">direct</span>'} ${t.record_session ? '<span class="badge">rec</span>' : ''}</td>
-      <td class="mono">door connect ${esc(t.name)}</td>
+      <td class="mono" style="cursor:pointer;" title="Click to copy command" onclick="navigator.clipboard?.writeText('${esc(cmd)}').then(()=>toast('Copied: ${esc(cmd)}'))">${esc(cmd)}</td>
       <td><button class="btn danger" onclick="delTarget('${esc(t.name)}')">Remove</button></td>
-    </tr>`).join("") || `<tr><td colspan="7" class="sub">No targets registered.</td></tr>`;
+    </tr>`;
+    }).join("") || `<tr><td colspan="7" class="sub">No targets registered.</td></tr>`;
 
     document.getElementById("tbl-sessions").innerHTML = (sess.sessions || []).map(s => {
       const cls = s.status === "active" ? "ok" : (s.status === "terminated" ? "err" : "warn");

@@ -7,13 +7,14 @@
 | `DOOR_ADDR` | `http://127.0.0.1:9200` | Door control plane URL |
 | `DOOR_TOKEN` | *(none)* | Bearer / `X-Door-Token` authentication token |
 | `DOOR_CERT` | *(none)* | Path (or inline JSON) to a Dial Ed25519 `dial-access-cert-v1` |
+| `DOOR_VIA_DIAL` | *(none)* | Set to `1` to automatically mint short-lived Ed25519 certs from `DIAL_ADDR` on `door connect` |
 
 ## Commands
 
 ```text
 door server   [--config door.dcf] [--port 9200] [--tunnel-port 9202] [--dial-addr URL] [--dev] [--ui]
 door targets  list|add|rm ...
-door connect  <target> [--listen-port 15432] [--reason TEXT] [--cert FILE]
+door connect  <target> [--via-dial] [--cert-ttl 300] [--listen-port 19222] [--reason TEXT] [--cert FILE]
 door sessions list|kill|recording <id>
 door requests list|approve|deny <id>
 door token    create|list
