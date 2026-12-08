@@ -120,7 +120,8 @@ fn cmd_server(arena: *mem.Arena, args: [][]const u8) i32 {
   cfg_file := find_flag(args, "--config", "")
   dev_mode := has_flag(args, "--dev")
   ui_on := has_flag(args, "--ui") || dev_mode
-  admin_tok := find_flag(args, "--admin-token", "")
+  // The admin token may come from the environment so it stays out of the process arguments.
+  admin_tok := find_flag(args, "--admin-token", env_or(arena, "DOOR_ADMIN_TOKEN", ""))
   if admin_tok.len == 0 && dev_mode { admin_tok = "door-dev-admin" }
   dial_addr := find_flag(args, "--dial-addr", "")
   dial_pub := find_flag(args, "--dial-ca-pubkey", "")
