@@ -120,8 +120,8 @@ fn print_usage() {
   console.println("  door server   [--config door.dcf] [--port 9200] [--tunnel-port 9202] [--connector-port 9203] [--tls-cert C --tls-key K] [--dial-addr URL] [--audit-anchor FILE] [--dev] [--ui]")
   console.println("  door targets  list | add <name> <host:port> [--via c1,c2] ... | rm <name>")
   console.println("  door connect  <target> [--listen-port 19222] [--once] [--udp] [--udp-idle 60] [--via-dial] [--reason TEXT] [--cert FILE] [--wait 300|--no-wait] [--request ID]")
-  console.println("  door connector create <name> | list | revoke <name>")
-  console.println("  door connector run --gateway HOST:9203 --allow [udp:]CIDR|HOST:PORTS,... [--token-env VAR | --token-file F] [--insecure-dev]")
+  console.println("  door connector create <name> [--roles R] | list | revoke <name> | roles <name> [R1,R2]")
+  console.println("  door connector run --gateway HOST:9203 --allow [udp:]CIDR|HOST:PORTS,... [--client-tunnels [udp:]TARGET=127.0.0.1:PORT,...] [--token-env VAR | --token-file F] [--insecure-dev]")
   console.println("  door sessions list|kill|recording <id>")
   console.println("  door requests list|show|approve|deny <id>")
   console.println("  door token    create [--subject S] [--roles R] [--ttl SECS|--no-expiry] | list | revoke <id>")
@@ -184,9 +184,18 @@ fn print_command_usage(cmd: str) bool {
     return true
   }
   if bytes.equal(cmd, "connector") || bytes.equal(cmd, "connectors") {
-    console.println("usage: door connector create <name> | list | revoke <name>")
+    console.println("usage: door connector create <name> [--roles R1,R2] | list | revoke <name>")
+    console.println("       door connector roles <name> [R1,R2]     (no roles: remove them all)")
     console.println("       door connector run --gateway HOST:PORT --allow [udp:]CIDR|IP|[IPv6]|HOST:PORTS,... [--token-env VAR | --token-file F]")
-    console.println("                          [--ca F | --pin sha256:HEX] [--max-backoff 30] [--insecure-dev]")
+    console.println("                          [--client-tunnels [udp:]TARGET=127.0.0.1:PORT,...] [--ca F | --pin sha256:HEX]")
+    console.println("                          [--max-backoff 30] [--insecure-dev]")
+    console.println("")
+    console.println("--client-tunnels (or DOOR_CONNECTOR_CLIENT_TUNNELS): listen on loopback ports of this host and carry")
+    console.println("each local connection (udp: each local peer) to TARGET as a client session over the connector's")
+    console.println("own gateway link, so local processes need no access to the gateway's API or tunnel port. The")
+    console.println("gateway authorizes these sessions as 'connector:<name>' with the roles granted to the connector")
+    console.println("(door.dcf connectors {{ <name> {{ roles = [...] }} }} or `door connector roles`); without roles it")
+    console.println("reaches nothing. Revoking the connector or its roles cuts them.")
     return true
   }
   if bytes.equal(cmd, "audit") {
@@ -896,10 +905,13 @@ fn cmd_connector(arena: *mem.Arena, args: [][]const u8) i32 {
   }
   if bytes.equal(sub, "create") {
     if args.len < 2 || bytes.starts_with(args[1], "--") {
-      console.eprintln("usage: door connector create <name>")
+      console.eprintln("usage: door connector create <name> [--roles R1,R2]")
       return 2
     }
     body := strings.format(arena, "{{\"name\":{}}}", json.write_string(arena, args[1]))
+    if has_flag(args, "--roles") {
+      body = strings.format(arena, "{{\"name\":{},\"roles\":{}}}", json.write_string(arena, args[1]), json.write_string(arena, find_flag(args, "--roles", "")))
+    }
     resp := core.door_api_request(arena, srv, tok, "", "POST", "/v1/connectors", body) catch { return 1 }
     console.println("{}", resp.body)
     if !resp.ok { return 1 }
@@ -915,7 +927,20 @@ fn cmd_connector(arena: *mem.Arena, args: [][]const u8) i32 {
     if !resp.ok { return 1 }
     return 0
   }
-  console.eprintln("usage: door connector create <name> | list | revoke <name> | run ...")
+  if bytes.equal(sub, "roles") {
+    if args.len < 2 || bytes.starts_with(args[1], "--") {
+      console.eprintln("usage: door connector roles <name> [R1,R2]   (no roles: remove them all)")
+      return 2
+    }
+    roles: str = ""
+    if args.len >= 3 && !bytes.starts_with(args[2], "--") { roles = args[2] }
+    body := strings.format(arena, "{{\"roles\":{}}}", json.write_string(arena, roles))
+    resp := core.door_api_request(arena, srv, tok, "", "POST", strings.format(arena, "/v1/connectors/{}/roles", args[1]), body) catch { return 1 }
+    console.println("{}", resp.body)
+    if !resp.ok { return 1 }
+    return 0
+  }
+  console.eprintln("usage: door connector create <name> [--roles R] | list | revoke <name> | roles <name> [R1,R2] | run ...")
   return 2
 }
 
@@ -950,7 +975,7 @@ fn read_connector_token(arena: *mem.Arena, args: [][]const u8) str {
 fn cmd_connector_run(arena: *mem.Arena, args: [][]const u8) i32 {
   gw := find_flag(args, "--gateway", env_or(arena, "DOOR_CONNECTOR_GATEWAY", ""))
   if gw.len == 0 || core.host_of(gw).len == 0 || core.find_byte(gw, ':') >= gw.len {
-    console.eprintln("usage: door connector run --gateway HOST:PORT --allow [udp:]CIDR|IP|HOST:PORTS,... [--token-env VAR | --token-file F] [--ca F | --pin sha256:HEX] [--insecure-dev]")
+    console.eprintln("usage: door connector run --gateway HOST:PORT --allow [udp:]CIDR|IP|HOST:PORTS,... [--client-tunnels [udp:]TARGET=127.0.0.1:PORT,...] [--token-env VAR | --token-file F] [--ca F | --pin sha256:HEX] [--insecure-dev]")
     return 2
   }
   token := read_connector_token(arena, args)
@@ -959,6 +984,12 @@ fn cmd_connector_run(arena: *mem.Arena, args: [][]const u8) i32 {
   allow := core.parse_allowlist(arena, allow_text)
   if allow.error.len > 0 {
     console.eprintln("error: --allow: {}", allow.error)
+    return 2
+  }
+  ct_text := find_flag(args, "--client-tunnels", env_or(arena, "DOOR_CONNECTOR_CLIENT_TUNNELS", ""))
+  cts := core.parse_client_tunnels(arena, ct_text)
+  if cts.error.len > 0 {
+    console.eprintln("error: --client-tunnels: {}", cts.error)
     return 2
   }
   insecure := has_flag(args, "--insecure-dev")
@@ -979,11 +1010,24 @@ fn cmd_connector_run(arena: *mem.Arena, args: [][]const u8) i32 {
     use_tls: !insecure,
     tls_opts: core.get_client_tls_options().*,
     max_backoff_secs: max_backoff,
+    client_tunnels: cts.items,
   }
-  agent := core.ConnectorAgent{}
-  core.connector_agent_init(&agent, cfg)
-  console.println("door connector {}: dialing gateway {} (outbound only; this process listens on no port)", core.door_version(), gw)
-  return core.run_connector(arena, &agent)
+  agent := mem.push<core.ConnectorAgent>(arena)
+  core.connector_agent_init(agent, cfg)
+  berr := core.connector_client_tunnels_bind(arena, agent)
+  if berr.len > 0 {
+    console.eprintln("error: {}", berr)
+    return 1
+  }
+  if cts.items.len == 0 {
+    console.println("door connector {}: dialing gateway {} (outbound only; this process listens on no port)", core.door_version(), gw)
+  } else {
+    for i in 0..cts.items.len {
+      console.println("door connector: client tunnel {} (sessions ride the gateway link)", core.client_tunnel_text(arena, &cts.items[i]))
+    }
+    console.println("door connector {}: dialing gateway {} (outbound only; listens only on its client tunnels' loopback ports)", core.door_version(), gw)
+  }
+  return core.run_connector(arena, agent)
 }
 
 fn cmd_audit(arena: *mem.Arena, args: [][]const u8) i32 {

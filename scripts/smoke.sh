@@ -1129,4 +1129,253 @@ wait_health "$CPORT"
 stop_server
 grep 'WARNING: door is serving the API, tunnel and connector ports WITHOUT TLS' "$TMP/plain-warn.log" >/dev/null
 
+# 22. Connector client tunnels: a process on a connector host reaches a gateway-side target,
+#     a target behind ANOTHER connector, and a UDP target through the connector's own link,
+#     with that connector talking to nothing but the gateway's connector port; RBAC is by the
+#     connector's roles (none: nothing), and removing its role or revoking it cuts sessions.
+GPORT=19360
+GTUN=19361
+GCONN=19362
+L_SIEM=19363
+L_REMOTE=19364
+L_SECRET=19365
+L_UDP=19366
+L_HOLD=19367
+cat >"$TMP/ct.dcf" <<EOF
+//@schema \$door/config
+name = "ct-gateway"
+connectors {
+  "c-srv" { description = "serves targets behind it" }
+  "c-ship" {
+    description = "cloud VM with a log shipper"
+    roles = ["siem-shipper"]
+    max_client_sessions = 4
+  }
+}
+targets {
+  siem { address = "127.0.0.1:${CECHO}"
+    allowed_roles = ["siem-shipper", "admin"]
+    record_session = true }
+  "siem-hold" { address = "127.0.0.1:${CHOLD}"
+    allowed_roles = ["siem-shipper"] }
+  remote { address = "127.0.0.1:${CECHO}"
+    via = "c-srv"
+    allowed_roles = ["siem-shipper"] }
+  secret { address = "127.0.0.1:${CECHO}"
+    allowed_roles = ["dba"] }
+  syslog { protocol = "udp"
+    address = "127.0.0.1:${CUDP}"
+    allowed_roles = ["siem-shipper"] }
+}
+EOF
+PATH=/nonexistent "$BIN" validate "$TMP/ct.dcf" | grep '2 connector(s)' >/dev/null
+printf 'connectors { bad { roles = "admin" } }\n' >"$TMP/ct-bad.dcf"
+if PATH=/nonexistent "$BIN" validate "$TMP/ct-bad.dcf" >"$TMP/ct-bad.log" 2>&1; then echo "admin role accepted for a connector" >&2; exit 1; fi
+grep 'cannot be given to a connector' "$TMP/ct-bad.log" >/dev/null
+# shellcheck disable=SC2086
+DOOR_ADMIN_TOKEN="$CADMIN" "$BIN" server --bind 127.0.0.1 --port "$GPORT" --tunnel-port "$GTUN" \
+  --connector-port "$GCONN" --connector-heartbeat 1 --config "$TMP/ct.dcf" --state "$TMP/ct.db" $TLS_FLAGS >"$TMP/ct-server.log" 2>&1 &
+SERVER_PID=$!
+for _ in $(seq 1 50); do
+  if ccurl -fsS "${SCHEME}://127.0.0.1:${GPORT}/v1/health" >/dev/null 2>&1; then break; fi
+  sleep 0.1
+done
+export DOOR_ADDR="${SCHEME}://127.0.0.1:${GPORT}"
+export DOOR_TOKEN="$CADMIN"
+if [ -n "$GW_CA" ]; then export DOOR_CA="$GW_CA"; fi
+TOK_SRV="$(jget "$(PATH=/nonexistent "$BIN" connector create c-srv)" token)"
+TOK_SHIP="$(jget "$(PATH=/nonexistent "$BIN" connector create c-ship)" token)"
+PATH=/nonexistent "$BIN" connector list | python3 -c '
+import json, sys
+c = {x["name"]: x for x in json.load(sys.stdin)["connectors"]}
+assert c["c-ship"]["roles"] == "siem-shipper" and c["c-ship"]["max_client_sessions"] == 4, c
+assert c["c-srv"]["roles"] == "", c'
+# shellcheck disable=SC2086
+DOOR_CONNECTOR_TOKEN="$TOK_SRV" "$BIN" connector run --gateway "127.0.0.1:${GCONN}" \
+  --allow "127.0.0.1:${CECHO}" $CONN_TLS >"$TMP/ct-srv.log" 2>&1 &
+CT_SRV=$!
+CONN_PIDS="$CONN_PIDS $CT_SRV"
+# The shipper's connector has no client credentials and no gateway address but its connector
+# port: no DOOR_ADDR, no DOOR_TOKEN, an empty allowlist (it serves nothing).
+# shellcheck disable=SC2086
+env -u DOOR_ADDR -u DOOR_TOKEN DOOR_CONNECTOR_TOKEN="$TOK_SHIP" "$BIN" connector run --gateway "127.0.0.1:${GCONN}" \
+  --client-tunnels "siem=127.0.0.1:${L_SIEM},remote=127.0.0.1:${L_REMOTE},secret=127.0.0.1:${L_SECRET},udp:syslog=127.0.0.1:${L_UDP},siem-hold=127.0.0.1:${L_HOLD}" \
+  $CONN_TLS >"$TMP/ct-ship.log" 2>&1 &
+CT_SHIP=$!
+CONN_PIDS="$CONN_PIDS $CT_SHIP"
+wait_connector c-srv connected
+wait_connector c-ship connected
+grep "client tunnel siem -> tcp:127.0.0.1:${L_SIEM} (sessions ride the gateway link)" "$TMP/ct-ship.log" >/dev/null
+grep "client tunnel syslog -> udp:127.0.0.1:${L_UDP}" "$TMP/ct-ship.log" >/dev/null
+for _ in $(seq 1 50); do
+  if grep 'connected to gateway' "$TMP/ct-ship.log" >/dev/null; then break; fi
+  sleep 0.1
+done
+
+# local_send PORT MSG: one TCP connection to a client tunnel; prints the reply ("" if refused).
+local_send() {
+  python3 - "$1" "$2" <<'PY' || true
+import socket, sys
+resp = b""
+try:
+    s = socket.create_connection(("127.0.0.1", int(sys.argv[1])), timeout=10)
+    s.sendall(sys.argv[2].encode())
+    while True:
+        chunk = s.recv(4096)
+        if not chunk:
+            break
+        resp += chunk
+    s.close()
+except OSError:
+    pass
+print(resp.decode())
+PY
+}
+
+# TCP to a gateway-side target, and to a target behind the other connector.
+[ "$(local_send "$L_SIEM" from-ship)" = "PRIVATE-ECHO:from-ship" ]
+[ "$(local_send "$L_REMOTE" relayed)" = "PRIVATE-ECHO:relayed" ]
+grep "client tunnel siem: open (tcp)" "$TMP/ct-ship.log" >/dev/null
+grep "open sid=.*target=127.0.0.1:${CECHO}" "$TMP/ct-srv.log" >/dev/null
+# UDP: the shipper's datagrams reach the UDP target and replies come back.
+UDP_REPLY="$(python3 - "$L_UDP" <<'PY'
+import socket, sys
+s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+s.settimeout(10)
+s.sendto(b"log-line", ("127.0.0.1", int(sys.argv[1])))
+try:
+    print(s.recvfrom(65535)[0].decode())
+except OSError:
+    print("")
+PY
+)"
+[ "$UDP_REPLY" = "UDP-ECHO:log-line" ]
+ccurl -fsS "${DOOR_ADDR}/v1/sessions" -H "X-Door-Token: ${DOOR_TOKEN}" | python3 -c '
+import json, sys
+s = [x for x in json.load(sys.stdin)["sessions"] if x["subject"] == "connector:c-ship"]
+by = {x["target_name"]: x for x in s}
+assert by["siem"]["status"] == "closed" and by["siem"]["connector"] == "", by
+assert by["remote"]["connector"] == "c-srv", by
+assert "syslog" in by, by'
+ccurl -fsS "${DOOR_ADDR}/v1/sessions" -H "X-Door-Token: ${DOOR_TOKEN}" | python3 -c '
+import json, sys
+s = [x for x in json.load(sys.stdin)["sessions"] if x["subject"] == "connector:c-ship" and x["target_name"] == "siem"]
+assert s and s[0]["bytes_in"] == len("from-ship"), s'
+
+# RBAC: the connector's role is not in the target's allowed_roles; the refusal is audited.
+[ -z "$(local_send "$L_SECRET" nope)" ]
+grep "client tunnel secret: refused: access denied to target 'secret'" "$TMP/ct-ship.log" >/dev/null
+ccurl -fsS "${DOOR_ADDR}/v1/audit" -H "X-Door-Token: ${DOOR_TOKEN}" | python3 -c '
+import json, sys
+a = json.load(sys.stdin)["audit"]
+assert any(x["subject"] == "connector:c-ship" and x["action"] == "session_authorize" and x["target"] == "secret" and x["outcome"] == "denied" for x in a), a[:5]
+assert any(x["subject"] == "connector:c-ship" and x["action"] == "session_connect" and "origin=connector-link" in x["detail"] for x in a)'
+
+# hold_session PORT FIFO: opens a held session through a client tunnel; prints READY once it is
+# up, then waits for the gateway to cut it and writes CUT (or ALIVE after 15 s) to FIFO.
+hold_session() {
+  python3 - "$1" "$2" <<'PY' &
+import socket, sys
+s = socket.create_connection(("127.0.0.1", int(sys.argv[1])), timeout=10)
+got = s.recv(64)
+with open(sys.argv[2], "w") as f:
+    f.write(("READY" if b"READY" in got else "NOREADY:%r" % got) + "\n")
+s.settimeout(15)
+try:
+    tail = s.recv(64)
+    out = "CUT" if tail == b"" else "DATA"
+except OSError as e:
+    out = "CUT" if not isinstance(e, socket.timeout) else "ALIVE"
+with open(sys.argv[2], "a") as f:
+    f.write(out + "\n")
+PY
+}
+wait_line() {
+  for _ in $(seq 1 100); do
+    if grep -x "$2" "$1" >/dev/null 2>&1; then return 0; fi
+    sleep 0.1
+  done
+  echo "expected '$2' in $1: $(cat "$1" 2>/dev/null)" >&2
+  return 1
+}
+
+# Only the connector port: while a client session is open, every connection the shipper's
+# connector dialed goes to the gateway's connector port, none to its API or tunnel port.
+: >"$TMP/hold1.out"
+hold_session "$L_HOLD" "$TMP/hold1.out"
+HOLD1=$!
+wait_line "$TMP/hold1.out" READY
+dialed_ports() {
+  if command -v ss >/dev/null 2>&1; then
+    ss -Htnp state established 2>/dev/null | grep "pid=$1," | awk '{print $3, $4}'
+  else
+    lsof -nP -a -p "$1" -iTCP -sTCP:ESTABLISHED 2>/dev/null | sed 1d | awk '{print $9}' | sed 's/->/ /'
+  fi
+}
+if command -v ss >/dev/null 2>&1 || command -v lsof >/dev/null 2>&1; then
+  dialed_ports "$CT_SHIP" >"$TMP/ct-ports.txt"
+  python3 - "$TMP/ct-ports.txt" "$GCONN" "$GPORT" "$GTUN" "$L_SIEM,$L_REMOTE,$L_SECRET,$L_HOLD" <<'PY'
+import sys
+lines = [l.split() for l in open(sys.argv[1]) if l.strip()]
+gconn, api, tun = sys.argv[2], sys.argv[3], sys.argv[4]
+local = set(sys.argv[5].split(","))
+dialed = [peer.rsplit(":", 1)[1] for loc, peer in lines if loc.rsplit(":", 1)[1] not in local]
+assert dialed, lines
+assert all(p == gconn for p in dialed), ("connector dialed something other than the connector port", lines)
+assert api not in dialed and tun not in dialed, lines
+assert len(dialed) >= 2, ("expected the control link and a data connection", lines)
+PY
+  [ -z "$(listening_of "$CT_SHIP" | grep -v '127\.0\.0\.1:' || true)" ]
+else
+  echo "note: neither ss nor lsof found; skipped the connector-port-only check" >&2
+fi
+# The live client session counts against the connector's limit.
+PATH=/nonexistent "$BIN" connector list | python3 -c '
+import json, sys
+c = {x["name"]: x for x in json.load(sys.stdin)["connectors"]}
+assert c["c-ship"]["client_sessions"] >= 1, c["c-ship"]'
+
+# Removing the connector's role cuts its live session at once and refuses new ones.
+PATH=/nonexistent "$BIN" connector roles c-ship | python3 -c '
+import json, sys
+r = json.load(sys.stdin)
+assert r["roles"] == "" and r["client_sessions_cut"] >= 1, r'
+wait_line "$TMP/hold1.out" CUT
+wait "$HOLD1" 2>/dev/null || true
+[ -z "$(local_send "$L_SIEM" no-role)" ]
+grep "holds no roles" "$TMP/ct-ship.log" >/dev/null
+ccurl -fsS "${DOOR_ADDR}/v1/sessions" -H "X-Door-Token: ${DOOR_TOKEN}" | python3 -c '
+import json, sys
+s = [x for x in json.load(sys.stdin)["sessions"] if x["subject"] == "connector:c-ship" and x["target_name"] == "siem-hold"]
+assert s and s[0]["status"] == "terminated", s'
+
+# Revoking the connector cuts its client sessions too; it exits with 3.
+PATH=/nonexistent "$BIN" connector roles c-ship siem-shipper | grep '"roles":"siem-shipper"' >/dev/null
+: >"$TMP/hold2.out"
+hold_session "$L_HOLD" "$TMP/hold2.out"
+HOLD2=$!
+wait_line "$TMP/hold2.out" READY
+PATH=/nonexistent "$BIN" connector revoke c-ship | grep '"revoked":true' >/dev/null
+wait_line "$TMP/hold2.out" CUT
+wait "$HOLD2" 2>/dev/null || true
+for _ in $(seq 1 100); do
+  if ! kill -0 "$CT_SHIP" 2>/dev/null; then break; fi
+  sleep 0.1
+done
+SHIP_RC=0
+wait "$CT_SHIP" || SHIP_RC=$?
+[ "$SHIP_RC" = "3" ]
+# Its listeners are gone with it; the serving connector never noticed.
+[ -z "$(local_send "$L_SIEM" after-revoke)" ]
+wait_connector c-srv connected
+[ "$(conn_echo remote 19368)" = "PRIVATE-ECHO:via-connector" ]
+ccurl -fsS "${DOOR_ADDR}/v1/audit" -H "X-Door-Token: ${DOOR_TOKEN}" | python3 -c '
+import json, sys
+acts = {a["action"] for a in json.load(sys.stdin)["audit"]}
+for want in ("connector_roles", "session_terminate", "connector_revoke"):
+    assert want in acts, (want, sorted(acts))'
+PATH=/nonexistent "$BIN" audit --verify | grep '"ok":true' >/dev/null
+stop_server
+unset DOOR_CA
+
 echo "ALL SMOKE CHECKS PASSED ($("$BIN" version))"

@@ -212,7 +212,13 @@ pub fn udp_connect_ip6(ip6: [16]u8, port: u16) isize!io.IoErr {
 
 // The local UDP socket `door connect` listens on: 127.0.0.1:<port>.
 pub fn udp_local_bind(port: u16) isize!io.IoErr {
-  sa := socket.ipv4(127, 0, 0, 1, port)
+  ip: [4]u8 = [127, 0, 0, 1]
+  return try udp_bind_ip4(ip, port)
+}
+
+// A UDP socket bound to `ip:port` (a connector's UDP client tunnel).
+pub fn udp_bind_ip4(ip: [4]u8, port: u16) isize!io.IoErr {
+  sa := socket.ipv4(ip[0], ip[1], ip[2], ip[3], port)
   fd := try socket.open(socket.AddressFamilyIpv4, socket.SocketDatagram, 0)
   socket.bind_ipv4(fd, &sa) catch err {
     socket.close(fd)
@@ -596,6 +602,9 @@ struct UdpPeerCtx {
   session_id: str,
   grant: str,
   tls_opts: *const ClientTlsOpts,
+  // Set for a connector's UDP client tunnel: the session is opened over its gateway link.
+  agent: *ConnectorAgent,
+  target: str,
   ready_lock: sync.Mutex,
 }
 
@@ -649,22 +658,41 @@ fn udp_peer_thread(ctx: *UdpPeerCtx) {
   gw := DoorStream{}
   opened := false
   err_text: str = ""
-  conn_ok := true
-  empty_c := net.Connection{}
-  gconn := dial_host_port(arena, ctx.tunnel_addr) catch {
-    conn_ok = false
-    break empty_c
-  }
-  if conn_ok {
-    stream_init_plain(&gw, gconn)
-    opened = true
-    err_text = tunnel_client_handshake(arena, &gw, ctx.tunnel_addr, ctx.session_id, ctx.grant, ctx.tls_opts, "udp")
+  acquired := false
+  if ctx.agent != nil {
+    agent := ctx.agent
+    err_text = agent_client_acquire(arena, agent)
+    if err_text.len == 0 {
+      acquired = true
+      err_text = agent_client_open(arena, agent, ctx.target, "udp", &gw)
+      opened = err_text.len == 0
+    }
+    if opened {
+      _ = atomic.fetch_add_u32(&agent.client_opened, 1, atomic.SeqCst)
+      agent_log(agent, strings.format(arena, "client tunnel udp:{}: open for {}", ctx.target, udp_addr_text(arena, &ctx.addr)))
+    } else {
+      _ = atomic.fetch_add_u32(&agent.client_refused, 1, atomic.SeqCst)
+      agent_log(agent, strings.format(arena, "client tunnel udp:{}: refused: {}", ctx.target, err_text))
+      err_text = ""
+    }
   } else {
-    err_text = strings.format(arena, "cannot reach the tunnel port {}", ctx.tunnel_addr)
+    conn_ok := true
+    empty_c := net.Connection{}
+    gconn := dial_host_port(arena, ctx.tunnel_addr) catch {
+      conn_ok = false
+      break empty_c
+    }
+    if conn_ok {
+      stream_init_plain(&gw, gconn)
+      opened = true
+      err_text = tunnel_client_handshake(arena, &gw, ctx.tunnel_addr, ctx.session_id, ctx.grant, ctx.tls_opts, "udp")
+    } else {
+      err_text = strings.format(arena, "cannot reach the tunnel port {}", ctx.tunnel_addr)
+    }
   }
   if err_text.len > 0 {
     console.eprintln("door udp tunnel (session={}): {}", ctx.session_id, err_text)
-  } else if udp_peer_flush(t, idx, &gw) {
+  } else if opened && udp_peer_flush(t, idx, &gw) {
     dec := UdpFrameDecoder{}
     rbuf: [16384]u8
     for {
@@ -683,8 +711,36 @@ fn udp_peer_thread(ctx: *UdpPeerCtx) {
   }
   sync.unlock(&t.lock)
   if opened { stream_close(&gw) }
+  if acquired { agent_client_release(ctx.agent) }
   udp_peer_release(t, idx)
   return
+}
+
+// Starts the tunnel of claimed peer `idx` as a client session of connector `agent` to
+// `target`, on a new thread. False (and the slot freed) when no thread could be started.
+pub fn udp_peer_spawn_client(t: *UdpPeerTable, idx: isize, agent: *ConnectorAgent, target: str) bool {
+  if idx < 0 { return false }
+  a := thread_arena_alloc()
+  ctx := mem.push<UdpPeerCtx>(a)
+  ctx.arena = a
+  ctx.t = t
+  ctx.idx = #cast(usize, idx)
+  sync.lock(&t.lock)
+  ctx.addr = t.peers[ctx.idx].addr
+  sync.unlock(&t.lock)
+  ctx.agent = agent
+  ctx.target = strings.clone(a, target)
+  ctx.ready_lock = sync.mutex()
+  sync.lock(&ctx.ready_lock)
+  no_t: *posix.Thread = nil
+  th := posix.spawn<UdpPeerCtx>(a, udp_peer_thread, ctx, thread.SpawnOptions{ stack_size: 256 * mem.KiB }) catch no_t
+  sync.unlock(&ctx.ready_lock)
+  if th == nil {
+    thread_arena_release(a)
+    udp_peer_abandon(t, idx)
+    return false
+  }
+  return true
 }
 
 // Starts the tunnel of claimed peer `idx` over session `session_id` on a new thread. False
@@ -710,6 +766,7 @@ pub fn udp_peer_spawn(
   ctx.session_id = strings.clone(a, session_id)
   ctx.grant = strings.clone(a, grant_token)
   ctx.tls_opts = tls_opts
+  ctx.agent = nil
   ctx.ready_lock = sync.mutex()
   sync.lock(&ctx.ready_lock)
   no_t: *posix.Thread = nil

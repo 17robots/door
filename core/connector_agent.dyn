@@ -7,6 +7,12 @@
 // The allowlist is the connector's own defence: a compromised gateway can only reach the
 // host:port pairs the connector operator allowed. The default (empty) allowlist refuses all.
 // Rules allow TCP unless prefixed with "udp:", which allows UDP (and only UDP) instead.
+//
+// Client tunnels (`--client-tunnels`): the connector can also listen on loopback ports of its
+// own host and carry every local connection (or UDP peer) to a door target as a client
+// session over its gateway link, so a process on the connector host (a log shipper, say)
+// needs no access to the gateway's API or tunnel port. See connector.dyn for the protocol;
+// the gateway decides what the connector may reach (its roles), not the allowlist.
 
 use "core/bytes"
 use "core/io"
@@ -345,6 +351,117 @@ pub fn split_target_address(addr: str, host: *str) u16 {
 
 // --- Connector process ---
 
+// --- Client tunnel specs ---
+
+// Most `--client-tunnels` entries one connector takes.
+pub const MaxClientTunnels: usize = 16
+// Most client sessions (TCP connections plus UDP peers) one connector carries at once; the
+// gateway's per-connector limit (sent in its OK line) is usually lower.
+pub const MaxAgentClientSessions: u32 = 128
+// How long the connector waits for the gateway to answer a CLIENT request.
+const ClientRequestTimeout: i64 = 10 * time.Second
+
+pub struct ClientTunnelSpec {
+  // The door target to reach.
+  target: str,
+  // Local loopback address to listen on.
+  ip: [4]u8,
+  port: u16,
+  udp: bool,
+}
+
+pub struct ClientTunnelList {
+  items: []ClientTunnelSpec,
+  error: str,
+}
+
+fn valid_target_ref(t: str) bool {
+  if t.len == 0 || t.len > 128 { return false }
+  for c in t {
+    if c <= ' ' || c > '~' || c == ',' || c == '=' { return false }
+  }
+  return true
+}
+
+// Parses "wazuh=127.0.0.1:1514,udp:syslog=127.0.0.1:1514": each entry is
+// [udp: | tcp:]<target>=<listen address>:<port>. The listen address must be loopback
+// (127.0.0.0/8 or "localhost"): the connector never offers a door session to its network.
+pub fn parse_client_tunnels(arena: *mem.Arena, text: str) ClientTunnelList {
+  items := array.make_borrowing<ClientTunnelSpec>(arena)
+  pos: usize = 0
+  for pos < text.len {
+    e := pos
+    for e < text.len && text[e] != ',' { e += 1 }
+    entry := trim_ascii(text[pos..e])
+    pos = e + 1
+    if entry.len == 0 { continue }
+    sp := ClientTunnelSpec{}
+    body := entry
+    if body.len > 4 && eq_fold(body[..4], "udp:") {
+      sp.udp = true
+      body = body[4..]
+    } else if body.len > 4 && eq_fold(body[..4], "tcp:") {
+      body = body[4..]
+    }
+    eq := find_byte(body, '=')
+    if eq >= body.len {
+      return ClientTunnelList{ error: strings.format(arena, "client tunnel '{}' needs [udp:]<target>=127.0.0.1:<port>", entry) }
+    }
+    target := trim_ascii(body[..eq])
+    listen := trim_ascii(body[eq + 1..])
+    if !valid_target_ref(target) {
+      return ClientTunnelList{ error: strings.format(arena, "client tunnel '{}': bad target name '{}'", entry, target) }
+    }
+    col := find_byte(listen, ':')
+    if col == 0 || col >= listen.len - 1 || find_byte(listen[col + 1..], ':') < listen.len - col - 1 {
+      return ClientTunnelList{ error: strings.format(arena, "client tunnel '{}': listen address must be <loopback IPv4>:<port>", entry) }
+    }
+    host := listen[..col]
+    port := parse.value<u16>(listen[col + 1..]) catch 0
+    if port == 0 {
+      return ClientTunnelList{ error: strings.format(arena, "client tunnel '{}': bad port '{}'", entry, listen[col + 1..]) }
+    }
+    ip: u32 = 0
+    if eq_fold(host, "localhost") {
+      ip = (127 << 24) | 1
+    } else {
+      ip_ok := true
+      ip = parse_ipv4_u32(host) catch {
+        ip_ok = false
+        break 0
+      }
+      if !ip_ok || (ip >> 24) != 127 {
+        return ClientTunnelList{ error: strings.format(arena, "client tunnel '{}': listen address '{}' must be loopback (127.0.0.0/8 or localhost)", entry, host) }
+      }
+    }
+    sp.target = strings.clone(arena, target)
+    sp.ip[0] = (ip >> 24) & 255
+    sp.ip[1] = (ip >> 16) & 255
+    sp.ip[2] = (ip >> 8) & 255
+    sp.ip[3] = ip & 255
+    sp.port = port
+    for prev in items.items {
+      if prev.udp == sp.udp && prev.port == sp.port && prev.ip[0] == sp.ip[0] && prev.ip[1] == sp.ip[1] && prev.ip[2] == sp.ip[2] && prev.ip[3] == sp.ip[3] {
+        return ClientTunnelList{ error: strings.format(arena, "client tunnel '{}': {} listens on that address already", entry, prev.target) }
+      }
+    }
+    if items.items.len >= MaxClientTunnels {
+      return ClientTunnelList{ error: strings.format(arena, "at most {} client tunnels", MaxClientTunnels) }
+    }
+    array.push(&items, sp)
+  }
+  return ClientTunnelList{ items: items.items }
+}
+
+// "udp:wazuh=127.0.0.1:1514" (for logs).
+pub fn client_tunnel_text(arena: *mem.Arena, sp: *const ClientTunnelSpec) str {
+  proto: str = "tcp"
+  if sp.udp { proto = "udp" }
+  return strings.format(arena, "{} -> {}:{}.{}.{}.{}:{}", sp.target, proto, sp.ip[0], sp.ip[1], sp.ip[2], sp.ip[3], sp.port)
+}
+
+// --- Connector process ---
+
 pub struct ConnectorAgentConfig {
   // Gateway connector port, "host:port".
   gateway: str,
@@ -354,6 +471,29 @@ pub struct ConnectorAgentConfig {
   use_tls: bool,
   tls_opts: ClientTlsOpts,
   max_backoff_secs: i64,
+  // Local listeners whose connections ride the gateway link as client sessions.
+  client_tunnels: []ClientTunnelSpec,
+}
+
+// A CLIENT request waiting for the gateway's answer.
+struct ClientReq {
+  in_use: bool,
+  done: bool,
+  ok: bool,
+  id: [16]u8,
+  sid: [64]u8,
+  sid_len: usize,
+  grant: [64]u8,
+  grant_len: usize,
+  err: [160]u8,
+  err_len: usize,
+}
+
+// A live TCP client session's two streams, so stopping the connector can cut it.
+struct ClientSess {
+  in_use: bool,
+  a: *DoorStream,
+  b: *DoorStream,
 }
 
 // Shared by the running connector and whoever stops it (tests, signal handling).
@@ -361,29 +501,67 @@ pub struct ConnectorAgent {
   cfg: ConnectorAgentConfig,
   stop: atomic.AtomicU32,
   lock: sync.Mutex,
+  cond: sync.Condition,
   // The live control stream, so stop can cut it.
   link: *DoorStream,
+  // The authenticated control link client requests go over (nil while down).
+  cur: *AgentLink,
+  // The gateway's client-session limit for this connector (0: none, or an older gateway).
+  client_max: u32,
   name: [64]u8,
   name_len: usize,
   connected: atomic.AtomicU32,
   opened: atomic.AtomicU32,
   refused: atomic.AtomicU32,
+  // Client sessions open or opening (changed under `lock`), opened and refused so far.
+  client_live: atomic.AtomicU32,
+  client_opened: atomic.AtomicU32,
+  client_refused: atomic.AtomicU32,
+  // Threads serving accepted client-tunnel connections; shutdown waits for them.
+  ct_conns: atomic.AtomicU32,
+  reqs: [128]ClientReq,
+  sessions: [128]ClientSess,
+  // Bound client-tunnel sockets (one per spec) and the threads serving them.
+  ct_count: usize,
+  ct_listeners: [16]net.Listener,
+  ct_udp_fds: [16]isize,
+  ct_threads: [16]*posix.Thread,
 }
 
 pub fn connector_agent_init(agent: *ConnectorAgent, cfg: ConnectorAgentConfig) {
   agent.cfg = cfg
   agent.lock = sync.mutex()
+  agent.cond = sync.condition()
+  agent.cur = nil
+  agent.client_max = 0
+  agent.ct_count = 0
+  for i in 0..agent.ct_udp_fds.len {
+    agent.ct_udp_fds[i] = -1
+    agent.ct_threads[i] = nil
+  }
   atomic.store_u32(&agent.stop, 0, atomic.SeqCst)
   atomic.store_u32(&agent.connected, 0, atomic.SeqCst)
   atomic.store_u32(&agent.opened, 0, atomic.SeqCst)
   atomic.store_u32(&agent.refused, 0, atomic.SeqCst)
+  atomic.store_u32(&agent.client_live, 0, atomic.SeqCst)
+  atomic.store_u32(&agent.client_opened, 0, atomic.SeqCst)
+  atomic.store_u32(&agent.client_refused, 0, atomic.SeqCst)
+  atomic.store_u32(&agent.ct_conns, 0, atomic.SeqCst)
 }
 
-// Stops the connector: cuts the control link; run_connector returns soon after.
+// Stops the connector: cuts the control link and every client session; run_connector
+// returns soon after.
 pub fn connector_agent_stop(agent: *ConnectorAgent) {
   atomic.store_u32(&agent.stop, 1, atomic.SeqCst)
   sync.lock(&agent.lock)
   if agent.link != nil { stream_shutdown(agent.link) }
+  for i in 0..agent.sessions.len {
+    cs := &agent.sessions[i]
+    if !cs.in_use { continue }
+    stream_shutdown(cs.a)
+    stream_shutdown(cs.b)
+  }
+  sync.condition_broadcast(&agent.cond)
   sync.unlock(&agent.lock)
 }
 
@@ -622,6 +800,17 @@ fn agent_link_once(arena: *mem.Arena, agent: *ConnectorAgent) LinkResult {
   res := agent_link_serve(arena, agent, link)
   sync.lock(&agent.lock)
   agent.link = nil
+  agent.cur = nil
+  // Client requests still waiting for an answer will not get one on this link.
+  for i in 0..agent.reqs.len {
+    r := &agent.reqs[i]
+    if r.in_use && !r.done {
+      r.done = true
+      r.ok = false
+      r.err_len = copy_into(r.err[..], "the gateway link dropped")
+    }
+  }
+  sync.condition_broadcast(&agent.cond)
   sync.unlock(&agent.lock)
   atomic.store_u32(&agent.connected, 0, atomic.SeqCst)
   stream_shutdown(&link.stream)
@@ -650,11 +839,19 @@ fn agent_link_serve(arena: *mem.Arena, agent: *ConnectorAgent, link: *AgentLink)
   if f.len < 3 || !bytes.equal(f[0], "OK") {
     return LinkResult{ error: strings.format(arena, "unexpected gateway answer: {}", first) }
   }
+  // "clients=<n>": the gateway serves this connector's client tunnels, at most n at once.
+  cmax: u32 = 0
+  if f.len >= 4 && bytes.starts_with(f[3], "clients=") {
+    cmax = parse.value<u32>(f[3][8..]) catch 0
+    if cmax > MaxAgentClientSessions { cmax = MaxAgentClientSessions }
+  }
   sync.lock(&agent.lock)
   n := f[1].len
   if n > 64 { n = 64 }
   for k in 0..n { agent.name[k] = f[1][k] }
   agent.name_len = n
+  agent.cur = link
+  agent.client_max = cmax
   sync.unlock(&agent.lock)
   hb := parse.value<i64>(f[2]) catch DefaultConnectorHeartbeatSecs
   if hb <= 0 || hb > 3600 { hb = DefaultConnectorHeartbeatSecs }
@@ -679,6 +876,8 @@ fn agent_link_serve(arena: *mem.Arena, agent: *ConnectorAgent, link: *AgentLink)
           agent_spawn_open(agent, link, of[1], of[2], of[3])
         }
         thread_arena_release(la)
+      } else if bytes.starts_with(line, "CLIENT-OK ") || bytes.starts_with(line, "CLIENT-ERR ") {
+        agent_client_answer(agent, line)
       }
     } else if !r.timed_out {
       return LinkResult{ authed: true, error: "gateway closed the link" }
@@ -694,6 +893,380 @@ fn agent_link_serve(arena: *mem.Arena, agent: *ConnectorAgent, link: *AgentLink)
     }
   }
   return LinkResult{ authed: true, error: "stopped" }
+}
+
+// --- Client sessions over the gateway link ---
+
+// "CLIENT-OK <id> <sid> <grant>" or "CLIENT-ERR <id> <reason>": completes the request.
+fn agent_client_answer(agent: *ConnectorAgent, line: []const u8) {
+  ok := bytes.starts_with(line, "CLIENT-OK ")
+  rest := line[10..]
+  if !ok { rest = line[11..] }
+  rest = trim_ascii(rest)
+  sp := find_byte(rest, ' ')
+  id := rest[..sp]
+  tail: []const u8 = ""
+  if sp < rest.len { tail = trim_ascii(rest[sp + 1..]) }
+  sync.lock(&agent.lock)
+  for i in 0..agent.reqs.len {
+    r := &agent.reqs[i]
+    if !r.in_use || r.done || !bytes.equal(r.id[..], id) { continue }
+    r.done = true
+    r.ok = false
+    if ok {
+      sp2 := find_byte(tail, ' ')
+      if sp2 > 0 && sp2 < tail.len {
+        r.sid_len = copy_into(r.sid[..], tail[..sp2])
+        r.grant_len = copy_into(r.grant[..], trim_ascii(tail[sp2 + 1..]))
+        r.ok = r.sid_len > 0 && r.grant_len > 0
+      }
+      if !r.ok { r.err_len = copy_into(r.err[..], "malformed gateway answer") }
+    } else {
+      r.err_len = copy_into(r.err[..], tail)
+    }
+    sync.condition_broadcast(&agent.cond)
+    break
+  }
+  sync.unlock(&agent.lock)
+}
+
+// Counts one more client session against the gateway's limit. "" when it may start, else why not.
+fn agent_client_acquire(arena: *mem.Arena, agent: *ConnectorAgent) str {
+  sync.lock(&agent.lock)
+  defer sync.unlock(&agent.lock)
+  if agent.cur == nil { return "not connected to the gateway" }
+  if agent.client_max == 0 { return "the gateway does not serve client tunnels for connectors (upgrade it)" }
+  live := atomic.load_u32(&agent.client_live, atomic.SeqCst)
+  if live >= agent.client_max {
+    return strings.format(arena, "client session limit reached ({} open)", agent.client_max)
+  }
+  atomic.store_u32(&agent.client_live, live + 1, atomic.SeqCst)
+  return ""
+}
+
+fn agent_client_release(agent: *ConnectorAgent) {
+  sync.lock(&agent.lock)
+  live := atomic.load_u32(&agent.client_live, atomic.SeqCst)
+  if live > 0 { atomic.store_u32(&agent.client_live, live - 1, atomic.SeqCst) }
+  sync.condition_broadcast(&agent.cond)
+  sync.unlock(&agent.lock)
+}
+
+// Opens a client session to `target` (transport "tcp" or "udp"): asks the gateway over the
+// control link, then attaches the granted session on a new connection to the connector port.
+// "" with `gw` open and ready for the session's bytes (or frames), else why not (`gw` closed).
+fn agent_client_open(arena: *mem.Arena, agent: *ConnectorAgent, target: str, transport: str, gw: *DoorStream) str {
+  sync.lock(&agent.lock)
+  link := agent.cur
+  if link == nil {
+    sync.unlock(&agent.lock)
+    return "not connected to the gateway"
+  }
+  idx: isize = -1
+  for i in 0..agent.reqs.len {
+    if !agent.reqs[i].in_use {
+      idx = #cast(isize, i)
+      break
+    }
+  }
+  if idx < 0 {
+    sync.unlock(&agent.lock)
+    return "too many client sessions opening"
+  }
+  r := &agent.reqs[#cast(usize, idx)]
+  r.* = ClientReq{}
+  r.in_use = true
+  id := random_hex(arena, 8)
+  _ = copy_into(r.id[..], id)
+  // Keeps the link's stream alive while writing (agent_link_once waits for users).
+  _ = atomic.fetch_add_u32(&link.users, 1, atomic.SeqCst)
+  sync.unlock(&agent.lock)
+  wrote := true
+  stream_write_all(&link.stream, strings.format(arena, "CLIENT {} {} {}\n", id, target, transport)) catch { wrote = false }
+  _ = atomic.fetch_sub_u32(&link.users, 1, atomic.SeqCst)
+
+  sync.lock(&agent.lock)
+  start := time.monotonic_ns()
+  for wrote && !r.done && !agent_stopped(agent) {
+    left := ClientRequestTimeout - (time.monotonic_ns() - start)
+    if left <= 0 { break }
+    if left > 100 * time.Millisecond { left = 100 * time.Millisecond }
+    _ = sync.condition_wait_timeout(&agent.cond, &agent.lock, left) catch .TimedOut
+  }
+  done := r.done
+  ok := r.ok
+  sid := strings.clone(arena, r.sid[..r.sid_len])
+  grant := strings.clone(arena, r.grant[..r.grant_len])
+  why := strings.clone(arena, r.err[..r.err_len])
+  r.in_use = false
+  sync.unlock(&agent.lock)
+  if !wrote { return "the gateway link dropped" }
+  if !done {
+    if agent_stopped(agent) { return "connector stopping" }
+    return "no answer from the gateway"
+  }
+  if !ok { return why }
+
+  derr := agent_dial_gateway(arena, agent, gw)
+  if derr.len > 0 { return strings.format(arena, "data connection failed: {}", derr) }
+  stream_write_all(gw, strings.format(arena, "DOOR-CONN-CLIENT {} {} {}\n", sid, grant, transport)) catch {
+    stream_close(gw)
+    return "data connection failed"
+  }
+  // The gateway may first open the target's upstream (through another connector, even).
+  rbuf: [256]u8
+  lr := stream_read_line(gw, rbuf[..], 60 * time.Second)
+  resp := trim_ascii(lr.line)
+  if !lr.ok || !bytes.equal(resp, "OK") {
+    stream_close(gw)
+    if bytes.starts_with(resp, "ERR ") { return strings.clone(arena, resp[4..]) }
+    if resp.len == 0 { return "the gateway closed the session" }
+    return strings.clone(arena, resp)
+  }
+  return ""
+}
+
+fn agent_client_track(agent: *ConnectorAgent, a: *DoorStream, b: *DoorStream) isize {
+  sync.lock(&agent.lock)
+  defer sync.unlock(&agent.lock)
+  for i in 0..agent.sessions.len {
+    cs := &agent.sessions[i]
+    if !cs.in_use {
+      cs.in_use = true
+      cs.a = a
+      cs.b = b
+      if agent_stopped(agent) {
+        stream_shutdown(a)
+        stream_shutdown(b)
+      }
+      return #cast(isize, i)
+    }
+  }
+  return -1
+}
+
+fn agent_client_untrack(agent: *ConnectorAgent, idx: isize) {
+  if idx < 0 { return }
+  sync.lock(&agent.lock)
+  agent.sessions[#cast(usize, idx)].in_use = false
+  sync.unlock(&agent.lock)
+}
+
+struct CtConnCtx {
+  arena: *mem.Arena,
+  agent: *ConnectorAgent,
+  spec: *const ClientTunnelSpec,
+  conn: net.Connection,
+  ready_lock: sync.Mutex,
+}
+
+// One local TCP connection to a client tunnel: its own client session, spliced until either
+// side ends (or the gateway cuts it).
+fn agent_ct_conn_thread(ctx: *CtConnCtx) {
+  sync.lock(&ctx.ready_lock)
+  sync.unlock(&ctx.ready_lock)
+  arena := ctx.arena
+  agent := ctx.agent
+  mem.arena_transfer(arena)
+  local := DoorStream{}
+  stream_init_plain(&local, ctx.conn)
+  defer {
+    stream_close(&local)
+    thread_arena_release(arena)
+    // Last touch of the agent: shutdown may return (and the agent go away) after this.
+    _ = atomic.fetch_sub_u32(&agent.ct_conns, 1, atomic.SeqCst)
+  }
+  target := ctx.spec.target
+  why := agent_client_acquire(arena, agent)
+  if why.len > 0 {
+    _ = atomic.fetch_add_u32(&agent.client_refused, 1, atomic.SeqCst)
+    agent_log(agent, strings.format(arena, "client tunnel {}: refused: {}", target, why))
+    return
+  }
+  defer agent_client_release(agent)
+  gw := DoorStream{}
+  why = agent_client_open(arena, agent, target, "tcp", &gw)
+  if why.len > 0 {
+    _ = atomic.fetch_add_u32(&agent.client_refused, 1, atomic.SeqCst)
+    agent_log(agent, strings.format(arena, "client tunnel {}: refused: {}", target, why))
+    return
+  }
+  defer stream_close(&gw)
+  slot := agent_client_track(agent, &local, &gw)
+  _ = atomic.fetch_add_u32(&agent.client_opened, 1, atomic.SeqCst)
+  agent_log(agent, strings.format(arena, "client tunnel {}: open (tcp)", target))
+  splice_streams(arena, &local, &gw)
+  agent_client_untrack(agent, slot)
+  agent_log(agent, strings.format(arena, "client tunnel {}: closed", target))
+}
+
+struct CtListenCtx {
+  agent: *ConnectorAgent,
+  idx: usize,
+  ready_lock: sync.Mutex,
+}
+
+// Accepts local connections on client tunnel `idx` until the connector stops.
+fn agent_ct_accept_loop(ctx: *CtListenCtx) {
+  sync.lock(&ctx.ready_lock)
+  sync.unlock(&ctx.ready_lock)
+  agent := ctx.agent
+  spec := &agent.cfg.client_tunnels[ctx.idx]
+  l := &agent.ct_listeners[ctx.idx]
+  for !agent_stopped(agent) {
+    ev: i16 = socket.wait(l.descriptor, socket.PollReadable, 200 * time.Millisecond) catch -1
+    if ev < 0 { break }
+    if ev == 0 { continue }
+    conn := net.listener_accept(l) catch { continue }
+    a := thread_arena_alloc()
+    c := mem.push<CtConnCtx>(a)
+    c.arena = a
+    c.agent = agent
+    c.spec = spec
+    c.conn = conn
+    c.ready_lock = sync.mutex()
+    sync.lock(&c.ready_lock)
+    _ = atomic.fetch_add_u32(&agent.ct_conns, 1, atomic.SeqCst)
+    no_t: *posix.Thread = nil
+    t := posix.spawn<CtConnCtx>(a, agent_ct_conn_thread, c, thread.SpawnOptions{ stack_size: 256 * mem.KiB }) catch no_t
+    sync.unlock(&c.ready_lock)
+    if t == nil {
+      _ = atomic.fetch_sub_u32(&agent.ct_conns, 1, atomic.SeqCst)
+      net.connection_close(&c.conn)
+      thread_arena_release(a)
+    }
+  }
+}
+
+// Serves UDP client tunnel `idx`: every local peer gets its own client session (opened by
+// its first datagram, closed after DefaultUdpIdleSecs without traffic), until the connector stops.
+fn agent_ct_udp_loop(ctx: *CtListenCtx) {
+  sync.lock(&ctx.ready_lock)
+  sync.unlock(&ctx.ready_lock)
+  agent := ctx.agent
+  spec := &agent.cfg.client_tunnels[ctx.idx]
+  fd := agent.ct_udp_fds[ctx.idx]
+  arena := thread_arena_alloc()
+  defer thread_arena_release(arena)
+  t := mem.push<UdpPeerTable>(arena)
+  udp_peer_table_init(t, fd, MaxUdpPeers, DefaultUdpIdleSecs)
+  buf := mem.push_bytes(arena, MaxUdpDatagram + 1)
+  for !agent_stopped(agent) {
+    from := socket.Address{}
+    r := udp_local_recv(fd, buf, &from, 200 * time.Millisecond)
+    now := time.monotonic_ns()
+    _ = udp_peer_expire(t, now)
+    if !r.ok {
+      if r.timed_out { continue }
+      break
+    }
+    if r.count > MaxUdpDatagram { continue }
+    idx := udp_peer_find(t, &from)
+    if idx < 0 {
+      idx = udp_peer_claim(t, &from, now)
+      if idx < 0 { continue }
+      if !udp_peer_spawn_client(t, idx, agent, spec.target) { continue }
+    }
+    _ = udp_peer_offer(t, idx, buf[..r.count], now)
+  }
+  // Stopping: end every peer's session and wait for its thread.
+  for udp_peers_live(t) > 0 {
+    sync.lock(&t.lock)
+    for i in 0..t.peers.len {
+      if t.peers[i].stream != nil { stream_shutdown(t.peers[i].stream) }
+    }
+    sync.unlock(&t.lock)
+    time.sleep(10 * time.Millisecond)
+  }
+}
+
+// Binds the sockets of every configured client tunnel. "" on success, else what failed
+// (and nothing stays bound). Call before run_connector, which serves them.
+pub fn connector_client_tunnels_bind(arena: *mem.Arena, agent: *ConnectorAgent) str {
+  specs := agent.cfg.client_tunnels
+  if specs.len > agent.ct_listeners.len { return "too many client tunnels" }
+  for i in 0..specs.len {
+    sp := &specs[i]
+    ok := true
+    if sp.udp {
+      fd := udp_bind_ip4(sp.ip, sp.port) catch {
+        ok = false
+        break -1
+      }
+      agent.ct_udp_fds[i] = fd
+    } else {
+      addr := socket.ipv4(sp.ip[0], sp.ip[1], sp.ip[2], sp.ip[3], sp.port)
+      empty_l := net.Listener{}
+      l := net.listen_tcp_ipv4(&addr, 16) catch {
+        ok = false
+        break empty_l
+      }
+      agent.ct_listeners[i] = l
+    }
+    if !ok {
+      agent.ct_count = i
+      agent_ct_close(agent)
+      return strings.format(arena, "client tunnel {}: cannot listen (in use?)", client_tunnel_text(arena, sp))
+    }
+  }
+  agent.ct_count = specs.len
+  return ""
+}
+
+fn agent_ct_close(agent: *ConnectorAgent) {
+  for i in 0..agent.ct_count {
+    if agent.cfg.client_tunnels[i].udp {
+      if agent.ct_udp_fds[i] >= 0 { socket.close(agent.ct_udp_fds[i]) }
+      agent.ct_udp_fds[i] = -1
+    } else {
+      net.listener_close(&agent.ct_listeners[i])
+    }
+  }
+  agent.ct_count = 0
+}
+
+fn agent_ct_start(arena: *mem.Arena, agent: *ConnectorAgent) {
+  for i in 0..agent.ct_count {
+    ctx := mem.push<CtListenCtx>(arena)
+    ctx.agent = agent
+    ctx.idx = i
+    ctx.ready_lock = sync.mutex()
+    sync.lock(&ctx.ready_lock)
+    no_t: *posix.Thread = nil
+    if agent.cfg.client_tunnels[i].udp {
+      agent.ct_threads[i] = posix.spawn<CtListenCtx>(arena, agent_ct_udp_loop, ctx, thread.SpawnOptions{ stack_size: 256 * mem.KiB }) catch no_t
+    } else {
+      agent.ct_threads[i] = posix.spawn<CtListenCtx>(arena, agent_ct_accept_loop, ctx, thread.SpawnOptions{ stack_size: 256 * mem.KiB }) catch no_t
+    }
+    sync.unlock(&ctx.ready_lock)
+    if agent.ct_threads[i] == nil {
+      agent_log(agent, strings.format(arena, "client tunnel {}: cannot start its thread", agent.cfg.client_tunnels[i].target))
+    }
+  }
+}
+
+// Stops serving client tunnels: joins the listener threads, cuts live sessions and waits for
+// them, and closes the sockets. `agent.stop` must be set.
+fn agent_ct_shutdown(agent: *ConnectorAgent) {
+  for i in 0..agent.ct_count {
+    if agent.ct_threads[i] != nil {
+      _ = posix.join(agent.ct_threads[i]) catch {}
+      agent.ct_threads[i] = nil
+    }
+  }
+  sync.lock(&agent.lock)
+  for atomic.load_u32(&agent.client_live, atomic.SeqCst) > 0 || atomic.load_u32(&agent.ct_conns, atomic.SeqCst) > 0 {
+    for i in 0..agent.sessions.len {
+      cs := &agent.sessions[i]
+      if !cs.in_use { continue }
+      stream_shutdown(cs.a)
+      stream_shutdown(cs.b)
+    }
+    sync.condition_broadcast(&agent.cond)
+    _ = sync.condition_wait_timeout(&agent.cond, &agent.lock, 50 * time.Millisecond) catch .TimedOut
+  }
+  sync.unlock(&agent.lock)
+  agent_ct_close(agent)
 }
 
 fn jitter_ns(base_ns: i64) i64 {
@@ -716,6 +1289,15 @@ pub fn next_backoff_secs(cur: i64, cap: i64) i64 {
 // Runs until stopped (returns 0) or the gateway rejects the token (returns 3). Every
 // disconnect is followed by a reconnect after a capped, jittered exponential backoff.
 pub fn run_connector(arena: *mem.Arena, agent: *ConnectorAgent) i32 {
+  agent_ct_start(arena, agent)
+  rc := run_connector_links(arena, agent)
+  // Client tunnels end with the connector, whatever ended it.
+  atomic.store_u32(&agent.stop, 1, atomic.SeqCst)
+  agent_ct_shutdown(agent)
+  return rc
+}
+
+fn run_connector_links(arena: *mem.Arena, agent: *ConnectorAgent) i32 {
   cap := agent.cfg.max_backoff_secs
   if cap <= 0 { cap = 30 }
   backoff: i64 = 1

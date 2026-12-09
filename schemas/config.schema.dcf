@@ -28,6 +28,12 @@ type DoorTarget = {
 type DoorConnector = {
   /// Optional description shown by `door connector list` and the Web Console.
   description?: string
+  /// Roles this connector holds for its own client tunnels (`door connector run --client-tunnels`):
+  /// sessions it opens over its link reach the targets whose allowed_roles name one of them.
+  /// Omitted: none, so the connector can reach no target. "admin" and "*" are refused.
+  roles?: [string min 1] | string min 1
+  /// Most client tunnels this connector may have open (or opening) at once.
+  max_client_sessions: u32 = 16 min 1 max 128
 }
 
 type DoorRole = {

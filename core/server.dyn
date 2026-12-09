@@ -59,7 +59,7 @@ struct DoorServerState {
   lock: sync.Mutex,
 }
 
-door_routes: [25]http.Route<DoorServerState> = [
+door_routes: [26]http.Route<DoorServerState> = [
   http.get("/ui", d_web_ui),
   http.get("/ui/", d_web_ui),
   http.get("/v1/health", d_health),
@@ -85,6 +85,7 @@ door_routes: [25]http.Route<DoorServerState> = [
   http.get("/v1/connectors", d_connectors_list),
   http.post("/v1/connectors", d_connector_create),
   http.post("/v1/connectors/:name/revoke", d_connector_revoke),
+  http.post("/v1/connectors/:name/roles", d_connector_roles),
 ]
 
 fn send_json(res: *http.Response, status: u16, body: []const u8) !io.IoErr {
@@ -427,6 +428,8 @@ fn d_targets_upsert(res: *http.Response, req: *const http.Request, st: *DoorServ
     try send_json(res, 500, json_err(arena, "failed to store target"))
     return
   }
+  // A connector client session the target no longer allows is cut.
+  _ = tunnel_recheck_connector_sessions(st.tunnel, arena)
   try send_json(res, 200, "{\"ok\":true}")
 }
 
@@ -458,10 +461,11 @@ fn d_targets_delete(res: *http.Response, req: *const http.Request, st: *DoorServ
     try send_json(res, 404, json_err(arena, strings.format(arena, "target '{}' not found", name)))
     return
   }
+  _ = tunnel_recheck_connector_sessions(st.tunnel, arena)
   try send_json(res, 200, "{\"ok\":true}")
 }
 
-struct struct_grant {
+pub struct struct_grant {
   session_id: str,
   grant_token: str,
   expires_at: i64,
@@ -470,6 +474,12 @@ struct struct_grant {
 // Creates an authorized session. With `with_grant` the single-use grant is minted now and
 // returned; without it (JIT approval) the grant is minted later, once, for the requester.
 fn issue_session_locked(arena: *mem.Arena, st: *DoorServerState, subject: str, tgt: *const TargetRecord, reason: str, with_grant: bool) struct_grant {
+  return issue_session_in_store(arena, st.store, subject, tgt, reason, with_grant)
+}
+
+// issue_session_locked on a store (also used for connector client sessions); the caller
+// holds the store lock.
+pub fn issue_session_in_store(arena: *mem.Arena, store: *const DoorStore, subject: str, tgt: *const TargetRecord, reason: str, with_grant: bool) struct_grant {
   sid := strings.format(arena, "sess_{}", random_hex(arena, 8))
   grant: str = ""
   grant_hash: str = ""
@@ -494,8 +504,8 @@ fn issue_session_locked(arena: *mem.Arena, st: *DoorServerState, subject: str, t
     expires_at: now + ttl,
     created_at: now,
   }
-  _ = create_session(st.store, &rec) catch {}
-  _ = record_door_audit(st.store, subject, "session_authorize", tgt.name, "ok", strings.format(arena, "sid={}", sid)) catch {}
+  _ = create_session(store, &rec) catch {}
+  _ = record_door_audit(store, subject, "session_authorize", tgt.name, "ok", strings.format(arena, "sid={}", sid)) catch {}
   return struct_grant{ session_id: sid, grant_token: grant, expires_at: rec.expires_at }
 }
 
@@ -924,6 +934,10 @@ fn d_token_create(res: *http.Response, req: *const http.Request, st: *DoorServer
     try send_json(res, 400, json_err(arena, strings.format(arena, "subject must not start with '{}' (reserved for dial-certificate callers)", DialIdentityPrefix)))
     return
   }
+  if bytes.starts_with(subject, ConnectorIdentityPrefix) {
+    try send_json(res, 400, json_err(arena, strings.format(arena, "subject must not start with '{}' (reserved for connector client tunnels)", ConnectorIdentityPrefix)))
+    return
+  }
   if no_expiry {
     if bc_present(parsed, "ttl_secs") && ttl != 0 {
       try send_json(res, 400, json_err(arena, "ttl_secs cannot be combined with no_expiry"))
@@ -1074,7 +1088,7 @@ fn connector_json(arena: *mem.Arena, st: *DoorServerState, c: *const ConnectorRe
   if c.revoked { rv = "true" }
   return strings.format(
     arena,
-    "{{\"name\":{},\"description\":{},\"source\":{},\"status\":{},\"connected\":{},\"has_token\":{},\"revoked\":{},\"created_at\":{},\"token_issued_at\":{},\"connected_at\":{},\"last_seen\":{},\"version\":{},\"remote_addr\":{}}}",
+    "{{\"name\":{},\"description\":{},\"source\":{},\"status\":{},\"connected\":{},\"has_token\":{},\"revoked\":{},\"created_at\":{},\"token_issued_at\":{},\"connected_at\":{},\"last_seen\":{},\"version\":{},\"remote_addr\":{},\"roles\":{},\"max_client_sessions\":{},\"client_sessions\":{}}}",
     json.write_string(arena, c.name),
     json.write_string(arena, c.description),
     json.write_string(arena, c.source),
@@ -1088,6 +1102,9 @@ fn connector_json(arena: *mem.Arena, st: *DoorServerState, c: *const ConnectorRe
     last_seen,
     json.write_string(arena, version),
     json.write_string(arena, remote),
+    json.write_string(arena, c.roles),
+    connector_client_limit(c),
+    hub_client_sessions(st.hub, c.name),
   )
 }
 
@@ -1134,12 +1151,18 @@ fn d_connector_create(res: *http.Response, req: *const http.Request, st: *DoorSe
   if parsed == nil { return }
   c := BodyCheck{ arena: arena }
   name := bc_str(&c, parsed, "name", "")
+  roles := bc_roles(&c, parsed, "roles", "")
   if c.error.len > 0 {
     try send_json(res, 400, json_err(arena, c.error))
     return
   }
   if !valid_connector_name(name) {
     try send_json(res, 400, json_err(arena, ConnectorNameRule))
+    return
+  }
+  rerr := connector_roles_error(arena, split_via(arena, roles))
+  if rerr.len > 0 {
+    try send_json(res, 400, json_err(arena, rerr))
     return
   }
   tok := mint_connector_token(arena) catch {
@@ -1153,7 +1176,12 @@ fn d_connector_create(res: *http.Response, req: *const http.Request, st: *DoorSe
     break false
   }
   if issued {
-    record_door_audit(st.store, sub.subject, "connector_create", name, "ok", "token issued") catch {}
+    detail: str = "token issued"
+    if bc_present(parsed, "roles") {
+      _ = set_connector_roles(st.store, name, roles) catch false
+      detail = strings.format(arena, "token issued roles={}", roles)
+    }
+    record_door_audit(st.store, sub.subject, "connector_create", name, "ok", detail) catch {}
   }
   sync.unlock(&st.lock)
   if failed {
@@ -1189,10 +1217,52 @@ fn d_connector_revoke(res: *http.Response, req: *const http.Request, st: *DoorSe
     return
   }
   dropped := hub_drop_connector(st.hub, name)
+  // Its client sessions end as terminated (and audited); then every tunnel it carries or opened is cut.
+  _ = tunnel_recheck_connector_sessions(st.tunnel, arena)
   cut := tunnel_kill_connector(st.tunnel, name)
   ds: str = "false"
   if dropped { ds = "true" }
   try send_json(res, 200, strings.format(arena, "{{\"revoked\":true,\"name\":{},\"link_dropped\":{},\"tunnels_cut\":{}}}", json.write_string(arena, name), ds, cut))
+}
+
+// POST /v1/connectors/:name/roles {"roles": ["siem-shipper"]} — replaces the roles the
+// connector holds for its own client tunnels ([] or "" removes them all). Live client sessions
+// that the new roles no longer allow are cut at once.
+fn d_connector_roles(res: *http.Response, req: *const http.Request, st: *DoorServerState) !io.IoErr {
+  arena := mem.arena_alloc(0)
+  defer mem.arena_release(arena)
+  sub := door_authenticate(arena, req, st)
+  if !sub.ok || !subject_is_admin(&sub) {
+    try send_json(res, 403, json_err(arena, "admin role required"))
+    return
+  }
+  name := http.param(req, "name") catch ""
+  parsed := try parse_object_body(arena, res, req)
+  if parsed == nil { return }
+  c := BodyCheck{ arena: arena }
+  if !bc_present(parsed, "roles") { bc_fail(&c, "roles", "is required (an empty list removes every role)") }
+  roles := join_csv(arena, split_via(arena, bc_roles(&c, parsed, "roles", "")))
+  if c.error.len > 0 {
+    try send_json(res, 400, json_err(arena, c.error))
+    return
+  }
+  rerr := connector_roles_error(arena, split_via(arena, roles))
+  if rerr.len > 0 {
+    try send_json(res, 400, json_err(arena, rerr))
+    return
+  }
+  sync.lock(&st.lock)
+  found := set_connector_roles(st.store, name, roles) catch false
+  if found {
+    record_door_audit(st.store, sub.subject, "connector_roles", name, "ok", strings.format(arena, "roles={}", roles)) catch {}
+  }
+  sync.unlock(&st.lock)
+  if !found {
+    try send_json(res, 404, json_err(arena, strings.format(arena, "connector '{}' not found", name)))
+    return
+  }
+  cut := tunnel_recheck_connector_sessions(st.tunnel, arena)
+  try send_json(res, 200, strings.format(arena, "{{\"name\":{},\"roles\":{},\"client_sessions_cut\":{}}}", json.write_string(arena, name), json.write_string(arena, roles), cut))
 }
 
 fn d_fallback(res: *http.Response, _req: *const http.Request, _st: *DoorServerState) !io.IoErr {
@@ -1259,6 +1329,9 @@ pub fn serve_door(store: *DoorStore, cfg: *const DoorServerConfig) !io.IoErr {
   ts := try start_tunnel_server_with(t_arena, store, &st.lock, cfg.bind_addr, cfg.tunnel_port, tls_ctx, st.hub)
   defer stop_tunnel_server(ts)
   st.tunnel = ts
+  // Connector client sessions are served by the tunnel server; detach it before it stops.
+  hub_set_tunnel(st.hub, ts)
+  defer hub_set_tunnel(st.hub, nil)
 
   spawner := posix.spawner()
   router := http.router(door_routes[..], &st)

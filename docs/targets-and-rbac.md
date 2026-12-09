@@ -137,6 +137,11 @@ targets {
 - Connectors declared in `door.dcf` follow the same sync rule as targets: removing one from the
   file deletes it on the next start. Its token is kept across restarts while it stays declared.
   Tokens are only ever issued with `door connector create <name>`.
+- A connector can also be a **client**: `door connector run --client-tunnels` carries local
+  connections on its host to targets over its own link, as the identity `connector:<name>`.
+  It holds no roles unless granted with `roles = [...]` in its `connectors` entry (or
+  `door connector roles`), and those roles only reach targets that list them in
+  `allowed_roles`; `admin` and `*` cannot be given to a connector.
 
 See [Connectors](connectors.md) for the protocol, TLS, allowlist syntax and a full
 zero-inbound-ports walkthrough.

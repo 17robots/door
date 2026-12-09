@@ -18,6 +18,29 @@
 // The nonce is a single-use 128-bit secret sent only over the authenticated control
 // connection, so only the connector that was asked can attach the data connection. A link
 // that sends nothing for 3 heartbeats is dropped and the connector counts as disconnected.
+//
+// Client sessions (the connector's own client tunnels, `--client-tunnels`): a process on the
+// connector host reaches a door target through the connector, which needs nothing but this
+// port. The OK line then carries "clients=<max>", the connector's client-session limit.
+//
+//     connector -> gateway  "CLIENT <req_id> <target> <tcp|udp>"          (control link)
+//     gateway  -> connector "CLIENT-OK <req_id> <session_id> <grant>"     (or
+//                           "CLIENT-ERR <req_id> <reason>")
+//     connector -> gateway  "DOOR-CONN-CLIENT <session_id> <grant> <tcp|udp>"  (new connection)
+//     gateway  -> connector "OK" (or "ERR <reason>"), then the session's bytes (TCP) or
+//                           length-prefixed datagrams (UDP), exactly as on the tunnel port.
+//
+// The gateway authorizes the request as the identity "connector:<name>" with the roles the
+// connector was granted (door.dcf `connectors { <name> { roles = [...] } }` or `door connector
+// roles`); with none it reaches nothing, and "admin"/"*" are never connector roles. The
+// session is an ordinary door session (audited, recorded, metered, deadline, kill switch)
+// relayed to the target wherever it is: dialed directly or through any connector. Each one
+// runs on its own data connection, so its flow control never blocks the control link or the
+// sessions the connector serves. The grant is single-use, valid for ClientAttachTimeout, and
+// only attaches while the connector's link is up; revoking the connector, or the roles that
+// let a session in, cuts it. Per connector at most `max_client_sessions` are open or being
+// opened, and gateway-wide at most MaxConnectorClientSessions (half the pending-open table,
+// an eighth of the tunnel slots), so client sessions cannot starve served traffic.
 
 use "core/bytes"
 use "core/io"
@@ -35,6 +58,14 @@ use "std/time"
 
 pub const MaxConnectorLinks: usize = 64
 pub const MaxPendingOpens: usize = 256
+// Identity prefix of a connector acting as a client (sessions, audit rows).
+pub const ConnectorIdentityPrefix: str = "connector:"
+// Client sessions a connector may have open (or being opened) at once, unless configured.
+pub const DefaultConnectorClientSessions: i64 = 16
+// Upper bound for one connector's limit, and for all connectors' client sessions together.
+pub const MaxConnectorClientSessions: i64 = 128
+// How long a client-session grant handed to a connector can be attached.
+pub const ClientAttachTimeout: i64 = 10 * time.Second
 pub const DefaultConnectorHeartbeatSecs: i64 = 10
 // How long the gateway waits for an asked connector to attach the data connection (or
 // refuse) before it tries the next connector.
@@ -78,6 +109,20 @@ struct PendingOpen {
   done: bool,
 }
 
+// A client session authorized for a connector: reserved when the request arrives, attached
+// by the connector's DOOR-CONN-CLIENT connection, freed when that session ends (or, never
+// attached, once ClientAttachTimeout has passed).
+struct ClientGrant {
+  in_use: bool,
+  attached: bool,
+  connector: [64]u8,
+  connector_len: usize,
+  sid: [64]u8,
+  sid_len: usize,
+  grant_hash: [64]u8,
+  issued_ns: i64,
+}
+
 pub struct ConnectorHub {
   own_arena: *mem.Arena,
   store: *DoorStore,
@@ -94,8 +139,11 @@ pub struct ConnectorHub {
   running: atomic.AtomicU32,
   active_conns: atomic.AtomicU32,
   thread: *posix.Thread,
+  // Serves connector client sessions (nil until the tunnel server runs, and while it stops).
+  tunnel: *TunnelServer,
   links: [64]ConnectorLink,
   pending: [256]PendingOpen,
+  clients: [128]ClientGrant,
 }
 
 pub struct ConnectorLinkStatus {
@@ -187,6 +235,7 @@ pub fn hub_link_status(arena: *mem.Arena, hub: *ConnectorHub, name: str) Connect
 }
 
 // Cuts a connector's live link (revocation, removal from door.dcf). Returns whether one was live.
+// Client-session grants it holds but has not attached yet are dropped with it.
 pub fn hub_drop_connector(hub: *ConnectorHub, name: str) bool {
   if hub == nil { return false }
   dropped := false
@@ -199,8 +248,255 @@ pub fn hub_drop_connector(hub: *ConnectorHub, name: str) bool {
       dropped = true
     }
   }
+  for i in 0..hub.clients.len {
+    g := &hub.clients[i]
+    if g.in_use && !g.attached && bytes.equal(g.connector[..g.connector_len], name) { g.in_use = false }
+  }
   sync.unlock(&hub.lock)
   return dropped
+}
+
+// Hands the hub the tunnel server that serves connector client sessions (nil before
+// stopping that server: sessions starting afterwards are refused).
+pub fn hub_set_tunnel(hub: *ConnectorHub, ts: *TunnelServer) {
+  if hub == nil { return }
+  sync.lock(&hub.lock)
+  hub.tunnel = ts
+  sync.unlock(&hub.lock)
+}
+
+// --- Connector client sessions ---
+
+pub fn connector_identity(arena: *mem.Arena, name: str) str {
+  return strings.format(arena, "{}{}", ConnectorIdentityPrefix, name)
+}
+
+// The client-session limit to apply for a connector record.
+pub fn connector_client_limit(c: *const ConnectorRecord) i64 {
+  n := c.max_client_sessions
+  if n <= 0 { n = DefaultConnectorClientSessions }
+  if n > MaxConnectorClientSessions { n = MaxConnectorClientSessions }
+  return n
+}
+
+// Whether connector `c` may open a client session to `tgt` over `transport` ("" for any):
+// "" when it may, else why not. Policy only; the caller holds the store lock.
+pub fn connector_client_policy(arena: *mem.Arena, c: *const ConnectorRecord, tgt: *const TargetRecord, transport: str) str {
+  if c.name.len == 0 { return "connector no longer exists" }
+  if !connector_token_active(c) { return strings.format(arena, "connector '{}' is revoked", c.name) }
+  if tgt.name.len == 0 { return "target not found" }
+  if trim_ascii(c.roles).len == 0 {
+    return strings.format(arena, "access denied to target '{}': connector '{}' holds no roles", tgt.name, c.name)
+  }
+  if !connector_roles_allow(c.roles, tgt.allowed_roles) {
+    return strings.format(arena, "access denied to target '{}': connector '{}' roles '{}' not allowed", tgt.name, c.name, c.roles)
+  }
+  if tgt.require_approval {
+    return strings.format(arena, "target '{}' requires JIT approval, which connector client tunnels cannot request", tgt.name)
+  }
+  if bytes.equal(transport, "udp") && !protocol_allows_udp(tgt.protocol) {
+    return strings.format(arena, "target '{}' does not carry UDP (protocol {})", tgt.name, tgt.protocol)
+  }
+  if bytes.equal(transport, "tcp") && !protocol_allows_tcp(tgt.protocol) {
+    return strings.format(arena, "target '{}' is UDP only (protocol udp)", tgt.name)
+  }
+  return ""
+}
+
+// connector_client_policy for the current records of connector `name` and target `target`.
+// The caller holds the store lock.
+pub fn connector_client_recheck_locked(arena: *mem.Arena, store: *DoorStore, name: str, target: str) str {
+  empty_c := ConnectorRecord{}
+  c := get_connector(arena, store, name) catch empty_c
+  empty_t := TargetRecord{}
+  t := get_target(arena, store, target) catch empty_t
+  return connector_client_policy(arena, &c, &t, "")
+}
+
+// Client sessions connector `name` has open or being opened.
+pub fn hub_client_sessions(hub: *ConnectorHub, name: str) u32 {
+  if hub == nil { return 0 }
+  now := time.monotonic_ns()
+  n: u32 = 0
+  sync.lock(&hub.lock)
+  for i in 0..hub.clients.len {
+    g := &hub.clients[i]
+    if !g.in_use || !bytes.equal(g.connector[..g.connector_len], name) { continue }
+    if !g.attached && now - g.issued_ns > ClientAttachTimeout { continue }
+    n += 1
+  }
+  sync.unlock(&hub.lock)
+  return n
+}
+
+// Reserves a client-session slot for connector `name` within its `limit`; -1 and `why` set
+// when it is at its limit or the gateway at MaxConnectorClientSessions.
+fn client_grant_reserve(hub: *ConnectorHub, arena: *mem.Arena, name: str, limit: i64, why: *str) isize {
+  now := time.monotonic_ns()
+  sync.lock(&hub.lock)
+  defer sync.unlock(&hub.lock)
+  mine: i64 = 0
+  free: isize = -1
+  for i in 0..hub.clients.len {
+    g := &hub.clients[i]
+    // A grant never attached in time is dead: its slot is free again.
+    if g.in_use && !g.attached && now - g.issued_ns > ClientAttachTimeout { g.in_use = false }
+    if !g.in_use {
+      if free < 0 { free = #cast(isize, i) }
+      continue
+    }
+    if bytes.equal(g.connector[..g.connector_len], name) { mine += 1 }
+  }
+  if mine >= limit {
+    why.* = strings.format(arena, "connector client session limit reached ({} open)", limit)
+    return -1
+  }
+  if free < 0 {
+    why.* = "gateway at capacity (connector client sessions)"
+    return -1
+  }
+  g := &hub.clients[#cast(usize, free)]
+  g.* = ClientGrant{}
+  g.in_use = true
+  g.connector_len = copy_into(g.connector[..], name)
+  g.issued_ns = now
+  return free
+}
+
+fn client_grant_set(hub: *ConnectorHub, idx: isize, sid: str, grant_hash: str) {
+  sync.lock(&hub.lock)
+  g := &hub.clients[#cast(usize, idx)]
+  g.sid_len = copy_into(g.sid[..], sid)
+  _ = copy_into(g.grant_hash[..], grant_hash)
+  g.issued_ns = time.monotonic_ns()
+  sync.unlock(&hub.lock)
+}
+
+fn client_grant_release(hub: *ConnectorHub, idx: isize) {
+  if idx < 0 { return }
+  sync.lock(&hub.lock)
+  hub.clients[#cast(usize, idx)].in_use = false
+  sync.unlock(&hub.lock)
+}
+
+fn valid_request_id(id: []const u8) bool {
+  if id.len == 0 || id.len > 32 { return false }
+  for c in id {
+    ok := (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9')
+    if !ok { return false }
+  }
+  return true
+}
+
+// "CLIENT <req_id> <target> <tcp|udp>" from connector `name`: authorizes a client session as
+// that connector and answers on its control link.
+fn hub_client_request(hub: *ConnectorHub, arena: *mem.Arena, s: *DoorStream, name: str, args: []const u8) {
+  f1 := next_field(args)
+  f2 := next_field(f1.rest)
+  f3 := next_field(f2.rest)
+  rid := f1.value
+  target := f2.value
+  transport := f3.value
+  if !valid_request_id(rid) { return }
+  if transport.len == 0 { transport = "tcp" }
+  subject := connector_identity(arena, name)
+  why: str = ""
+  if target.len == 0 || (!bytes.equal(transport, "tcp") && !bytes.equal(transport, "udp")) {
+    why = "malformed client request"
+  } else {
+    sync.lock(&hub.lock)
+    ready := hub.tunnel != nil
+    sync.unlock(&hub.lock)
+    if !ready { why = "gateway is not serving tunnels" }
+  }
+  idx: isize = -1
+  sid: str = ""
+  grant: str = ""
+  if why.len == 0 {
+    sync.lock(hub.store_lock)
+    empty_c := ConnectorRecord{}
+    rec := get_connector(arena, hub.store, name) catch empty_c
+    empty_t := TargetRecord{}
+    tgt := get_target(arena, hub.store, target) catch empty_t
+    if tgt.name.len == 0 {
+      why = strings.format(arena, "target '{}' not found", target)
+    } else {
+      why = connector_client_policy(arena, &rec, &tgt, transport)
+    }
+    if why.len == 0 {
+      idx = client_grant_reserve(hub, arena, name, connector_client_limit(&rec), &why)
+    }
+    if why.len == 0 {
+      g := issue_session_in_store(arena, hub.store, subject, &tgt, "connector client tunnel", true)
+      sid = g.session_id
+      grant = g.grant_token
+      client_grant_set(hub, idx, sid, sha256_hex(arena, grant))
+    } else {
+      record_door_audit(hub.store, subject, "session_authorize", target, "denied", strings.format(arena, "connector client tunnel transport={}: {}", transport, why)) catch {}
+    }
+    sync.unlock(hub.store_lock)
+  }
+  if why.len > 0 {
+    console.println("door: connector '{}' client tunnel to '{}' refused: {}", name, target, why)
+    stream_write_all(s, strings.format(arena, "CLIENT-ERR {} {}\n", rid, why)) catch {}
+    return
+  }
+  stream_write_all(s, strings.format(arena, "CLIENT-OK {} {} {}\n", rid, sid, grant)) catch {
+    // The connector cannot attach a grant it never received; free the slot now.
+    client_grant_release(hub, idx)
+  }
+}
+
+// A DOOR-CONN-CLIENT connection: attaches an issued client-session grant (single use, in
+// time, while its connector's link is up) and serves the session like the tunnel port.
+fn hub_client_data(hub: *ConnectorHub, arena: *mem.Arena, s: *DoorStream, args: []const u8) {
+  f1 := next_field(args)
+  f2 := next_field(f1.rest)
+  f3 := next_field(f2.rest)
+  sid := f1.value
+  grant := f2.value
+  transport := f3.value
+  if transport.len == 0 { transport = "tcp" }
+  gh := sha256_hex(arena, grant)
+  now := time.monotonic_ns()
+  sync.lock(&hub.lock)
+  idx: isize = -1
+  for i in 0..hub.clients.len {
+    g := &hub.clients[i]
+    if !g.in_use || g.attached || g.sid_len == 0 { continue }
+    if now - g.issued_ns > ClientAttachTimeout { continue }
+    if !bytes.equal(g.sid[..g.sid_len], sid) || !equal_constant_time(g.grant_hash[..], gh) { continue }
+    idx = #cast(isize, i)
+    break
+  }
+  origin: str = ""
+  live := false
+  ts := hub.tunnel
+  if idx >= 0 {
+    g := &hub.clients[#cast(usize, idx)]
+    origin = strings.clone(arena, g.connector[..g.connector_len])
+    for i in 0..hub.links.len {
+      l := &hub.links[i]
+      if l.in_use && !l.closing && bytes.equal(link_name(l), origin) {
+        live = true
+        break
+      }
+    }
+  }
+  serving := idx >= 0 && live && ts != nil && atomic.load_u32(&ts.running, atomic.SeqCst) != 0
+  if serving {
+    hub.clients[#cast(usize, idx)].attached = true
+    // Counted like a tunnel-port connection, so stopping the tunnel server waits for it.
+    _ = atomic.fetch_add_u32(&ts.active_conns, 1, atomic.SeqCst)
+  }
+  sync.unlock(&hub.lock)
+  if !serving {
+    stream_write_all(s, "ERR unknown or expired client session\n") catch {}
+    return
+  }
+  tunnel_serve_session(arena, ts, s, sid, grant, transport, origin)
+  _ = atomic.fetch_sub_u32(&ts.active_conns, 1, atomic.SeqCst)
+  client_grant_release(hub, idx)
 }
 
 // Writes one line to a connector's control stream without holding the hub lock during the
@@ -370,6 +666,10 @@ fn hub_handle_conn(ctx: *HubConnCtx) {
     hub_data(hub, s, line[15..])
     return
   }
+  if bytes.starts_with(line, "DOOR-CONN-CLIENT ") {
+    hub_client_data(hub, arena, s, line[17..])
+    return
+  }
   stream_write_all(s, "ERR invalid handshake\n") catch {}
 }
 
@@ -441,7 +741,7 @@ fn hub_control(hub: *ConnectorHub, arena: *mem.Arena, s: *DoorStream, args: []co
   console.println("door: connector '{}' connected from {} (version {})", rec.name, remote, version)
 
   why: str = "closed"
-  ok_line := strings.format(arena, "OK {} {}\n", rec.name, hub.heartbeat_secs)
+  ok_line := strings.format(arena, "OK {} {} clients={}\n", rec.name, hub.heartbeat_secs, connector_client_limit(&rec))
   wrote := true
   stream_write_all(s, ok_line) catch { wrote = false }
   if !wrote {
@@ -474,6 +774,11 @@ fn hub_control(hub: *ConnectorHub, arena: *mem.Arena, s: *DoorStream, args: []co
         }
       } else if bytes.starts_with(line, "REFUSED ") {
         hub_refused(hub, rec.name, line[8..])
+      } else if bytes.starts_with(line, "CLIENT ") {
+        // Scratch per request: the link's own arena lives as long as the link.
+        ca := thread_arena_alloc()
+        hub_client_request(hub, ca, s, rec.name, line[7..])
+        thread_arena_release(ca)
       }
     }
   }

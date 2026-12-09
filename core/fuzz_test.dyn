@@ -1,6 +1,6 @@
 // Mutation fuzz targets for door's untrusted-input parsers (DCF config, dial access certs, RBAC CSV,
-// connector allowlists (IPv4, IPv6 and udp: rules), target addresses, TLS pins, `via` lists and
-// UDP datagram frames).
+// connector allowlists (IPv4, IPv6 and udp: rules), target addresses, TLS pins, `via` lists,
+// UDP datagram frames, connector client tunnels and connector roles).
 
 use "heap/mem"
 use "std/net/dns"
@@ -37,4 +37,12 @@ fn fuzz_door_parsers(data: []const u8) {
   }
   frame := mem.push_bytes(arena, data.len + 2)
   _ = udp_encode_frame(frame, data)
+  cts := parse_client_tunnels(arena, data)
+  for ct in cts.items {
+    testing.expect(ct.ip[0] == 127 && ct.port > 0 && ct.target.len > 0, "client tunnels listen on loopback only")
+  }
+  testing.expect(!connector_roles_allow(data, "admin"), "a connector never reaches an admin-only target")
+  testing.expect(!connector_roles_allow("admin,*", data), "admin and * never grant a connector anything")
+  _ = connector_roles_error(arena, split_via(arena, data))
+  _ = valid_request_id(data)
 }

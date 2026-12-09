@@ -1,5 +1,6 @@
 set shell := ["bash", "-euo", "pipefail", "-c"]
 dyn := env('DYN', 'mise exec -- dyn')
+dcf := env('DCF', 'mise exec -- dcf')
 
 deps:
     {{dyn}} get
@@ -12,6 +13,10 @@ vet:
 
 test:
     {{dyn}} test core
+
+# Validate the DCF config schema
+schemas:
+    {{dcf}} schema schemas/config.schema.dcf
 
 build:
     mkdir -p build

@@ -127,7 +127,7 @@
         <pre id="c-out" class="hidden" style="margin-top:10px;"></pre>
       </div>
       <table>
-        <thead><tr><th>Connector</th><th>Status</th><th>Last Seen</th><th>Version</th><th>Remote Address</th><th>Source</th><th>Actions</th></tr></thead>
+        <thead><tr><th>Connector</th><th>Status</th><th>Last Seen</th><th>Version</th><th>Remote Address</th><th>Client Tunnels</th><th>Source</th><th>Actions</th></tr></thead>
         <tbody id="tbl-connectors"></tbody>
       </table>
     </section>
@@ -326,7 +326,7 @@ async function refreshAll() {
     // Connectors are admin-only; other tokens just see a note.
     const conns = await api("GET", "/v1/connectors").catch(() => null);
     document.getElementById("tbl-connectors").innerHTML = conns === null
-      ? `<tr><td colspan="7" class="sub">Connectors are visible to admins only.</td></tr>`
+      ? `<tr><td colspan="8" class="sub">Connectors are visible to admins only.</td></tr>`
       : ((conns.connectors || []).map(c => {
         const cls = c.status === "connected" ? "ok" : (c.status === "revoked" ? "err" : "warn");
         return `<tr>
@@ -335,10 +335,11 @@ async function refreshAll() {
         <td class="mono">${fmtTime(c.last_seen)}</td>
         <td class="mono">${esc(c.version || '—')}</td>
         <td class="mono">${esc(c.remote_addr || '—')}</td>
+        <td class="mono">${c.roles ? `${esc(c.roles)}<div class="sub">${esc(String(c.client_sessions))}/${esc(String(c.max_client_sessions))} open</div>` : '<span class="sub">no roles</span>'}</td>
         <td class="mono">${esc(c.source)}</td>
         <td>${c.status !== "revoked" && c.status !== "no token" ? `<button class="btn danger" onclick="revokeConnector('${esc(c.name)}')">Revoke</button>` : ''}</td>
       </tr>`;
-      }).join("") || `<tr><td colspan="7" class="sub">No connectors. Create one to reach private networks without inbound ports.</td></tr>`);
+      }).join("") || `<tr><td colspan="8" class="sub">No connectors. Create one to reach private networks without inbound ports.</td></tr>`);
 
     document.getElementById("tbl-audit").innerHTML = (aud.audit || []).map(a => `<tr>
       <td class="mono">#${a.id}</td>

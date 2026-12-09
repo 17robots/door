@@ -11,11 +11,18 @@
 // The upstream is either a direct dial of the target address, or (for a target with `via`)
 // a data connection from a connector inside the target's network (see connector.dyn). Both
 // are registered with the kill switch and deadline reaper the same way.
+//
+// A connector's own client tunnels (connector.dyn, "client sessions") arrive on the connector
+// port instead and are served by tunnel_serve_session with `origin` set to the connector: the
+// same checks, relay, kill switch, deadline and audit records, plus a re-check of the
+// connector's roles when the grant is consumed, and the slot is tagged so revoking the
+// connector (or its roles) cuts the session. Their grants are refused on the tunnel port.
 
 use "core/sync/atomic"
 use "core/bytes"
 use "core/io"
 use "core/parse"
+use "heap/container/array"
 use "heap/mem"
 use "heap/strings"
 use "std/console"
@@ -44,6 +51,10 @@ pub struct ActiveTunnelSlot {
   // Connector carrying the tunnel ("" for a direct dial); revoking it cuts the tunnel.
   connector: [64]u8,
   connector_len: usize,
+  // Connector that opened the tunnel as a client over its link ("" for a normal client);
+  // revoking it, or the roles that let it in, cuts the tunnel.
+  origin: [64]u8,
+  origin_len: usize,
 }
 
 pub struct TunnelServer {
@@ -185,7 +196,7 @@ struct TunnelConnCtx {
 }
 
 // Claims a slot for a live tunnel; -1 when the gateway is at capacity.
-fn tunnel_register_active(ts: *TunnelServer, sid: str, cfd: socket.Descriptor, ufd: socket.Descriptor, deadline: i64, connector: str) isize {
+fn tunnel_register_active(ts: *TunnelServer, sid: str, cfd: socket.Descriptor, ufd: socket.Descriptor, deadline: i64, connector: str, origin: str) isize {
   sync.lock(&ts.slots_lock)
   defer sync.unlock(&ts.slots_lock)
   cap := ts.max_tunnels
@@ -204,6 +215,10 @@ fn tunnel_register_active(ts: *TunnelServer, sid: str, cfd: socket.Descriptor, u
       if n > 64 { n = 64 }
       for k in 0..n { ts.slots[i].connector[k] = connector[k] }
       ts.slots[i].connector_len = n
+      o := origin.len
+      if o > 64 { o = 64 }
+      for k in 0..o { ts.slots[i].origin[k] = origin[k] }
+      ts.slots[i].origin_len = o
       return #cast(isize, i)
     }
   }
@@ -262,20 +277,61 @@ pub fn tunnel_kill_session(ts: *TunnelServer, sid: str) bool {
   return killed
 }
 
-// Cuts every live tunnel carried by `connector` (connector revoked). Returns how many.
+// Cuts every live tunnel carried by `connector`, or opened by it as a client (connector
+// revoked). Returns how many.
 pub fn tunnel_kill_connector(ts: *TunnelServer, connector: str) usize {
   if ts == nil || connector.len == 0 { return 0 }
   n: usize = 0
   sync.lock(&ts.slots_lock)
   for i in 0..ts.slots.len {
     if !ts.slots[i].in_use { continue }
-    if bytes.equal(ts.slots[i].connector[..ts.slots[i].connector_len], connector) {
+    carried := bytes.equal(ts.slots[i].connector[..ts.slots[i].connector_len], connector)
+    opened := bytes.equal(ts.slots[i].origin[..ts.slots[i].origin_len], connector)
+    if carried || opened {
       socket.shutdown(ts.slots[i].client_fd, socket.ShutdownBoth) catch {}
       socket.shutdown(ts.slots[i].upstream_fd, socket.ShutdownBoth) catch {}
       n += 1
     }
   }
   sync.unlock(&ts.slots_lock)
+  return n
+}
+
+struct OriginSession {
+  sid: str,
+  origin: str,
+}
+
+// Re-checks every live connector client session against its connector's current token and
+// roles and its target's allow-list, and cuts (status terminated, audited) each one that is
+// no longer allowed. Call after changing a connector's roles or a target; must be called
+// without holding the store lock. Returns how many it cut.
+pub fn tunnel_recheck_connector_sessions(ts: *TunnelServer, arena: *mem.Arena) usize {
+  if ts == nil { return 0 }
+  live := array.make_borrowing<OriginSession>(arena)
+  sync.lock(&ts.slots_lock)
+  for i in 0..ts.slots.len {
+    sl := &ts.slots[i]
+    if !sl.in_use || sl.origin_len == 0 { continue }
+    array.push(&live, OriginSession{ sid: strings.clone(arena, sl.session_id[..sl.session_id_len]), origin: strings.clone(arena, sl.origin[..sl.origin_len]) })
+  }
+  sync.unlock(&ts.slots_lock)
+  n: usize = 0
+  for o in live.items {
+    sync.lock(ts.store_lock)
+    empty_s := SessionRecord{}
+    sess := get_session(arena, ts.store, o.sid) catch empty_s
+    why: str = ""
+    if sess.id.len > 0 && bytes.equal(sess.status, "active") {
+      why = connector_client_recheck_locked(arena, ts.store, o.origin, sess.target_name)
+    }
+    if why.len > 0 {
+      update_session_state(ts.store, o.sid, "terminated", sess.bytes_in, sess.bytes_out, "", now_unix_secs()) catch {}
+      record_door_audit(ts.store, "system", "session_terminate", sess.target_name, "ok", strings.format(arena, "sid={} subject={} {}", o.sid, sess.subject, why)) catch {}
+    }
+    sync.unlock(ts.store_lock)
+    if why.len > 0 && tunnel_kill_session(ts, o.sid) { n += 1 }
+  }
   return n
 }
 
@@ -320,6 +376,15 @@ fn tunnel_handle_conn(ctx: *TunnelConnCtx) {
   grant := tail[..sp2]
   transport: str = "tcp"
   if sp2 < tail.len { transport = trim_ascii(tail[sp2 + 1..]) }
+  tunnel_serve_session(arena, ts, client, sid, grant, transport, "")
+}
+
+// Serves one authenticated tunnel on `client` (handshake line already read): checks the
+// grant, opens the upstream, registers with the kill switch, consumes the grant, answers
+// "OK" and relays until either side ends. `origin` is the connector whose link carried the
+// session's authorization (connector client tunnels), "" for the tunnel port. The caller
+// owns `client` and closes it afterwards.
+pub fn tunnel_serve_session(arena: *mem.Arena, ts: *TunnelServer, client: *DoorStream, sid: str, grant: str, transport: str, origin: str) {
   if !bytes.equal(transport, "tcp") && !bytes.equal(transport, "udp") {
     stream_write_all(client, "ERR unknown transport (tcp or udp)\n") catch {}
     return
@@ -332,6 +397,14 @@ fn tunnel_handle_conn(ctx: *TunnelConnCtx) {
   empty_s := SessionRecord{}
   sess := get_session(arena, ts.store, sid) catch empty_s
   if sess.id.len == 0 || sess.grant_hash.len == 0 || !bytes.equal(sess.grant_hash, ghash) {
+    sync.unlock(ts.store_lock)
+    stream_write_all(client, "ERR unauthorized session grant\n") catch {}
+    return
+  }
+  // A connector's client session attaches only over that connector's link, never the
+  // tunnel port, so revoking the connector always reaches it.
+  conn_subject := bytes.starts_with(sess.subject, ConnectorIdentityPrefix)
+  if conn_subject != (origin.len > 0) || (origin.len > 0 && !bytes.equal(sess.subject[ConnectorIdentityPrefix.len..], origin)) {
     sync.unlock(ts.store_lock)
     stream_write_all(client, "ERR unauthorized session grant\n") catch {}
     return
@@ -427,7 +500,7 @@ fn tunnel_handle_conn(ctx: *TunnelConnCtx) {
   // Never stream an unregistered tunnel.
   up_fd := stream_fd(upstream)
   if udp_fd >= 0 { up_fd = #cast(socket.Descriptor, udp_fd) }
-  slot := tunnel_register_active(ts, sid, stream_fd(client), up_fd, sess.expires_at, via_name)
+  slot := tunnel_register_active(ts, sid, stream_fd(client), up_fd, sess.expires_at, via_name, origin)
   if slot < 0 {
     stream_write_all(client, "ERR gateway at capacity\n") catch {}
     return
@@ -442,7 +515,17 @@ fn tunnel_handle_conn(ctx: *TunnelConnCtx) {
   // a terminate that landed after step 2 is seen here; one that lands after this
   // point finds the registered slot and shuts it down.
   sync.lock(ts.store_lock)
-  activated := activate_session(ts.store, sid) catch false
+  // A connector client session: the connector and its roles must still allow the target.
+  // A revocation that lands after this point finds the registered slot and cuts it.
+  denied: str = ""
+  if origin.len > 0 { denied = connector_client_recheck_locked(arena, ts.store, origin, sess.target_name) }
+  activated := false
+  if denied.len > 0 {
+    update_session_state(ts.store, sid, "terminated", 0, 0, "", now_unix_secs()) catch {}
+    record_door_audit(ts.store, sess.subject, "session_connect", sess.target_name, "denied", strings.format(arena, "sid={} {}", sid, denied)) catch {}
+  } else {
+    activated = activate_session(ts.store, sid) catch false
+  }
   if activated {
     detail := strings.format(arena, "sid={}", sid)
     if via_name.len > 0 {
@@ -450,9 +533,14 @@ fn tunnel_handle_conn(ctx: *TunnelConnCtx) {
       set_session_connector(ts.store, sid, via_name) catch {}
     }
     if use_udp { detail = strings.format(arena, "{} transport=udp", detail) }
+    if origin.len > 0 { detail = strings.format(arena, "{} origin=connector-link", detail) }
     record_door_audit(ts.store, sess.subject, "session_connect", sess.target_name, "ok", detail) catch {}
   }
   sync.unlock(ts.store_lock)
+  if denied.len > 0 {
+    stream_write_all(client, strings.format(arena, "ERR {}\n", denied)) catch {}
+    return
+  }
   if !activated {
     stream_write_all(client, "ERR session already used or revoked\n") catch {}
     return

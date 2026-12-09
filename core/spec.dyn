@@ -25,6 +25,11 @@ pub struct TargetSpec {
 pub struct ConnectorSpec {
   name: str,
   description: str,
+  // Roles the connector holds for the client tunnels it opens itself (`door connector run
+  // --client-tunnels`). Empty: it can reach no target. Never "admin" or "*".
+  roles: []str,
+  // Most client tunnels it may have open at once.
+  max_client_sessions: i64,
 }
 
 pub struct RoleSpec {
@@ -153,8 +158,14 @@ pub fn parse_door_config_source(arena: *mem.Arena, src: []const u8) DoorLoadResu
       }
       r := FieldReader{ arena: arena, scope: strings.format(arena, "connector '{}'", it.key) }
       desc := fr_str(&r, it, "description", "")
+      croles := fr_str_list(&r, it, "roles")
+      cmax := fr_int_range(&r, it, "max_client_sessions", DefaultConnectorClientSessions, 1, MaxConnectorClientSessions)
       if r.error.len > 0 { return DoorLoadResult{ ok: false, error: r.error } }
-      array.push(&clist, ConnectorSpec{ name: it.key, description: desc })
+      rerr := connector_roles_error(arena, croles.items)
+      if rerr.len > 0 {
+        return DoorLoadResult{ ok: false, error: strings.format(arena, "connector '{}': {}", it.key, rerr) }
+      }
+      array.push(&clist, ConnectorSpec{ name: it.key, description: desc, roles: croles.items, max_client_sessions: cmax })
       it = it.next
     }
   }
@@ -244,6 +255,41 @@ pub fn valid_connector_name(name: str) bool {
     if !ok { return false }
   }
   return true
+}
+
+// Why `roles` cannot be given to a connector ("" when they can): a connector's roles only
+// reach targets that name them, so the catch-all "admin" and "*" are refused.
+pub fn connector_roles_error(arena: *mem.Arena, roles: []const str) str {
+  for r in roles {
+    t := trim_ascii(r)
+    if bytes.equal(t, "admin") || bytes.equal(t, "*") {
+      return strings.format(arena, "role '{}' cannot be given to a connector; grant a role that the target lists in allowed_roles", t)
+    }
+    if t.len == 0 || t.len > 64 { return "role names are 1-64 characters" }
+    for c in t {
+      if c == ',' || c == ' ' || c < 33 || c > 126 {
+        return strings.format(arena, "role '{}' contains a space, comma or control character", t)
+      }
+    }
+  }
+  return ""
+}
+
+// Whether a connector holding `roles_csv` may open a client tunnel to a target allowing
+// `target_allowed_csv`. Like roles_csv_allows, except that "admin" and "*" in the
+// connector's roles grant nothing: a connector only reaches targets that name one of its roles
+// (or allow "*").
+pub fn connector_roles_allow(roles_csv: str, target_allowed_csv: str) bool {
+  pos: usize = 0
+  for pos < roles_csv.len {
+    e := pos
+    for e < roles_csv.len && roles_csv[e] != ',' { e += 1 }
+    r := trim_ascii(roles_csv[pos..e])
+    pos = e + 1
+    if r.len == 0 || bytes.equal(r, "admin") || bytes.equal(r, "*") { continue }
+    if roles_csv_allows(r, target_allowed_csv) { return true }
+  }
+  return false
 }
 
 fn connector_declared(specs: []const ConnectorSpec, name: str) bool {
@@ -385,9 +431,12 @@ pub fn sync_config_connectors(arena: *mem.Arena, store: *const DoorStore, specs:
   for c in specs {
     empty_c := ConnectorRecord{}
     prev := get_connector(arena, store, c.name) catch empty_c
-    if prev.name.len > 0 && bytes.equal(prev.source, "config") && bytes.equal(prev.description, c.description) { continue }
-    try upsert_config_connector(store, c.name, c.description)
-    try record_door_audit(store, "config", "connector_upsert", c.name, "ok", strings.format(arena, "source=config file={}", cfg_file))
+    roles := join_csv(arena, c.roles)
+    max := c.max_client_sessions
+    if max <= 0 { max = DefaultConnectorClientSessions }
+    if prev.name.len > 0 && bytes.equal(prev.source, "config") && bytes.equal(prev.description, c.description) && bytes.equal(prev.roles, roles) && prev.max_client_sessions == max { continue }
+    try upsert_config_connector(store, c.name, c.description, roles, max)
+    try record_door_audit(store, "config", "connector_upsert", c.name, "ok", strings.format(arena, "source=config file={} roles={} max_client_sessions={}", cfg_file, roles, max))
   }
   existing := try list_connectors(arena, store)
   for e in existing {

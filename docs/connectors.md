@@ -239,26 +239,95 @@ The tunnel to the gateway's port `9202` uses the same TLS checks as the API.
 The allowlist is the connector owner's control: even an admin of the gateway cannot use a
 connector to reach anything outside it.
 
-## Clients on a connector host
+## Client tunnels: clients on a connector host
 
-A process on a connector host (a log shipper, say) that needs a door target runs `door connect`
-as an ordinary client, like any other user. Its sessions do **not** ride the connector's own link:
-the connector link carries only the gateway's `OPEN` requests and the target data for sessions
-the gateway asked that connector to open. A client needs the API (to authorize a session) and the
-tunnel port, so the connector host also needs outbound access to the gateway's API port (`9200`)
-and tunnel port (`9202`), on top of the connector port.
+A process on a connector host (a log shipper, say) can reach a door target **through the
+connector's own link**, so the host needs nothing but the connector port. The connector listens
+on loopback ports declared with `--client-tunnels`, and carries every local connection (for UDP,
+every local peer) to its target as a door session that it opens over its link:
 
-```bash
-# On the connector host: a client token scoped to the target (not the connector token).
-export DOOR_ADDR=https://gw.example.com:9200 DOOR_TOKEN=<client token> DOOR_CA=/etc/door/gateway-ca.pem
-door connect siem --listen-port 15514    # keeps listening; one session per connection
+```text
+  log shipper ──▶ 127.0.0.1:1514 ─ connector ──TLS (connector port only)──▶ gateway ──▶ wazuh
+  (cloud VM)      (client tunnel)   (dials out)                              (relays to the target,
+                                                                              direct or via any connector)
 ```
 
-A `via` target reached this way still goes through a connector (it may be this host's own
-connector, which then dials the target locally), so the connector's allowlist applies as usual.
-Carrying client sessions over the connector link itself would need the API and the tunnel
-handshake multiplexed onto the connector port, with the client's own credentials. door does not
-do that, so that connector tokens stay limited to serving `OPEN`s and never authorize sessions.
+```bash
+door connector run --gateway gw.example.com:9203 --token-file /etc/door/connector.token \
+  --allow 10.40.0.0/24:22 \
+  --client-tunnels 'wazuh=127.0.0.1:1514,udp:wazuh=127.0.0.1:1514'
+```
+
+```text
+door connector: client tunnel wazuh -> tcp:127.0.0.1:1514 (sessions ride the gateway link)
+door connector: client tunnel wazuh -> udp:127.0.0.1:1514 (sessions ride the gateway link)
+door connector[cloud-1]: connected to gateway gw.example.com:9203 (heartbeat 10s)
+door connector[cloud-1]: client tunnel wazuh: open (tcp)
+```
+
+Each entry is `[udp:]<target>=<address>:<port>` (`--client-tunnels`, or
+`DOOR_CONNECTOR_CLIENT_TUNNELS`; up to 16). The listen address must be loopback (`127.0.0.0/8` or
+`localhost`), so a connector never offers door sessions to its network. Point the local process
+at that port as if it were the target; nothing on the host needs a door token, `DOOR_ADDR` or the
+gateway's API and tunnel ports.
+
+### Granting a connector access
+
+A connector reaches **nothing** until it is given a role, and then only the targets whose
+`allowed_roles` name that role. Its sessions are authorized, audited and listed under the
+identity `connector:<name>`:
+
+```dcf
+connectors {
+  "cloud-1" {
+    description = "cloudlab VM"
+    roles = ["siem-shipper"]
+    max_client_sessions = 8          // default 16, at most 128
+  }
+}
+
+targets {
+  wazuh {
+    protocol = "tcp+udp"
+    address = "10.0.0.5:1514"        // gateway-side, or behind another connector with `via`
+    allowed_roles = ["siem-shipper", "admin"]
+  }
+}
+```
+
+or over the API: `door connector create cloud-1 --roles siem-shipper`, and later
+`door connector roles cloud-1 siem-shipper,metrics` (no roles: remove them all). A connector's
+roles never include `admin` or `*`, and the connector token still cannot call the API. For a
+connector declared in `door.dcf`, the file sets its roles and limit again at every start.
+
+- The target can be anywhere the gateway can reach it: dialed directly by the gateway, or
+  through any connector in its `via` list (including another connector, or this one).
+- Sessions are ordinary door sessions: single-use grants, `max_session_secs` deadlines, byte
+  metering, recordings, the kill switch (`door sessions kill`) and the audit chain
+  (`session_authorize`, `session_connect` with `origin=connector-link`, `session_close`).
+  A refusal is audited as `session_authorize` / `denied` with the reason.
+- Targets with `require_approval` are refused: a connector cannot wait for JIT approval.
+- **Revoking** the connector (`door connector revoke`) cuts its client sessions with its link.
+  **Changing its roles** (`door connector roles`), or a target's `allowed_roles`, cuts at once
+  every client session the new policy no longer allows (status `terminated`, audited).
+- A refused local connection is closed; the reason is in the connector's log
+  (`client tunnel wazuh: refused: access denied to target 'wazuh': connector 'cloud-1' holds no
+  roles`). While the link is down, new local connections are refused at once; sessions already
+  open keep running on their own connections.
+- UDP client tunnels give each local peer (source address and port) its own session, closed
+  after 60 seconds without a datagram either way, like `door connect`.
+
+**How it works.** The connector sends `CLIENT <id> <target> <tcp|udp>` on its control link; the
+gateway checks the connector's roles and limit, issues a session, and answers with its id and a
+single-use grant (valid for 10 seconds). The connector then opens a new outbound TLS connection
+to the same connector port, `DOOR-CONN-CLIENT <session> <grant> <transport>`, and the gateway
+serves it exactly like a tunnel-port connection. Grants issued this way are refused on the
+tunnel port, and only attach while the connector's link is up. Because every session has its
+own connection, a slow or busy client session never holds up the control link, the heartbeats
+or the sessions the connector serves for others.
+
+Firewall for a connector host with client tunnels: still **only** outbound `tcp` to the
+gateway's connector port.
 
 ## High availability
 
@@ -278,13 +347,27 @@ door connector revoke vpc-a    # drops the link, cuts its tunnels; the process e
 `status`, `last_seen`, `version` and `remote_addr`; the Web Console has a **Connectors** tab with
 the same view.
 
-The audit log records `connector_create`, `connector_revoke`, `connector_connect`,
-`connector_disconnect` (with the reason), `connector_auth` failures and every `connector_open`
-(which connector carried which session, or why none could).
+```bash
+door connector roles vpc-a siem-shipper   # roles for its client tunnels; cuts sessions they no longer allow
+```
+
+`door connector list` also shows each connector's `roles`, `max_client_sessions` and live
+`client_sessions`.
+
+The audit log records `connector_create`, `connector_revoke`, `connector_roles`,
+`connector_connect`, `connector_disconnect` (with the reason), `connector_auth` failures and
+every `connector_open` (which connector carried which session, or why none could). Client
+tunnels appear as sessions of `connector:<name>`.
 
 ## Limits
 
 - The gateway accepts up to 64 connector links and 256 opens in flight at once.
+- Client tunnels: per connector at most `max_client_sessions` (default 16, at most 128) open or
+  opening; gateway-wide at most 128 across all connectors, so they can never take more than half
+  of the opens in flight or an eighth of the gateway's 1024 tunnel slots from served traffic.
+  A connector refuses local connections over its limit itself, without asking the gateway.
+- Client tunnels need this release on both the connector and the gateway; against an older
+  gateway the connector refuses them (`the gateway does not serve client tunnels`).
 - An open waits up to 10 seconds for a connector before trying the next one.
 - UDP sessions carry datagrams of at most 16384 bytes; the connector drops larger ones in either
   direction. Connectors older than UDP support refuse UDP opens (`malformed target address`).

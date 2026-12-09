@@ -64,6 +64,10 @@ pub struct ConnectorRecord {
   last_seen: i64,
   version: str,
   remote_addr: str,
+  // Comma-separated roles for the connector's own client tunnels ("" = none).
+  roles: str,
+  // Most client tunnels the connector may have open at once.
+  max_client_sessions: i64,
 }
 
 pub struct SessionRecord {
@@ -211,6 +215,8 @@ pub fn migrate_door_schema(store: *const DoorStore) !io.IoErr {
   try ensure_column(store, "targets", "via", "TEXT NOT NULL DEFAULT ''")
   try ensure_column(store, "sessions", "connector", "TEXT NOT NULL DEFAULT ''")
   try exec_sql(store, "CREATE TABLE IF NOT EXISTS connectors (name TEXT PRIMARY KEY, description TEXT NOT NULL DEFAULT '', source TEXT NOT NULL DEFAULT 'api', token_hash TEXT NOT NULL DEFAULT '', revoked INTEGER NOT NULL DEFAULT 0, created_at INTEGER NOT NULL, token_issued_at INTEGER NOT NULL DEFAULT 0, last_seen INTEGER NOT NULL DEFAULT 0, version TEXT NOT NULL DEFAULT '', remote_addr TEXT NOT NULL DEFAULT '')")
+  try ensure_column(store, "connectors", "roles", "TEXT NOT NULL DEFAULT ''")
+  try ensure_column(store, "connectors", "max_client_sessions", "INTEGER NOT NULL DEFAULT 16")
   try exec_sql(store, "CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT NOT NULL)")
   // Dial-cert callers are identified as `dial:<subject>` so they can never collide with a
   // token subject. Requests made by a cert (and their JIT sessions) before that are renamed;
@@ -639,7 +645,7 @@ pub fn revoke_dev_admin_token(store: *const DoorStore) i64!io.IoErr {
 // A connector runs inside a private network and dials OUT to the gateway's connector port.
 // Its token is shown once at creation and only its SHA-256 is stored, like API tokens.
 
-const ConnectorCols: str = "name, description, source, token_hash, revoked, created_at, token_issued_at, last_seen, version, remote_addr"
+const ConnectorCols: str = "name, description, source, token_hash, revoked, created_at, token_issued_at, last_seen, version, remote_addr, roles, max_client_sessions"
 
 fn read_connector_row(arena: *mem.Arena, st: *const sq.Statement) ConnectorRecord {
   return ConnectorRecord{
@@ -653,6 +659,8 @@ fn read_connector_row(arena: *mem.Arena, st: *const sq.Statement) ConnectorRecor
     last_seen: sq.integer(st, 7),
     version: sq.text(arena, st, 8),
     remote_addr: sq.text(arena, st, 9),
+    roles: sq.text(arena, st, 10),
+    max_client_sessions: sq.integer(st, 11),
   }
 }
 
@@ -661,14 +669,28 @@ pub fn connector_token_active(c: *const ConnectorRecord) bool {
   return c.token_hash.len > 0 && !c.revoked
 }
 
-// Declares (or re-claims) a connector from door.dcf. Its token, if any, is kept.
-pub fn upsert_config_connector(store: *const DoorStore, name: str, description: str) !io.IoErr {
-  prep := try sq.prepare(store.db, "INSERT INTO connectors (name, description, source, created_at) VALUES (?, ?, 'config', ?) ON CONFLICT(name) DO UPDATE SET description=excluded.description, source='config'")
+// Declares (or re-claims) a connector from door.dcf, with its client-tunnel roles and limit.
+// Its token, if any, is kept.
+pub fn upsert_config_connector(store: *const DoorStore, name: str, description: str, roles: str, max_client_sessions: i64) !io.IoErr {
+  prep := try sq.prepare(store.db, "INSERT INTO connectors (name, description, source, created_at, roles, max_client_sessions) VALUES (?, ?, 'config', ?, ?, ?) ON CONFLICT(name) DO UPDATE SET description=excluded.description, source='config', roles=excluded.roles, max_client_sessions=excluded.max_client_sessions")
   defer sq.finalize(&prep.statement)
   try sq.bind_text(&prep.statement, 1, name)
   try sq.bind_text(&prep.statement, 2, description)
   try sq.bind_i64(&prep.statement, 3, now_unix_secs())
+  try sq.bind_text(&prep.statement, 4, roles)
+  try sq.bind_i64(&prep.statement, 5, max_client_sessions)
   _ = try sq.step(&prep.statement)
+}
+
+// Replaces a connector's client-tunnel roles; returns whether the connector exists. For a
+// connector declared in door.dcf the file wins again at the next start.
+pub fn set_connector_roles(store: *const DoorStore, name: str, roles: str) bool!io.IoErr {
+  prep := try sq.prepare(store.db, "UPDATE connectors SET roles = ? WHERE name = ?")
+  defer sq.finalize(&prep.statement)
+  try sq.bind_text(&prep.statement, 1, roles)
+  try sq.bind_text(&prep.statement, 2, name)
+  _ = try sq.step(&prep.statement)
+  return sq.changes(store.db) > 0
 }
 
 pub fn get_connector(arena: *mem.Arena, store: *const DoorStore, name: str) ConnectorRecord!io.IoErr {
