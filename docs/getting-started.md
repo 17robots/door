@@ -1,6 +1,6 @@
 # Getting Started with Door
 
-**Door** is a single-binary (~293 KB) pure-Dyn Zero-Trust Identity-Aware Access Gateway replacing HashiCorp Boundary, Teleport, and static SSH bastions. It proxies SSH, PostgreSQL, Redis, HTTP, and arbitrary TCP services behind short-lived single-use session grants, Ed25519 Dial access certificates, JIT break-glass approvals, live kill-switches, and SHA-256 tamper-evident audit logs.
+**Door** is a single-binary pure-Dyn Zero-Trust Identity-Aware Access Gateway replacing HashiCorp Boundary, Teleport, and static SSH bastions. It proxies SSH, PostgreSQL, Redis, HTTP, and arbitrary TCP services behind short-lived single-use session grants, Ed25519 Dial access certificates, JIT break-glass approvals, live kill-switches, and SHA-256 tamper-evident audit logs.
 
 ## Install
 
@@ -11,7 +11,7 @@ mise use -g github:17robots/door@latest
 door version
 ```
 
-Prebuilt releases cover Linux x86_64, Linux arm64 and macOS on Apple Silicon. On Linux it needs glibc 2.34+ (Debian 12, Ubuntu 22.04, Raspberry Pi OS bookworm or newer) and `libsqlite3`. Upgrade later with `door self-update`.
+Prebuilt releases cover Linux x86_64, Linux arm64 and macOS on Apple Silicon. On Linux it needs glibc 2.34+ (Debian 12, Ubuntu 22.04, Raspberry Pi OS bookworm or newer), `libsqlite3`, and the OpenSSL 3 runtime (`libssl`, `libcrypto`; for example `libssl3t64` on Ubuntu 24.04). macOS builds verify TLS with door's built-in TLS 1.3 client and cannot serve TLS (see [Connectors: limits](connectors.md#limits)). Upgrade later with `door self-update`.
 
 Or build from source with `dyn`:
 
@@ -31,6 +31,7 @@ door server --dev --dial-addr http://127.0.0.1:8200
 
 - **Control Plane & Web Console**: `http://127.0.0.1:9200/ui`
 - **Audited Tunnel Data Plane**: `127.0.0.1:9202`
+- **Connector links**: `127.0.0.1:9203` (`--connector-port 0` turns it off; see [Connectors](connectors.md))
 - **Dev Admin Token**: `door-dev-admin` (dev only: refused without `--dev`, and revoked the first time the same state DB is started without `--dev`)
 
 Register a private target and connect through an audited zero-trust local tunnel:
@@ -56,6 +57,6 @@ export DOOR_VIA_DIAL=1
 door connect prod-db
 ```
 
-Door also checks the certificate's subject against `door.dcf` RBAC: the subject must be listed under `roles { <role> { subjects = [...] } }` for a role that the target's `allowed_roles` permits. The certificate's target scope alone is not enough.
+The certificate's subject still needs a role binding in `door.dcf` (see [Dial certificates](targets-and-rbac.md#zero-token-ed25519-cert-auth-with-dial)). `--via-dial` reads Dial's address from `DIAL_ADDR` (or `--dial-addr`) and its token from `DIAL_TOKEN` (or `--dial-token`).
 
 Then connect your regular client (`psql -h 127.0.0.1 -p 15432`, `ssh -p 2222 user@127.0.0.1`, `redis-cli`, etc.) — the backend service never needs to be exposed on your house or public network.

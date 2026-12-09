@@ -4,7 +4,7 @@ Door enforces strict least-privilege access using declarative `.dcf` target mani
 
 ## Declarative `door.dcf` Configuration
 
-Install the typed DCF schema once for `dcf lsp` autocomplete & hover docs (`door schemas install`), then pass `--config door.dcf` to `door server`:
+Install the typed DCF schema once for `dcf lsp` autocomplete & hover docs (`door schemas`), then pass `--config door.dcf` to `door server`:
 
 ```dcf
 //@schema $door/config
@@ -103,48 +103,11 @@ targets are for (a syslog daemon or an agent sends from one socket).
 
 ## Connectors and `via`
 
-A target in a private network the gateway cannot reach is served through a **connector**: a
+A target in a private network the gateway cannot reach is served through a **connector**, a
 `door connector run` process inside that network that dials out to the gateway. Declare the
-connectors and point targets at them with `via`:
-
-```dcf
-connectors {
-  "vpc-a"   { description = "Primary VPC" }
-  "vpc-a-2" { }
-}
-
-targets {
-  "trackr-db" {
-    protocol = "postgres"
-    address = "10.20.0.21:5432"   // as the connector sees it
-    via = ["vpc-a", "vpc-a-2"]    // or via = "vpc-a"
-    allowed_roles = ["dba"]
-  }
-}
-```
-
-- Every name in `via` must be declared under `connectors` (or exist through the API, for
-  `door targets add --via`), and a `via` target's `address` must be `host:port`.
-- A `via` target is only reached through a connected connector from its list, picked
-  round-robin, with failover to the next one. With none connected the session fails; the
-  gateway never dials the address itself.
-- RBAC is unchanged: `allowed_roles`, JIT approvals, grants, deadlines, recordings and the kill
-  switch apply exactly as for direct targets.
-- Each connector also enforces its **own allowlist** (`door connector run --allow
-  10.20.0.0/24:5432,nas-1.internal:22`). An empty allowlist refuses everything, so a gateway
-  admin cannot use a connector to reach more than its operator allowed. Rules allow TCP; UDP
-  targets need rules prefixed with `udp:` (`--allow udp:10.20.0.50:514`).
-- Connectors declared in `door.dcf` follow the same sync rule as targets: removing one from the
-  file deletes it on the next start. Its token is kept across restarts while it stays declared.
-  Tokens are only ever issued with `door connector create <name>`.
-- A connector can also be a **client**: `door connector run --client-tunnels` carries local
-  connections on its host to targets over its own link, as the identity `connector:<name>`.
-  It holds no roles unless granted with `roles = [...]` in its `connectors` entry (or
-  `door connector roles`), and those roles only reach targets that list them in
-  `allowed_roles`; `admin` and `*` cannot be given to a connector.
-
-See [Connectors](connectors.md) for the protocol, TLS, allowlist syntax and a full
-zero-inbound-ports walkthrough.
+connectors under `connectors { ... }` and point targets at them with `via = "vpc-a"` (or a
+list). RBAC is unchanged for `via` targets. See [Connectors](connectors.md) for the
+configuration, allowlists, client tunnels and a full zero-inbound-ports walkthrough.
 
 ## Revocable Role-Scoped Tokens (`drt1`)
 

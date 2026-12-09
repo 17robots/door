@@ -12,7 +12,7 @@ edge is the connector's outbound TLS to the gateway.
                                    :9203 connectors          nothing)           from outside)
 ```
 
-- A target **without** `via` is dialed directly by the gateway, as before.
+- A target **without** `via` is dialed directly by the gateway.
 - A target **with** `via` is only ever reached through a connected connector. If none is
   connected, the session fails; the gateway never falls back to dialing it itself.
 - Everything else is unchanged: RBAC, JIT approvals, single-use grants, deadlines, byte
@@ -105,6 +105,10 @@ targets {
 `via` target's `address` must be `host:port`. Connectors can also be created over the API
 (`door connector create`) and used from `door targets add ... --via vpc-a`.
 
+Connectors declared in `door.dcf` follow the same sync rule as targets: removing one from the
+file deletes it on the next start. Its token is kept across restarts while it stays declared;
+tokens are only ever issued with `door connector create <name>`.
+
 ### 3. Mint a token
 
 ```bash
@@ -138,8 +142,8 @@ door connector vpc-a: dialing gateway gw.example.com:9203 (outbound only; this p
 door connector[vpc-a]: connected to gateway gw.example.com:9203 (heartbeat 10s)
 ```
 
-- **Token**: from `DOOR_CONNECTOR_TOKEN` (default), another variable with `--token-env VAR`, or
-  `--token-file F`. The file must not be readable or writable by group or others (`0600`).
+- **Token**: from `DOOR_CONNECTOR_TOKEN`, or `--token-file F`. The file must not be readable or
+  writable by group or others (`0600`).
   There is no `--token` flag, so the token never appears in the process list.
 - **Gateway trust**: the gateway certificate is verified against the system roots and the host
   name in `--gateway`. For a private CA pass `--ca ca.pem` (or `DOOR_CA`); to pin the key
@@ -339,20 +343,14 @@ Console show which connector carried each session.
 ## Operating connectors
 
 ```bash
-door connector list            # status: connected | disconnected | revoked | no token
-door connector revoke vpc-a    # drops the link, cuts its tunnels; the process exits with 3
-```
-
-`door connector list` (and `GET /v1/connectors`, admin only) reports each connector's
-`status`, `last_seen`, `version` and `remote_addr`; the Web Console has a **Connectors** tab with
-the same view.
-
-```bash
+door connector list                       # status: connected | disconnected | revoked | no token
+door connector revoke vpc-a               # drops the link, cuts its tunnels; the process exits with 3
 door connector roles vpc-a siem-shipper   # roles for its client tunnels; cuts sessions they no longer allow
 ```
 
-`door connector list` also shows each connector's `roles`, `max_client_sessions` and live
-`client_sessions`.
+`door connector list` (and `GET /v1/connectors`, admin only) reports each connector's
+`status`, `last_seen`, `version`, `remote_addr`, `roles`, `max_client_sessions` and live
+`client_sessions`; the Web Console has a **Connectors** tab with the same view.
 
 The audit log records `connector_create`, `connector_revoke`, `connector_roles`,
 `connector_connect`, `connector_disconnect` (with the reason), `connector_auth` failures and
@@ -366,11 +364,9 @@ tunnels appear as sessions of `connector:<name>`.
   opening; gateway-wide at most 128 across all connectors, so they can never take more than half
   of the opens in flight or an eighth of the gateway's 1024 tunnel slots from served traffic.
   A connector refuses local connections over its limit itself, without asking the gateway.
-- Client tunnels need this release on both the connector and the gateway; against an older
-  gateway the connector refuses them (`the gateway does not serve client tunnels`).
 - An open waits up to 10 seconds for a connector before trying the next one.
 - UDP sessions carry datagrams of at most 16384 bytes; the connector drops larger ones in either
-  direction. Connectors older than UDP support refuse UDP opens (`malformed target address`).
+  direction.
 - `--bind` takes `127.0.0.1` (default) or `0.0.0.0`; all three ports use the same address.
-- macOS builds of door cannot serve TLS, and on macOS `--pin` / `DOOR_PIN` is not supported
-  (use `--ca`). Run gateways on Linux.
+- macOS builds of door verify TLS with door's built-in TLS 1.3 client: they cannot serve TLS,
+  and `--pin` / `DOOR_PIN` is not supported there (use `--ca`). Run gateways on Linux.

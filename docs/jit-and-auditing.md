@@ -19,9 +19,21 @@ When a target sets `require_approval = true`, non-admin authorization requests r
    door requests show <request_id>
    door requests approve <request_id>
    ```
-   Approval re-checks the request: it must still be `pending` (otherwise `409`; a request left pending by a door older than 0.3.0 is also `409` and must be made again, because it carries no requester credential), the target must still exist (otherwise `404`), and the requester's current token and roles must still be allowed on the target (otherwise `403`). Concurrent approvals of the same request create at most one session.
+   Approval re-checks the request: it must still be `pending`, the target must still exist, and the requester's current token and roles must still be allowed on the target (status codes below). Concurrent approvals of the same request create at most one session.
 3. Approving creates the session, but the reviewer never sees its grant. The **requester** collects the **single-use, time-bounded session grant** (`DOOR-V1 <session_id> <grant_token>`) from `GET /v1/requests/<request_id>`, which hands it out exactly once; `door connect` does this for you. Only the credential that made the request can collect it: the same token, still unrevoked and unexpired (another token with the same subject is not enough), or a Dial certificate for the same subject. The access check runs again at pickup with the caller's current roles, and a caller who is no longer allowed on the target gets `403` and no grant. Attempting to replay a grant after it has been consumed is rejected immediately by the tunnel server.
 4. `door requests deny` on a pending request marks it `denied`. On an already-approved request it marks it `revoked`, terminates the session and cuts any live tunnel.
+
+### Status codes
+
+| Call | Result |
+| :--- | :--- |
+| `approve` on a `pending` request | `200` with `session_id`. No grant: only the requester can collect it |
+| `approve` on anything else | `409`. Unknown request or deleted target: `404`. Requester no longer allowed (role, token revoked or expired): `403`. |
+| `GET /v1/requests/:id` by the requester on an `approved` request | `200` with `grant_token`, once; afterwards `"grant_picked_up":true` |
+| `GET /v1/requests/:id` with another credential of the same subject, or by a requester no longer allowed on the target | `403`, no grant |
+| `deny` on a `pending` request | `200`, status `denied` |
+| `deny` on an `approved` request | `200`, status `revoked`; the session is terminated and any live tunnel is cut |
+| `deny` on anything else | `409`. Unknown request: `404` |
 
 ## Bounded Session Transcript Recording
 
@@ -32,11 +44,13 @@ door sessions list
 door sessions recording <session_id>
 ```
 
-Admins can read every session, request and recording. Everyone else sees only their own: `door sessions list`, `door requests list` and `door audit` are filtered to the caller's subject, and reading someone else's recording is `403`. Callers authenticated by a Dial certificate are identified as `dial:<subject>`, so a certificate subject never matches a token subject.
+Admins can read every session, request and recording. Everyone else sees only their own: `door sessions list`, `door requests list`, `door audit` (`/v1/sessions`, `/v1/requests`, `/v1/requests/:id`, `/v1/audit`) are filtered to the caller's subject, and reading someone else's recording is `403`. Callers authenticated by a Dial certificate are identified as `dial:<subject>`, so a certificate subject never matches a token subject.
 
 ## Session Deadlines
 
 A session lasts at most its target's `max_session_secs` (1 to 86400). The deadline applies to live tunnels too, not just to the handshake: when it passes, the gateway shuts both sockets and records the session as `expired`.
+
+A client must send its tunnel handshake line within 30 seconds of connecting to the tunnel port. A tunnel to a target deleted after its session was authorized is refused (`ERR target no longer exists`) rather than dialing the old address.
 
 The gateway runs at most 1024 concurrent tunnels. A tunnel beyond that is refused with `ERR gateway at capacity` (its grant is not consumed), so every live tunnel stays reachable by the kill switch and the deadline.
 
