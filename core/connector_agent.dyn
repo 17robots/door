@@ -6,6 +6,7 @@
 //
 // The allowlist is the connector's own defence: a compromised gateway can only reach the
 // host:port pairs the connector operator allowed. The default (empty) allowlist refuses all.
+// Rules allow TCP unless prefixed with "udp:", which allows UDP (and only UDP) instead.
 
 use "core/bytes"
 use "core/io"
@@ -37,6 +38,8 @@ pub struct AllowRule {
   host: str,
   port_lo: u16,
   port_hi: u16,
+  // A "udp:" rule: allows UDP and never TCP. Other rules allow TCP and never UDP.
+  udp: bool,
 }
 
 pub struct Allowlist {
@@ -166,8 +169,9 @@ fn parse_port_spec(spec: str, lo: *u16, hi: *u16) bool {
   return true
 }
 
-// Parses "10.0.0.0/8:22,10.20.0.5:5432,db.internal:5432-5433,10.1.0.0/16:*,[2001:db8::/32]:22".
-// Each entry is <CIDR | IPv4 | [IPv6 or IPv6 CIDR] | host name>:<port | lo-hi | *>.
+// Parses "10.0.0.0/8:22,10.20.0.5:5432,db.internal:5432-5433,10.1.0.0/16:*,[2001:db8::/32]:22,udp:10.0.0.0/8:514".
+// Each entry is [udp: | tcp:]<CIDR | IPv4 | [IPv6 or IPv6 CIDR] | host name>:<port | lo-hi | *>.
+// Without a prefix (or with "tcp:") an entry allows TCP only; with "udp:" it allows UDP only.
 pub fn parse_allowlist(arena: *mem.Arena, text: str) Allowlist {
   rules := array.make<AllowRule>(arena)
   pos: usize = 0
@@ -177,6 +181,13 @@ pub fn parse_allowlist(arena: *mem.Arena, text: str) Allowlist {
     entry := trim_ascii(text[pos..e])
     pos = e + 1
     if entry.len == 0 { continue }
+    is_udp := false
+    if entry.len > 4 && eq_fold(entry[..4], "udp:") {
+      is_udp = true
+      entry = entry[4..]
+    } else if entry.len > 4 && eq_fold(entry[..4], "tcp:") {
+      entry = entry[4..]
+    }
     col := entry.len
     i := entry.len
     for i > 0 {
@@ -190,7 +201,7 @@ pub fn parse_allowlist(arena: *mem.Arena, text: str) Allowlist {
       return Allowlist{ error: strings.format(arena, "allow entry '{}' needs <address>:<port|lo-hi|*>", entry) }
     }
     addr := entry[..col]
-    r := AllowRule{}
+    r := AllowRule{ udp: is_udp }
     if !parse_port_spec(entry[col + 1..], &r.port_lo, &r.port_hi) {
       return Allowlist{ error: strings.format(arena, "allow entry '{}': bad port '{}'", entry, entry[col + 1..]) }
     }
@@ -275,8 +286,15 @@ pub fn allow_decide(al: *const Allowlist, host: str, port: u16, ips: []const u32
 // first IPv6 one); a CIDR/IP rule matches a resolved address of its family, and that address
 // is the one dialed (no second lookup, so DNS cannot swap it afterwards).
 pub fn allow_decide_ips(al: *const Allowlist, host: str, port: u16, ips: []const u32, ips6: []const dns.Ipv6) AllowDecision {
+  return allow_decide_proto(al, host, port, ips, ips6, false)
+}
+
+// Like allow_decide_ips for TCP (`udp` false) or UDP (`udp` true): only rules of that
+// protocol can match, so a TCP rule never lets a UDP session through, nor the reverse.
+pub fn allow_decide_proto(al: *const Allowlist, host: str, port: u16, ips: []const u32, ips6: []const dns.Ipv6, udp: bool) AllowDecision {
   if al.rules.len == 0 { return AllowDecision{ reason: "connector allowlist is empty (refuses everything)" } }
   for r in al.rules {
+    if r.udp != udp { continue }
     if port < r.port_lo || port > r.port_hi { continue }
     if r.is_v6 {
       for ip6 in ips6 {
@@ -291,6 +309,7 @@ pub fn allow_decide_ips(al: *const Allowlist, host: str, port: u16, ips: []const
       if ips6.len > 0 { return AllowDecision{ ok: true, is_v6: true, ip6: ips6[0].bytes } }
     }
   }
+  if udp { return AllowDecision{ reason: "not in connector allowlist (udp)" } }
   return AllowDecision{ reason: "not in connector allowlist" }
 }
 
@@ -427,8 +446,12 @@ fn agent_open_thread(ctx: *OpenCtx) isize {
     if link_held { _ = atomic.fetch_sub_u32(&ctx.link.users, 1, atomic.SeqCst) }
     thread_arena_release(arena)
   }
+  // "udp:host:port" asks for a UDP session.
+  want_udp := bytes.starts_with(ctx.target, "udp:")
+  taddr := ctx.target
+  if want_udp { taddr = ctx.target[4..] }
   host: str = ""
-  port := split_target_address(ctx.target, &host)
+  port := split_target_address(taddr, &host)
   if host.len == 0 || port == 0 {
     open_refuse(ctx, "malformed target address")
     return 0
@@ -449,13 +472,17 @@ fn agent_open_thread(ctx: *OpenCtx) isize {
   if is_v6_literal || allow_has_v6(&agent.cfg.allow) || ips.items.len == 0 {
     ips6 = dns.lookup_ipv6(arena, host, 5 * time.Second) catch empty_ips6
   }
-  d := allow_decide_ips(&agent.cfg.allow, host, port, ips.items, ips6)
+  d := allow_decide_proto(&agent.cfg.allow, host, port, ips.items, ips6, want_udp)
   if !d.ok {
     if ips.items.len == 0 && ips6.len == 0 && agent.cfg.allow.rules.len > 0 {
       open_refuse(ctx, "cannot resolve target host")
     } else {
       open_refuse(ctx, d.reason)
     }
+    return 0
+  }
+  if want_udp {
+    agent_open_udp(ctx, &d, port, &link_held)
     return 0
   }
   empty_c := net.Connection{}
@@ -504,6 +531,44 @@ fn agent_open_thread(ctx: *OpenCtx) isize {
   splice_streams(arena, &data, &target)
   agent_log(agent, strings.format(arena, "closed sid={}", ctx.sid))
   return 0
+}
+
+// A UDP session: a UDP socket connected to the allowed address, relayed over a new data
+// connection as length-prefixed datagrams (see udp.dyn).
+fn agent_open_udp(ctx: *OpenCtx, d: *const AllowDecision, port: u16, link_held: *bool) {
+  arena := ctx.arena
+  agent := ctx.agent
+  ufd: isize = -1
+  dialed: str = ""
+  if d.is_v6 {
+    ufd = udp_connect_ip6(d.ip6, port) catch -1
+    dialed = ipv6_text(arena, d.ip6)
+  } else {
+    ufd = udp_connect_ip4(d.ip, port) catch -1
+    dialed = ipv4_text(arena, d.ip)
+  }
+  if ufd < 0 {
+    open_refuse(ctx, "target unreachable from the connector")
+    return
+  }
+  defer socket.close(ufd)
+  data := DoorStream{}
+  derr := agent_dial_gateway(arena, agent, &data)
+  if derr.len > 0 {
+    open_refuse(ctx, strings.format(arena, "data connection failed: {}", derr))
+    return
+  }
+  defer stream_close(&data)
+  stream_write_all(&data, strings.format(arena, "DOOR-CONN-DATA {} {}\n", ctx.sid, ctx.nonce)) catch {
+    open_refuse(ctx, "data connection failed")
+    return
+  }
+  _ = atomic.fetch_sub_u32(&ctx.link.users, 1, atomic.SeqCst)
+  link_held.* = false
+  _ = atomic.fetch_add_u32(&agent.opened, 1, atomic.SeqCst)
+  agent_log(agent, strings.format(arena, "open sid={} target={} ({} udp)", ctx.sid, ctx.target, dialed))
+  rr := udp_relay(arena, &data, nil, ufd, false)
+  agent_log(agent, strings.format(arena, "closed sid={} datagrams_in={} datagrams_out={} dropped={}", ctx.sid, rr.datagrams_in, rr.datagrams_out, rr.dropped))
 }
 
 fn agent_spawn_open(agent: *ConnectorAgent, link: *AgentLink, sid: str, nonce: str, target: str) {

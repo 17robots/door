@@ -23,13 +23,13 @@ door server   [--config door.dcf] [--admin-token TOK] [--bind 127.0.0.1|0.0.0.0]
               [--connector-port 9203] [--connector-heartbeat 10] [--tls-cert C --tls-key K]
               [--dial-addr URL] [--audit-anchor FILE] [--dev] [--ui]
 door targets  list | add <name> <host:port> [--protocol P] [--roles R] [--require-approval] [--via c1,c2] | rm <name>
-door connect  <target> [--listen-port 19222] [--once] [--via-dial] [--cert-ttl 300] [--reason TEXT] [--cert FILE] [--wait 300|--no-wait] [--request ID]
+door connect  <target> [--listen-port 19222] [--once] [--udp] [--udp-idle 60] [--via-dial] [--cert-ttl 300] [--reason TEXT] [--cert FILE] [--wait 300|--no-wait] [--request ID]
 door sessions list|kill|recording <id>
 door requests list|show|approve|deny <id>
 door token    create [--subject S] [--roles R] [--ttl SECS|--no-expiry] | list | revoke <id>
 door audit    [--verify] | reanchor --confirm <head_hash>
 door connector create <name> | list | revoke <name>
-door connector run --gateway HOST:PORT --allow CIDR|IP|[IPv6]|HOST:PORTS,... [--token-env VAR | --token-file F]
+door connector run --gateway HOST:PORT --allow [udp:]CIDR|IP|[IPv6]|HOST:PORTS,... [--token-env VAR | --token-file F]
               [--ca F | --pin sha256:HEX] [--insecure-dev] [--max-backoff 30]
 door validate <door.dcf>
 door schemas  [install]
@@ -41,7 +41,7 @@ door schemas  [install]
 
 Every client command takes `--ca FILE` and `--pin sha256:HEX` (or `DOOR_CA` / `DOOR_PIN`) to verify an `https://` gateway; without them the system roots are used.
 
-- `door server --tls-cert C --tls-key K` serves the API, the tunnel port and the connector port over TLS (1.2 minimum; Linux builds only) and prints the certificate's public-key pin. Without TLS, binding to a non-loopback address prints a warning.
+- `door server --tls-cert C --tls-key K` serves the API, the tunnel port and the connector port over TLS (1.2 minimum; Linux builds only) and prints the certificate's public-key pin. Every URL it prints at startup (`ui=`, `listening on`) is `https://` then. Without TLS, binding to a non-loopback address prints a warning.
 - `door server --connector-port` (default 9203, `0` disables) is where connectors link in; `--connector-heartbeat` (1 to 300 s, default 10) sets the heartbeat, and a connector silent for three heartbeats is marked disconnected.
 - `door connector create <name>` prints a one-time `dcn_` token (stored hashed). It is refused while the connector has an active token: revoke first to rotate.
 - `door connector revoke <name>` drops the connector's link and cuts its live tunnels.
@@ -50,6 +50,7 @@ Every client command takes `--ca FILE` and `--pin sha256:HEX` (or `DOOR_CA` / `D
 
 - `door server --audit-anchor FILE` mirrors the audit checkpoint into `FILE` (see [JIT & auditing](jit-and-auditing.md#tamper-evident-sha-256-audit-chain)).
 - `door connect` listens on `127.0.0.1:<--listen-port>` until Ctrl-C and carries **every** local connection, one after another or several at once, over **its own new session**: a session grant is single-use, so each connection authorizes a fresh session (the one authorized at start-up serves the first connection if it arrives within 60 s). Each session is audited, recorded, bounded by the target's `max_session_secs`, and cut by `door sessions kill <id>` on its own; the listener keeps running. It stops when the gateway refuses a new authorization (for example a revoked token or an expired `--via-dial` certificate). Up to 64 tunnels run at once. `--once` serves one connection and exits (the behaviour before this release).
+- On a UDP target (`protocol = "udp"`, or `"tcp+udp"` with `--udp`), `door connect` listens on **UDP** `127.0.0.1:<--listen-port>` and gives each local peer (source address and port) its own session, opened by the peer's first datagram and closed after `--udp-idle` seconds (1 to 3600, default 60) without a datagram either way. Up to 64 peers at once; datagrams over 16384 bytes, and empty ones, are dropped. `--once` serves the first peer and exits when its session ends (idle, deadline or kill). `--udp` on a TCP-only target is an error. See [UDP targets](targets-and-rbac.md#udp-targets).
 - Sessions on a `require_approval` target carry exactly one connection, since an approval covers one session: `door connect` serves that connection and exits, with or without `--once`.
 - `door connect` on a `require_approval` target files a JIT request and, by default, waits up to 300 s (`--wait`) for approval, then picks up the session grant and opens the tunnel. `--no-wait` prints the request id and exits; run `door connect <target> --request <id>` once it is approved.
 - `door token create --ttl` must be between 1 and 31536000 seconds. Use `--no-expiry` for a token that never expires.
@@ -82,6 +83,7 @@ JSON bodies must be objects, and every field must have the documented type: `"tt
 | :--- | :--- |
 | `POST /v1/tokens` `ttl_secs` | 1 to 31536000 (default 86400). `0` or negative is a `400` unless `"no_expiry": true` is sent instead |
 | `POST /v1/targets` `max_session_secs` | 1 to 86400 (default 3600) |
+| `POST /v1/targets` `protocol` | a string (default `"tcp"`): `"udp"` carries UDP only, `"tcp+udp"` both, anything else TCP only |
 | `POST /v1/targets` `allowed_roles` | comma-separated string or array of strings (default `"admin"`) |
 | `POST /v1/targets` `via` | comma-separated string or array of connector names that must exist; the `address` must then be `host:port` |
 | `POST /v1/connectors` `name` | 1 to 64 letters, digits, `.`, `_` and `-` |

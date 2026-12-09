@@ -42,6 +42,64 @@ roles {
 - Targets declared in `door.dcf` are owned by the config file. On each start, door upserts every declared target and deletes config-owned targets that are no longer declared; both are recorded in the audit log under the subject `config`. Targets created through the API or `door targets add` are never touched by this sync. `GET /v1/targets` reports each target's `source` (`config` or `api`).
 - `via` routes a target through outbound connectors instead of dialing it from the gateway (see below).
 - `roles { ... subjects }` binds subjects to roles. It applies to callers that authenticate with a Dial certificate (see below); tokens carry their own roles.
+- `protocol` is informational for TCP targets (`ssh`, `postgres`, `redis`, `http`, `tcp`), except `udp` and `tcp+udp`, which make a target carry UDP (below).
+
+## UDP targets
+
+A target with `protocol = "udp"` carries datagrams instead of a TCP stream, for syslog over
+UDP, DNS, or a Wazuh agent in UDP mode. `protocol = "tcp+udp"` carries both: `door connect`
+uses TCP unless given `--udp`.
+
+```dcf
+targets {
+  "syslog" {
+    protocol = "udp"
+    address = "10.20.0.50:514"
+    allowed_roles = ["sre"]
+  }
+  "dns" {
+    protocol = "tcp+udp"
+    address = "10.20.0.53:53"
+    via = "vpc-a"                 // the connector needs a udp: allow rule (see Connectors)
+    allowed_roles = ["sre"]
+  }
+}
+```
+
+```bash
+door connect syslog --listen-port 5514        # listens on UDP 127.0.0.1:5514
+door connect dns --listen-port 5353 --udp     # tcp+udp target: ask for UDP
+```
+
+- The tunnel to the gateway stays the same authenticated TCP (TLS) connection as for TCP
+  targets; datagrams cross it as length-prefixed frames. The gateway sends them to the target
+  from a UDP socket connected to its address, so only the target's replies come back. For a
+  `via` target, the connector holds that socket instead.
+- `door connect` gives **each local peer** (source address and port) **its own session**: the
+  peer's first datagram authorizes a session and opens its tunnel, replies go back to that peer,
+  and a peer that sends and receives nothing for `--udp-idle` seconds (default 60, at most 3600)
+  has its session closed. Datagrams that arrive while a peer's tunnel is opening are held (up to
+  32 KiB) and sent once it is open.
+- Sessions are ordinary sessions: RBAC, JIT approvals (an approval covers one peer), grants,
+  `max_session_secs` deadlines, the kill switch, recordings (printable payload bytes) and the
+  audit chain all apply. `session_connect` and `session_close` audit rows carry
+  `transport=udp`, and `session_close` adds `datagrams_in`, `datagrams_out` and `dropped`.
+  After `door sessions kill`, the peer's next datagram authorizes a new session, as a new TCP
+  connection would; revoke the caller's token or role to stop access.
+- Limits: a datagram carries at most **16384 bytes** of payload; larger ones are dropped
+  wherever they appear (at `door connect`, at the gateway, at the connector, or as a reply from
+  the target), and so are empty datagrams. One `door connect` serves at most **64 peers** at once.
+- A UDP-only target never gets a TCP tunnel (`ERR target 'x' is UDP only`), and a TCP target
+  never gets datagrams (`ERR target 'x' does not carry UDP`). Either mismatch fails the session.
+- The gateway dials direct UDP targets at an IPv4 address (or `localhost`), like direct TCP
+  targets; connectors resolve host names and can reach IPv6 targets.
+
+### Why one session per peer
+
+One session per local peer keeps every datagram attributable to exactly one audited session
+and lets the kill switch, deadlines and recordings work per peer, the same way they work per TCP
+connection. The cost is one tunnel connection per peer, which is fine for the clients UDP
+targets are for (a syslog daemon or an agent sends from one socket).
 
 ## Connectors and `via`
 
@@ -74,7 +132,8 @@ targets {
   switch apply exactly as for direct targets.
 - Each connector also enforces its **own allowlist** (`door connector run --allow
   10.20.0.0/24:5432,nas-1.internal:22`). An empty allowlist refuses everything, so a gateway
-  admin cannot use a connector to reach more than its operator allowed.
+  admin cannot use a connector to reach more than its operator allowed. Rules allow TCP; UDP
+  targets need rules prefixed with `udp:` (`--allow udp:10.20.0.50:514`).
 - Connectors declared in `door.dcf` follow the same sync rule as targets: removing one from the
   file deletes it on the next start. Its token is kept across restarts while it stays declared.
   Tokens are only ever issued with `door connector create <name>`.

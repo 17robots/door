@@ -1,0 +1,419 @@
+// Tests for UDP tunnels: datagram framing, the `door connect` peer table and its limits, the
+// protocol/transport rules, `udp:` connector allowlist rules, and a live in-process gateway
+// carrying datagrams to a UDP echo target (oversized frames, wrong transports, kill switch).
+
+use "core/bytes"
+use "core/sync/atomic"
+use "heap/mem"
+use "heap/strings"
+use "std/net"
+use "std/net/dns"
+use "std/net/socket"
+use "std/sync"
+use "std/testing"
+use "std/thread/posix"
+use "std/time"
+
+// Feeds `wire` to a fresh decoder `chunk` bytes at a time; returns the frames (as text) and
+// how many oversized frames were skipped.
+struct DecodedFrames {
+  frames: [8]str,
+  count: usize,
+  oversized: usize,
+}
+
+fn decode_all(arena: *mem.Arena, wire: []const u8, chunk: usize) DecodedFrames {
+  out := DecodedFrames{}
+  dec := mem.push<UdpFrameDecoder>(arena)
+  pos: usize = 0
+  for pos < wire.len {
+    end := pos + chunk
+    if end > wire.len { end = wire.len }
+    piece := wire[pos..end]
+    off: usize = 0
+    for off < piece.len {
+      st := udp_decode_step(dec, piece[off..])
+      testing.expect(st.consumed > 0 || off == piece.len, "a step always makes progress")
+      off += st.consumed
+      if st.oversized { out.oversized += 1 }
+      if st.frame && out.count < out.frames.len {
+        out.frames[out.count] = strings.clone(arena, dec.buf[..st.len])
+        out.count += 1
+      }
+    }
+    pos = end
+  }
+  return out
+}
+
+fn test_udp_framing() {
+  arena := mem.arena_alloc(0)
+  defer mem.arena_release(arena)
+  wire := mem.push_bytes(arena, 3 * (MaxUdpDatagram + 2) + 64)
+  n: usize = 0
+  n += udp_encode_frame(wire[n..], "hello")
+  testing.expect(n == 7 && wire[0] == 0 && wire[1] == 5, "a frame is a 2-byte big-endian length and the payload")
+  // A header declaring more than MaxUdpDatagram: its bytes are skipped, the stream stays in sync.
+  big := MaxUdpDatagram + 100
+  wire[n] = (big >> 8) & 255
+  wire[n + 1] = big & 255
+  for k in 0..big { wire[n + 2 + k] = 'Z' }
+  n += big + 2
+  n += udp_encode_frame(wire[n..], "")
+  max := mem.push_bytes(arena, MaxUdpDatagram)
+  for k in 0..max.len { max[k] = 'm' }
+  mlen := udp_encode_frame(wire[n..], max)
+  testing.expect(mlen == MaxUdpDatagram + 2, "a datagram of exactly MaxUdpDatagram bytes is framed")
+  n += mlen
+  n += udp_encode_frame(wire[n..], "bye")
+
+  sizes: [4]usize = [1, 3, 4096, 1 << 20]
+  for sz in sizes {
+    d := decode_all(arena, wire[..n], sz)
+    testing.expect(d.oversized == 1, "the oversized frame is skipped")
+    testing.expect(d.count == 4, strings.format(arena, "four frames at chunk size {}", sz))
+    testing.expect(bytes.equal(d.frames[0], "hello") && d.frames[1].len == 0, "payloads survive any split")
+    testing.expect(d.frames[2].len == MaxUdpDatagram && bytes.equal(d.frames[3], "bye"), "max-size frame and the one after it")
+  }
+
+  over := mem.push_bytes(arena, MaxUdpDatagram + 1)
+  dst := mem.push_bytes(arena, MaxUdpDatagram + 8)
+  testing.expect(udp_encode_frame(dst, over) == 0, "encoding refuses a datagram over MaxUdpDatagram")
+  small: [4]u8
+  testing.expect(udp_encode_frame(small[..], "hello") == 0, "encoding refuses a too-small buffer")
+}
+
+fn test_udp_protocol_rules() {
+  testing.expect(protocol_allows_udp("udp") && !protocol_allows_tcp("udp"), "udp: datagrams only")
+  testing.expect(protocol_allows_udp("tcp+udp") && protocol_allows_tcp("tcp+udp"), "tcp+udp: both")
+  testing.expect(protocol_allows_udp(" UDP ") && !protocol_allows_tcp("Udp"), "protocol names ignore case and spaces")
+  testing.expect(!protocol_allows_udp("tcp") && !protocol_allows_udp("ssh") && !protocol_allows_udp(""), "other protocols are TCP only")
+  testing.expect(protocol_allows_tcp("postgres") && protocol_allows_tcp(""), "every non-udp protocol carries TCP")
+}
+
+fn peer_addr(port: u16) socket.Address {
+  a := socket.Address{}
+  sa := socket.ipv4(127, 0, 0, 1, port)
+  for k in 0..sa.bytes.len { a.bytes[k] = sa.bytes[k] }
+  a.length = sa.bytes.len
+  return a
+}
+
+fn test_udp_peer_table_and_limits() {
+  arena := mem.arena_alloc(0)
+  defer mem.arena_release(arena)
+  t := mem.push<UdpPeerTable>(arena)
+  udp_peer_table_init(t, -1, 2, 0)
+  testing.expect(t.idle_ns == DefaultUdpIdleSecs * time.Second, "idle timeout defaults")
+  testing.expect(t.max_peers == 2, "a lower peer cap is kept")
+
+  a := peer_addr(40001)
+  b := peer_addr(40002)
+  c := peer_addr(40003)
+  now: i64 = 1000 * time.Second
+  testing.expect(udp_peer_find(t, &a) < 0, "no peer yet")
+  ia := udp_peer_claim(t, &a, now)
+  ib := udp_peer_claim(t, &b, now)
+  testing.expect(ia >= 0 && ib >= 0 && ia != ib, "two peers get two slots")
+  testing.expect(udp_peer_find(t, &a) == ia && udp_peer_find(t, &b) == ib, "peers are found by source address and port")
+  testing.expect(udp_peer_claim(t, &c, now) < 0, "a third peer is refused at the cap")
+  testing.expect(udp_peers_live(t) == 2, "two live peers")
+
+  // While a peer's tunnel opens, its datagrams are held up to UdpPendingBytes, then dropped.
+  d := mem.push_bytes(arena, 1000)
+  queued: usize = 0
+  for _ in 0..100 {
+    if udp_peer_offer(t, ia, d, now) == UdpOfferQueued { queued += 1 }
+  }
+  testing.expect(queued == UdpPendingBytes / 1002, strings.format(arena, "held {} datagrams while opening", queued))
+  testing.expect(udp_peer_offer(t, ia, d, now) == UdpOfferDropped, "past the pending limit datagrams are dropped")
+  over := mem.push_bytes(arena, MaxUdpDatagram + 1)
+  testing.expect(udp_peer_offer(t, ib, over, now) == UdpOfferDropped, "an oversized datagram is dropped")
+  testing.expect(udp_peer_offer(t, ib, "", now) == UdpOfferDropped, "an empty datagram is dropped")
+  testing.expect(t.peers[#cast(usize, ib)].pending_len == 0, "dropped datagrams are not held")
+
+  // A failed authorization frees the slot for the next peer.
+  udp_peer_abandon(t, ib)
+  testing.expect(udp_peer_find(t, &b) < 0, "abandoned peer is gone")
+  ic := udp_peer_claim(t, &c, now)
+  testing.expect(ic >= 0, "a freed slot is reused")
+
+  // Idle expiry closes only open peers that were quiet for longer than the timeout.
+  sync.lock(&t.lock)
+  t.peers[#cast(usize, ia)].state = UdpPeerReady
+  t.peers[#cast(usize, ic)].state = UdpPeerReady
+  t.peers[#cast(usize, ic)].last_active = now + 30 * time.Second
+  sync.unlock(&t.lock)
+  testing.expect(udp_peer_expire(t, now + t.idle_ns) == 0, "not idle yet at exactly the timeout")
+  testing.expect(udp_peer_expire(t, now + t.idle_ns + 1) == 1, "the quiet peer expires")
+  testing.expect(t.peers[#cast(usize, ia)].state == UdpPeerClosing && t.peers[#cast(usize, ic)].state == UdpPeerReady, "only the quiet peer is closing")
+  testing.expect(udp_peer_offer(t, ia, "late", now) == UdpOfferDropped, "a closing peer drops datagrams")
+  udp_peer_release(t, #cast(usize, ia))
+  testing.expect(udp_peers_finished(t) == 1 && udp_peers_live(t) == 1, "a released peer counts as finished")
+
+  t2 := mem.push<UdpPeerTable>(arena)
+  udp_peer_table_init(t2, -1, 1000, 1000000)
+  testing.expect(t2.max_peers == MaxUdpPeers && t2.idle_ns == MaxUdpIdleSecs * time.Second, "peer cap and idle timeout are clamped")
+}
+
+fn test_allowlist_udp_rules() {
+  arena := mem.arena_alloc(0)
+  defer mem.arena_release(arena)
+  ip_10_1_2_3: u32 = (10 << 24) | (1 << 16) | (2 << 8) | 3
+  ip_10_0_0_5: u32 = (10 << 24) | 5
+  one: [1]u32 = [ip_10_1_2_3]
+  five: [1]u32 = [ip_10_0_0_5]
+  no6: []dns.Ipv6
+  al := parse_allowlist(arena, "udp:10.0.0.0/8:514, 10.0.0.5:22, tcp:10.0.0.5:53, UDP:[2001:db8::/32]:53")
+  testing.expect(al.error.len == 0 && al.rules.len == 4, al.error)
+  testing.expect(allow_decide_proto(&al, "10.1.2.3", 514, one[..], no6, true).ok, "a udp: rule allows UDP")
+  testing.expect(!allow_decide_proto(&al, "10.1.2.3", 514, one[..], no6, false).ok, "a udp: rule never allows TCP")
+  testing.expect(!allow_decide(&al, "10.1.2.3", 514, one[..]).ok, "the TCP check ignores udp: rules")
+  testing.expect(allow_decide(&al, "10.0.0.5", 22, five[..]).ok, "an unprefixed rule allows TCP")
+  udp22 := allow_decide_proto(&al, "10.0.0.5", 22, five[..], no6, true)
+  testing.expect(!udp22.ok && bytes.contains(udp22.reason, "udp"), "an unprefixed (TCP) rule never allows UDP")
+  testing.expect(!allow_decide_proto(&al, "10.0.0.5", 53, five[..], no6, true).ok, "a tcp: rule never allows UDP")
+  v6: [1]dns.Ipv6 = [dns.Ipv6{}]
+  v6[0].bytes[0] = 0x20
+  v6[0].bytes[1] = 0x01
+  v6[0].bytes[2] = 0x0d
+  v6[0].bytes[3] = 0xb8
+  none: []u32
+  testing.expect(allow_decide_proto(&al, "x", 53, none, v6[..], true).is_v6, "udp: works with IPv6 rules")
+  bad := parse_allowlist(arena, "udp:")
+  testing.expect(bad.error.len > 0, "a bare udp: prefix is an error")
+  bad2 := parse_allowlist(arena, "udp:10.0.0.1")
+  testing.expect(bad2.error.len > 0, "udp: still needs address:port")
+}
+
+// --- Live gateway ---
+
+struct UdpEchoSrv {
+  lock: sync.Mutex,
+  fd: isize,
+  stop: atomic.AtomicU32,
+}
+
+fn udp_echo_loop(e: *UdpEchoSrv) isize {
+  sync.lock(&e.lock)
+  sync.unlock(&e.lock)
+  buf: [2048]u8
+  big: [17000]u8
+  for k in 0..big.len { big[k] = 'B' }
+  for atomic.load_u32(&e.stop, atomic.SeqCst) == 0 {
+    ev: i16 = socket.wait(e.fd, socket.PollReadable, 20 * time.Millisecond) catch -1
+    if ev < 0 { break }
+    if ev == 0 { continue }
+    from: [128]u8
+    alen: u32 = 0
+    n := socket.receive_from(e.fd, buf[..], 0, from[..], &alen) catch 0
+    if n == 0 { continue }
+    reply: [2100]u8
+    if bytes.equal(buf[..n], "big") {
+      // A reply over MaxUdpDatagram: the gateway must drop it.
+      _ = socket.send_to(e.fd, big[..], 0, from[..alen]) catch 0
+      continue
+    }
+    pre := "UDP-ECHO:"
+    for k in 0..pre.len { reply[k] = pre[k] }
+    for k in 0..n { reply[pre.len + k] = buf[k] }
+    _ = socket.send_to(e.fd, reply[..pre.len + n], 0, from[..alen]) catch 0
+  }
+  sync.lock(&e.lock)
+  sync.unlock(&e.lock)
+  return 0
+}
+
+fn udp_handshake(arena: *mem.Arena, port: u16, sid: str, grant: str, transport: str) net.Connection {
+  addr := socket.ipv4(127, 0, 0, 1, port)
+  c := net.connect_tcp_ipv4(&addr) catch {
+    testing.expect(false, "connect tunnel failed")
+    return net.Connection{}
+  }
+  line := strings.format(arena, "DOOR-V1 {} {} {}\n", sid, grant, transport)
+  if transport.len == 0 { line = strings.format(arena, "DOOR-V1 {} {}\n", sid, grant) }
+  _ = net.connection_write(&c, line) catch {}
+  return c
+}
+
+fn send_frame(c: *net.Connection, payload: str) {
+  buf: [2100]u8
+  n := udp_encode_frame(buf[..], payload)
+  _ = net.connection_write(c, buf[..n]) catch {}
+}
+
+fn read_exact(c: *net.Connection, dst: []u8) bool {
+  got: usize = 0
+  for got < dst.len {
+    n := net.connection_read(c, dst[got..]) catch 0
+    if n == 0 { return false }
+    got += n
+  }
+  return true
+}
+
+// The next frame's payload from the gateway ("" on EOF, with `ok` false).
+fn recv_frame(arena: *mem.Arena, c: *net.Connection, ok: *bool) str {
+  hdr: [2]u8
+  ok.* = false
+  if !read_exact(c, hdr[..]) { return "" }
+  n := (#cast(usize, hdr[0]) << 8) | #cast(usize, hdr[1])
+  body := mem.push_bytes(arena, n)
+  if !read_exact(c, body) { return "" }
+  ok.* = true
+  return body
+}
+
+fn add_udp_session(arena: *mem.Arena, store: *DoorStore, sid: str, grant: str, target: str, addr: str, protocol: str) {
+  now := now_unix_secs()
+  _ = create_session(store, &SessionRecord{ id: sid, subject: "alice", target_name: target, target_address: addr, protocol: protocol, grant_hash: sha256_hex(arena, grant), status: "authorized", expires_at: now + 600, created_at: now }) catch {}
+}
+
+fn audit_has(arena: *mem.Arena, store: *DoorStore, slock: *sync.Mutex, needle: str) bool {
+  sync.lock(slock)
+  empty_a: []AuditRecord
+  rows := list_door_audit(arena, store, 200) catch empty_a
+  sync.unlock(slock)
+  for r in rows {
+    if bytes.contains(r.detail, needle) { return true }
+  }
+  return false
+}
+
+fn test_live_udp_tunnel_direct_target() {
+  arena := mem.arena_alloc(0)
+  defer mem.arena_release(arena)
+
+  efd := socket.open(socket.AddressFamilyIpv4, socket.SocketDatagram, 0) catch -1
+  testing.expect(efd >= 0, "udp socket")
+  eaddr := socket.ipv4(127, 0, 0, 1, 19475)
+  socket.bind_ipv4(efd, &eaddr) catch { testing.expect(false, "udp echo bind failed") }
+  // The echo server sends a reply over MaxUdpDatagram (macOS needs a bigger send buffer).
+  udp_raise_send_buffer(efd)
+  defer socket.close(efd)
+  es := UdpEchoSrv{ lock: sync.mutex(), fd: efd }
+  sync.lock(&es.lock)
+  no_t: *posix.Thread = nil
+  eth := posix.spawn<UdpEchoSrv>(arena, 256 * mem.KiB, udp_echo_loop, &es) catch no_t
+  sync.unlock(&es.lock)
+  testing.expect(eth != nil, "echo thread spawned")
+
+  store := open_mem_store(arena)
+  defer close_door_store(&store)
+  slock := sync.mutex()
+  _ = upsert_target(&store, &TargetRecord{ name: "syslog", protocol: "udp", address: "127.0.0.1:19475", max_session_secs: 600, record_session: true, allowed_roles: "admin" }) catch {}
+  _ = upsert_target(&store, &TargetRecord{ name: "ssh", protocol: "ssh", address: "127.0.0.1:19475", max_session_secs: 600, allowed_roles: "admin" }) catch {}
+  add_udp_session(arena, &store, "sess_u1", "gu1", "syslog", "127.0.0.1:19475", "udp")
+  add_udp_session(arena, &store, "sess_u2", "gu2", "syslog", "127.0.0.1:19475", "udp")
+  add_udp_session(arena, &store, "sess_u3", "gu3", "ssh", "127.0.0.1:19475", "ssh")
+
+  ts := start_tunnel_server(arena, &store, &slock, "127.0.0.1", 19476) catch {
+    testing.expect(false, "start_tunnel_server failed")
+    return
+  }
+  defer stop_tunnel_server(ts)
+
+  // A UDP-only target never gets a TCP stream; a TCP target never gets datagrams.
+  ct := udp_handshake(arena, 19476, "sess_u2", "gu2", "")
+  testing.expect(bytes.contains(read_reply(arena, &ct), "UDP only"), "a TCP tunnel to a udp target is refused")
+  net.connection_close(&ct)
+  cu := udp_handshake(arena, 19476, "sess_u3", "gu3", "udp")
+  testing.expect(bytes.contains(read_reply(arena, &cu), "does not carry UDP"), "a UDP tunnel to a TCP target is refused")
+  net.connection_close(&cu)
+  cx := udp_handshake(arena, 19476, "sess_u1", "gu1", "sctp")
+  testing.expect(bytes.contains(read_reply(arena, &cx), "unknown transport"), "an unknown transport is refused")
+  net.connection_close(&cx)
+
+  c := udp_handshake(arena, 19476, "sess_u1", "gu1", "udp")
+  testing.expect(bytes.equal(read_reply(arena, &c), "OK"), "the UDP tunnel opens")
+  ok := false
+  send_frame(&c, "one")
+  testing.expect(bytes.equal(recv_frame(arena, &c, &ok), "UDP-ECHO:one"), "a datagram goes to the target and its reply comes back")
+  // An oversized frame from the client is skipped; the frame after it still works.
+  hdr: [2]u8 = [0x50, 0x00]
+  _ = net.connection_write(&c, hdr[..]) catch {}
+  junk := mem.push_bytes(arena, 0x5000)
+  _ = net.connection_write(&c, junk) catch {}
+  send_frame(&c, "two")
+  testing.expect(bytes.equal(recv_frame(arena, &c, &ok), "UDP-ECHO:two"), "framing stays in sync after an oversized frame")
+  // An oversized reply from the target is dropped too.
+  send_frame(&c, "big")
+  send_frame(&c, "three")
+  testing.expect(bytes.equal(recv_frame(arena, &c, &ok), "UDP-ECHO:three"), "an oversized reply is dropped")
+
+  testing.expect(tunnel_kill_session(ts, "sess_u1"), "the kill switch finds the UDP tunnel")
+  _ = recv_frame(arena, &c, &ok)
+  testing.expect(!ok, "the killed UDP tunnel is closed")
+  net.connection_close(&c)
+  testing.expect(wait_status(arena, &store, &slock, "sess_u1", "closed"), "UDP session recorded as closed")
+  testing.expect(wait_status(arena, &store, &slock, "sess_u2", "failed"), "the wrong-transport session is failed")
+  testing.expect(audit_has(arena, &store, &slock, "sid=sess_u1 transport=udp"), "session_connect records the transport")
+  testing.expect(audit_has(arena, &store, &slock, "transport=udp datagrams_in=4 datagrams_out=3 dropped=2"), audit_dump(arena, &store, &slock))
+  sync.lock(&slock)
+  empty_s := SessionRecord{}
+  s1 := get_session(arena, &store, "sess_u1") catch empty_s
+  sync.unlock(&slock)
+  testing.expect(s1.bytes_in == 14 && s1.bytes_out == 38, strings.format(arena, "payload bytes metered (in={} out={})", s1.bytes_in, s1.bytes_out))
+
+  // `door connect` side: a local peer's first datagram opens its own session, the reply
+  // goes back to that peer, and idle expiry closes the session.
+  add_udp_session(arena, &store, "sess_u4", "gu4", "syslog", "127.0.0.1:19475", "udp")
+  lfd := udp_local_bind(19477) catch -1
+  testing.expect(lfd >= 0, "local udp bind")
+  defer socket.close(lfd)
+  pfd := udp_local_bind(19478) catch -1
+  testing.expect(pfd >= 0, "peer udp bind")
+  defer socket.close(pfd)
+  t := mem.push<UdpPeerTable>(arena)
+  udp_peer_table_init(t, lfd, MaxUdpPeers, 1)
+  laddr := socket.ipv4(127, 0, 0, 1, 19477)
+  _ = socket.send_to(pfd, "four", 0, laddr.bytes[..]) catch 0
+  rb: [64]u8
+  from := socket.Address{}
+  r := udp_local_recv(lfd, rb[..], &from, 2 * time.Second)
+  testing.expect(r.ok && r.count == 4, "the local socket receives the peer's datagram")
+  testing.expect(socket.address_ip(&from).port == 19478, "the peer is identified by its source port")
+  idx := udp_peer_claim(t, &from, time.monotonic())
+  testing.expect(idx >= 0, "peer claimed")
+  testing.expect(udp_peer_spawn(t, idx, "127.0.0.1:19476", "sess_u4", "gu4", nil), "peer tunnel started")
+  testing.expect(udp_peer_offer(t, idx, rb[..r.count], time.monotonic()) != UdpOfferDropped, "first datagram held or sent")
+  ev: i16 = socket.wait(pfd, socket.PollReadable, 5 * time.Second) catch -1
+  testing.expect(ev > 0, "a reply reaches the peer")
+  pb: [64]u8
+  pn := socket.receive(pfd, pb[..], 0) catch 0
+  testing.expect(bytes.equal(pb[..pn], "UDP-ECHO:four"), strings.format(arena, "the peer got its reply ({})", pb[..pn]))
+  testing.expect(udp_peer_offer(t, idx, "five", time.monotonic()) == UdpOfferSent, "later datagrams go straight onto the open tunnel")
+  ev2: i16 = socket.wait(pfd, socket.PollReadable, 5 * time.Second) catch -1
+  pn2 := socket.receive(pfd, pb[..], 0) catch 0
+  testing.expect(ev2 > 0 && bytes.equal(pb[..pn2], "UDP-ECHO:five"), "second reply")
+  expired: usize = 0
+  for _ in 0..100 {
+    expired += udp_peer_expire(t, time.monotonic())
+    if udp_peers_finished(t) == 1 { break }
+    time.sleep(50 * time.Millisecond)
+  }
+  testing.expect(expired == 1 && udp_peers_finished(t) == 1 && udp_peers_live(t) == 0, "the idle peer's tunnel is closed")
+  testing.expect(wait_status(arena, &store, &slock, "sess_u4", "closed"), "the idle peer's session is closed")
+
+  atomic.store_u32(&es.stop, 1, atomic.SeqCst)
+  if eth != nil {
+    _ = posix.join(eth) catch {}
+    sync.lock(&es.lock)
+    sync.unlock(&es.lock)
+  }
+}
+
+fn audit_dump(arena: *mem.Arena, store: *DoorStore, slock: *sync.Mutex) str {
+  sync.lock(slock)
+  empty_a: []AuditRecord
+  rows := list_door_audit(arena, store, 200) catch empty_a
+  sync.unlock(slock)
+  b := strings.Builder{}
+  for r in rows {
+    strings.append(arena, &b, r.action)
+    strings.append(arena, &b, " ")
+    strings.append(arena, &b, r.detail)
+    strings.append(arena, &b, "\n")
+  }
+  return strings.bytes(&b)
+}

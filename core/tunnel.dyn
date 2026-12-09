@@ -5,6 +5,8 @@
 //   Gateway -> Client:  "OK\n"  (or "ERR <reason>\n")
 //   Followed by raw full-duplex TCP stream (SSH, PostgreSQL, Redis, HTTP, RDP, etc.)
 //   with live kill-switch revocation, byte metering, and bounded transcript recording.
+//   A UDP session adds a transport field ("DOOR-V1 <session_id> <grant_token> udp") and
+//   then carries length-prefixed datagrams instead (see udp.dyn).
 //
 // The upstream is either a direct dial of the target address, or (for a target with `via`)
 // a data connection from a connector inside the target's network (see connector.dyn). Both
@@ -314,7 +316,16 @@ fn tunnel_handle_conn(ctx: *TunnelConnCtx) isize {
     return 0
   }
   sid := rest[..sp]
-  grant := trim_ascii(rest[sp + 1..])
+  tail := trim_ascii(rest[sp + 1..])
+  sp2 := find_byte(tail, ' ')
+  grant := tail[..sp2]
+  transport: str = "tcp"
+  if sp2 < tail.len { transport = trim_ascii(tail[sp2 + 1..]) }
+  if !bytes.equal(transport, "tcp") && !bytes.equal(transport, "udp") {
+    stream_write_all(client, "ERR unknown transport (tcp or udp)\n") catch {}
+    return 0
+  }
+  use_udp := bytes.equal(transport, "udp")
   ghash := sha256_hex(arena, grant)
 
   // 2. Verify session grant, status, and expiration under store_lock
@@ -346,6 +357,20 @@ fn tunnel_handle_conn(ctx: *TunnelConnCtx) isize {
     stream_write_all(client, "ERR target no longer exists\n") catch {}
     return 0
   }
+  // A UDP-only target never gets a TCP stream, and a TCP target never gets datagrams.
+  wrong_transport: str = ""
+  if use_udp && !protocol_allows_udp(tgt.protocol) {
+    wrong_transport = strings.format(arena, "ERR target '{}' does not carry UDP (protocol {})\n", tgt.name, tgt.protocol)
+  } else if !use_udp && !protocol_allows_tcp(tgt.protocol) {
+    wrong_transport = strings.format(arena, "ERR target '{}' is UDP only (protocol udp); use a door that speaks UDP tunnels\n", tgt.name)
+  }
+  if wrong_transport.len > 0 {
+    update_session_state(ts.store, sid, "failed", 0, 0, "", now_unix_secs()) catch {}
+    record_door_audit(ts.store, sess.subject, "session_connect", sess.target_name, "denied", strings.format(arena, "sid={} transport={} protocol={}", sid, transport, tgt.protocol)) catch {}
+    sync.unlock(ts.store_lock)
+    stream_write_all(client, wrong_transport) catch {}
+    return 0
+  }
   record_on := tgt.record_session
   via := tgt.via
   sync.unlock(ts.store_lock)
@@ -357,12 +382,17 @@ fn tunnel_handle_conn(ctx: *TunnelConnCtx) isize {
   up_pending: isize = -1
   via_name: str = ""
   upstream := &direct
+  // UDP to a direct target: a UDP socket connected to the target address.
+  udp_fd: isize = -1
   defer {
     if direct_open { stream_close(&direct) }
+    if udp_fd >= 0 { socket.close(udp_fd) }
     connector_open_done(ts.hub, up_pending)
   }
   if via.len > 0 {
-    cu := connector_open(ts.hub, arena, sess.subject, sess.target_name, sid, via, sess.target_address)
+    open_addr := sess.target_address
+    if use_udp { open_addr = strings.format(arena, "udp:{}", sess.target_address) }
+    cu := connector_open(ts.hub, arena, sess.subject, sess.target_name, sid, via, open_addr)
     if !cu.ok {
       sync.lock(ts.store_lock)
       update_session_state(ts.store, sid, "failed", 0, 0, "", now_unix_secs()) catch {}
@@ -373,6 +403,15 @@ fn tunnel_handle_conn(ctx: *TunnelConnCtx) isize {
     upstream = cu.stream
     up_pending = cu.pending
     via_name = cu.connector
+  } else if use_udp {
+    udp_fd = udp_connect_v4(sess.target_address) catch {
+      sync.lock(ts.store_lock)
+      update_session_state(ts.store, sid, "failed", 0, 0, "", now_unix_secs()) catch {}
+      sync.unlock(ts.store_lock)
+      stream_write_all(client, "ERR backend target unreachable\n") catch {}
+      break -1
+    }
+    if udp_fd < 0 { return 0 }
   } else {
     dconn := connect_host_port_v4(arena, sess.target_address) catch {
       sync.lock(ts.store_lock)
@@ -387,7 +426,9 @@ fn tunnel_handle_conn(ctx: *TunnelConnCtx) isize {
 
   // 3b. Register with the kill switch / deadline reaper BEFORE consuming the grant.
   // Never stream an unregistered tunnel.
-  slot := tunnel_register_active(ts, sid, stream_fd(client), stream_fd(upstream), sess.expires_at, via_name)
+  up_fd := stream_fd(upstream)
+  if udp_fd >= 0 { up_fd = #cast(socket.Descriptor, udp_fd) }
+  slot := tunnel_register_active(ts, sid, stream_fd(client), up_fd, sess.expires_at, via_name)
   if slot < 0 {
     stream_write_all(client, "ERR gateway at capacity\n") catch {}
     return 0
@@ -409,6 +450,7 @@ fn tunnel_handle_conn(ctx: *TunnelConnCtx) isize {
       detail = strings.format(arena, "sid={} via={}", sid, via_name)
       set_session_connector(ts.store, sid, via_name) catch {}
     }
+    if use_udp { detail = strings.format(arena, "{} transport=udp", detail) }
     record_door_audit(ts.store, sess.subject, "session_connect", sess.target_name, "ok", detail) catch {}
   }
   sync.unlock(ts.store_lock)
@@ -418,6 +460,19 @@ fn tunnel_handle_conn(ctx: *TunnelConnCtx) isize {
   }
 
   stream_write_all(client, "OK\n") catch { return 0 }
+
+  if use_udp {
+    // 4u. Datagrams both ways until either side ends or the session is cut.
+    up_stream: *DoorStream = nil
+    if via_name.len > 0 { up_stream = upstream }
+    rr := udp_relay(arena, client, up_stream, udp_fd, record_on)
+    urec: str = ""
+    if record_on && (rr.rec_in.len > 0 || rr.rec_out.len > 0) {
+      urec = strings.format(arena, "--- CLIENT -> TARGET (udp) ---\n{}\n--- TARGET -> CLIENT (udp) ---\n{}", rr.rec_in, rr.rec_out)
+    }
+    tunnel_finish(arena, ts, sid, &sess, rr.bytes_in, rr.bytes_out, urec, strings.format(arena, " transport=udp datagrams_in={} datagrams_out={} dropped={}", rr.datagrams_in, rr.datagrams_out, rr.dropped))
+    return 0
+  }
 
   // 4. Full-duplex audited TCP streaming with bounded transcript capture
   rec_in := mem.push_bytes(arena, 8192)
@@ -443,7 +498,15 @@ fn tunnel_handle_conn(ctx: *TunnelConnCtx) isize {
     rec_str = strings.format(arena, "--- CLIENT -> TARGET ---\n{}\n--- TARGET -> CLIENT ---\n{}", p_in.rec_buf[..p_in.rec_len], p_out.rec_buf[..p_out.rec_len])
   }
 
+  tunnel_finish(arena, ts, sid, &sess, p_in.bytes_moved, p_out.bytes_moved, rec_str, "")
+  return 0
+}
+
+// Records the end of a tunnel: final status (closed / terminated / expired), byte counts,
+// the transcript, and the session_close audit record (`extra` is appended to its detail).
+fn tunnel_finish(arena: *mem.Arena, ts: *TunnelServer, sid: str, sess: *const SessionRecord, bytes_in: i64, bytes_out: i64, rec_str: str, extra: str) {
   sync.lock(ts.store_lock)
+  empty_s := SessionRecord{}
   cur_s := get_session(arena, ts.store, sid) catch empty_s
   final_st: str = "closed"
   if bytes.equal(cur_s.status, "terminated") {
@@ -451,10 +514,9 @@ fn tunnel_handle_conn(ctx: *TunnelConnCtx) isize {
   } else if now_unix_secs() >= sess.expires_at {
     final_st = "expired"
   }
-  _ = update_session_state(ts.store, sid, final_st, p_in.bytes_moved, p_out.bytes_moved, rec_str, now_unix_secs()) catch {}
-  _ = record_door_audit(ts.store, sess.subject, "session_close", sess.target_name, "ok", strings.format(arena, "sid={} in={} out={} status={}", sid, p_in.bytes_moved, p_out.bytes_moved, final_st)) catch {}
+  _ = update_session_state(ts.store, sid, final_st, bytes_in, bytes_out, rec_str, now_unix_secs()) catch {}
+  _ = record_door_audit(ts.store, sess.subject, "session_close", sess.target_name, "ok", strings.format(arena, "sid={} in={} out={} status={}{}", sid, bytes_in, bytes_out, final_st, extra)) catch {}
   sync.unlock(ts.store_lock)
-  return 0
 }
 
 fn tunnel_accept_loop(ts: *TunnelServer) isize {
@@ -604,24 +666,40 @@ fn local_tunnel_serve(
   gw := DoorStream{}
   stream_init_plain(&gw, gconn)
   defer stream_close(&gw)
-  if tls_opts != nil {
-    terr := tls_stream_connect(arena, &gw, tls_opts, host_of(tunnel_addr), 15 * time.Second)
-    if terr.len > 0 {
-      console.eprintln("door tunnel: {}", terr)
-      fail .PermissionDenied
-    }
-  }
-
-  hs := strings.format(arena, "DOOR-V1 {} {}\n", session_id, grant_token)
-  try stream_write_all(&gw, hs)
-  rbuf: [256]u8
-  lr := stream_read_line(&gw, rbuf[..], 60 * time.Second)
-  resp := trim_ascii(lr.line)
-  if !lr.ok || !bytes.equal(resp, "OK") {
-    console.eprintln("door tunnel rejected by gateway (session={}): {}", session_id, resp)
+  herr := tunnel_client_handshake(arena, &gw, tunnel_addr, session_id, grant_token, tls_opts, "")
+  if herr.len > 0 {
+    console.eprintln("door tunnel: {}", herr)
     fail .PermissionDenied
   }
   splice_streams(arena, local, &gw)
+}
+
+// Client side of the tunnel handshake on `gw` (already connected to `tunnel_addr`): TLS per
+// `tls_opts`, then "DOOR-V1 <sid> <grant>[ <transport>]" and the gateway's "OK". "" on
+// success, else what went wrong (including the gateway's ERR line).
+pub fn tunnel_client_handshake(
+  arena: *mem.Arena,
+  gw: *DoorStream,
+  tunnel_addr: str,
+  session_id: str,
+  grant_token: str,
+  tls_opts: *const ClientTlsOpts,
+  transport: str,
+) str {
+  if tls_opts != nil {
+    terr := tls_stream_connect(arena, gw, tls_opts, host_of(tunnel_addr), 15 * time.Second)
+    if terr.len > 0 { return terr }
+  }
+  hs := strings.format(arena, "DOOR-V1 {} {}\n", session_id, grant_token)
+  if transport.len > 0 { hs = strings.format(arena, "DOOR-V1 {} {} {}\n", session_id, grant_token, transport) }
+  stream_write_all(gw, hs) catch { return "gateway closed the tunnel connection" }
+  rbuf: [256]u8
+  lr := stream_read_line(gw, rbuf[..], 60 * time.Second)
+  resp := trim_ascii(lr.line)
+  if !lr.ok || !bytes.equal(resp, "OK") {
+    return strings.format(arena, "rejected by gateway (session={}): {}", session_id, resp)
+  }
+  return ""
 }
 
 pub fn run_local_tunnel_once(

@@ -1,0 +1,5 @@
+#target(kernel: linux)
+// UDP send buffer on Linux: the default (net.core.wmem_default, about 208 KiB) already fits
+// a datagram of MaxUdpDatagram bytes, so there is nothing to do.
+
+pub fn udp_raise_send_buffer(_fd: isize) {}

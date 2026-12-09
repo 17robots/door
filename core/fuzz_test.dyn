@@ -1,8 +1,10 @@
 // Mutation fuzz targets for door's untrusted-input parsers (DCF config, dial access certs, RBAC CSV,
-// connector allowlists (IPv4 and IPv6), target addresses, TLS pins and `via` lists).
+// connector allowlists (IPv4, IPv6 and udp: rules), target addresses, TLS pins, `via` lists and
+// UDP datagram frames).
 
 use "heap/mem"
 use "std/net/dns"
+use "std/testing"
 
 fn fuzz_door_parsers(data: []const u8) {
   arena := mem.arena_alloc(0)
@@ -23,4 +25,16 @@ fn fuzz_door_parsers(data: []const u8) {
   opts := ClientTlsOpts{}
   _ = parse_tls_pin(&opts, data)
   _ = split_via(arena, data)
+  _ = allow_decide_proto(&al, data, 514, ips[..], ip6[..], true)
+  _ = protocol_allows_udp(data)
+  dec := mem.push<UdpFrameDecoder>(arena)
+  off: usize = 0
+  for off < data.len {
+    st := udp_decode_step(dec, data[off..])
+    if st.consumed == 0 { break }
+    off += st.consumed
+    testing.expect(!st.frame || st.len <= MaxUdpDatagram, "decoded frame over the datagram limit")
+  }
+  frame := mem.push_bytes(arena, data.len + 2)
+  _ = udp_encode_frame(frame, data)
 }

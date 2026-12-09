@@ -27,7 +27,10 @@ edge is the connector's outbound TLS to the gateway.
    the `via` list (round-robin) and sends it an `OPEN` request with a one-time nonce.
 3. The connector checks the target against **its own allowlist**, dials it, and opens a second
    outbound TLS connection to the gateway for the session's data (`DOOR-CONN-DATA <session>
-   <nonce>`). The gateway splices it to the user's tunnel.
+   <nonce>`). The gateway splices it to the user's tunnel. For a UDP target the `OPEN` asks for
+   `udp:<host:port>`: the connector checks it against its `udp:` rules, opens a UDP socket
+   connected to the target, and carries the datagrams over the data connection as
+   length-prefixed frames (2-byte big-endian length, then the payload).
 4. If that connector refuses, cannot reach the target, or does not answer within 10 seconds,
    the gateway tries the next connector in the `via` list.
 
@@ -177,7 +180,7 @@ The token file must be owned by `door-connector` with mode `0600`.
 | :--- | :--- |
 | Inbound from the internet | **deny all** (no port is needed for door) |
 | Outbound from the connector host | allow `tcp` to the gateway's connector port (`9203`, or `443` if the gateway runs `--connector-port 443`) and DNS |
-| Connector host → targets | allow only the ports in its `--allow` list |
+| Connector host → targets | allow only the ports in its `--allow` list (`udp` for its `udp:` rules) |
 
 If your egress policy only allows `443`, run the gateway with `--connector-port 443` (binding a
 port below 1024 needs root or `CAP_NET_BIND_SERVICE`) and the connector with
@@ -209,8 +212,14 @@ The tunnel to the gateway's port `9202` uses the same TLS checks as the API.
 | `db.internal:5432` | that host name (case-insensitive), at whatever it resolves to |
 | `[2001:db8::/32]:22` | port 22 on any IPv6 address in `2001:db8::/32` |
 | `[fd00::5]:5432` | one IPv6 address (a `/128`), one port |
+| `udp:10.20.0.0/24:514` | **UDP** to port 514 in that network (any entry form above, prefixed `udp:`) |
+| `tcp:10.20.0.5:53` | TCP, written explicitly (the same as no prefix) |
 
 - **An empty list refuses everything**, and the connector says so when it starts.
+- **Rules are per protocol.** An entry without a prefix (or with `tcp:`) allows TCP only; an
+  entry with `udp:` allows UDP only. A TCP rule never lets a UDP session through, nor the
+  reverse: a UDP target needs its own `udp:` rule (refusal reason: `not in connector allowlist
+  (udp)`).
 - Addresses are resolved once on the connector, checked, and the checked address is dialed, so a
   name cannot resolve to an allowed address for the check and another for the connection.
 - A host-name rule matches the name the gateway asked for. A CIDR or IP rule matches the
@@ -277,6 +286,8 @@ The audit log records `connector_create`, `connector_revoke`, `connector_connect
 
 - The gateway accepts up to 64 connector links and 256 opens in flight at once.
 - An open waits up to 10 seconds for a connector before trying the next one.
+- UDP sessions carry datagrams of at most 16384 bytes; the connector drops larger ones in either
+  direction. Connectors older than UDP support refuse UDP opens (`malformed target address`).
 - `--bind` takes `127.0.0.1` (default) or `0.0.0.0`; all three ports use the same address.
 - macOS builds of door cannot serve TLS, and on macOS `--pin` / `DOOR_PIN` is not supported
   (use `--ca`). Run gateways on Linux.

@@ -246,7 +246,7 @@ fn home(o: *Out, site: *const Site) {
   raw(o, "</div>\n</div>\n</section>\n")
 
   raw(o, "<section class=\"band band-build\">\n<div class=\"band-inner\">\n<h2 class=\"band-title\">Built for Homelabs &amp; Production Edges</h2>\n<p class=\"band-sub\">One 293 KB pure-Dyn binary replacing HashiCorp Boundary, Teleport, and static SSH bastions.</p>\n<div class=\"domain-grid\">\n")
-  feature_card(o, "docs/targets-and-rbac.html", "Declarative Targets & RBAC", "Define SSH, Postgres, HTTP & TCP targets in `door.dcf` with role scoping, revocable tokens, and Dial Ed25519 cert verification.", "Targets & RBAC")
+  feature_card(o, "docs/targets-and-rbac.html", "Declarative Targets & RBAC", "Define SSH, Postgres, HTTP, TCP & UDP targets in `door.dcf` with role scoping, revocable tokens, and Dial Ed25519 cert verification.", "Targets & RBAC")
   feature_card(o, "docs/jit-and-auditing.html", "JIT Break-Glass & Recordings", "Enforce peer review before opening sensitive tunnels, capture printable session transcripts, and terminate active connections live.", "JIT & Auditing")
   feature_card(o, "docs/cli.html", "CLI & REST API Reference", "Every CLI command, wire protocol detail, and HTTP endpoint for scripting and CI/CD automation.", "CLI Reference")
   feature_card(o, "security.html", "Zero-Trust Security Model", "Single-use SHA-256 hashed grants, replay rejection, Ed25519 verification, and tamper-evident audit chains.", "Security Policy")

@@ -1,0 +1,21 @@
+#target(kernel: darwin)
+// UDP send buffer on macOS. The kernel refuses (EMSGSIZE) UDP datagrams larger than a socket's
+// send buffer, which defaults to net.inet.udp.maxdgram (9216 bytes), below MaxUdpDatagram.
+// std/net/socket has no SO_SNDBUF setter, and the Dyn linker cannot bind libc directly on
+// macOS, so setsockopt is resolved from libSystem at run time (as in sigpipe_darwin.dyn).
+
+use "std/dynlib"
+
+// Raises the socket's send buffer so a datagram of MaxUdpDatagram bytes can be sent.
+pub fn udp_raise_send_buffer(fd: isize) {
+  nil_h: dynlib.Handle = nil
+  h := dynlib.open("/usr/lib/libSystem.B.dylib", dynlib.Lazy) catch nil_h
+  if h == nil { return }
+  nil_p: rawptr = nil
+  sym := dynlib.symbol(h, "setsockopt") catch nil_p
+  if sym == nil { return }
+  f := #cast(fn(i32, i32, i32, rawptr, u32) i32, sym)
+  size: i32 = 65536
+  // SOL_SOCKET = 0xffff, SO_SNDBUF = 0x1001 on macOS.
+  _ = f(#cast(i32, fd), 0xffff, 0x1001, #cast(rawptr, &size), 4)
+}

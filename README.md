@@ -12,7 +12,8 @@ Part of the [`17robots`](https://github.com/17robots) pure-Dyn infrastructure pl
 
 ## Features
 
-- **Declarative `door.dcf` Targets & RBAC**: Define private targets (`ssh`, `postgres`, `http`, `tcp`), max session TTLs, allowed roles, session recording, and JIT break-glass requirements in `.dcf`.
+- **Declarative `door.dcf` Targets & RBAC**: Define private targets (`ssh`, `postgres`, `http`, `tcp`, `udp`, `tcp+udp`), max session TTLs, allowed roles, session recording, and JIT break-glass requirements in `.dcf`.
+- **UDP Tunnels**: `protocol = "udp"` targets (syslog, DNS, a Wazuh agent in UDP mode) carry datagrams over the same authenticated, audited TLS tunnel, directly or through a connector (`--allow udp:…`). `door connect` gives each local UDP peer its own session, closed after an idle timeout; datagrams are capped at 16 KiB.
 - **Native `dial` Ed25519 Certificate Auth**: Pass `--dial-addr http://127.0.0.1:8200` and `door` automatically fetches `dial`'s Ed25519 Root CA public key and verifies short-lived `dial-access-cert-v1` access certificates (`X-Door-Cert`) with strict target scope and expiry enforcement. Certificate subjects get their roles from the `roles { ... subjects }` block in `door.dcf`.
 - **Revocable Tokens & RBAC**: Issue role-scoped, time-limited `drt1` tokens (`admin`, `dba`, `sre`, `viewer`, etc.) stored as SHA-256 hashes in SQLite, and revoke them with `door token revoke <id>`.
 - **Just-in-Time (JIT) Break-Glass Workflow**: Targets marked `require_approval = true` enforce peer review: `door connect` files a request and waits, a reviewer runs `door requests approve <id>`, and the requester's `door connect` collects the single-use grant and opens the tunnel.
@@ -100,6 +101,12 @@ targets {
     via = ["vpc-a"]
     allowed_roles = ["sre"]
   }
+  "vpc-syslog" {
+    protocol = "udp"               // datagrams; the connector needs --allow udp:10.20.0.50:514
+    address = "10.20.0.50:514"
+    via = ["vpc-a"]
+    allowed_roles = ["sre"]
+  }
 }
 
 roles {
@@ -108,6 +115,13 @@ roles {
 ```
 
 ## Upgrading to this release
+
+### UDP targets
+
+- **Targets can carry UDP**: `protocol = "udp"` (UDP only) or `"tcp+udp"` (both; `door connect --udp` picks UDP). See [UDP targets](docs/targets-and-rbac.md#udp-targets).
+- **UDP needs this release on every hop**: `door connect`, the gateway, and the connectors of `via` targets. An older `door connect` is refused by a UDP-only target (`ERR target 'x' is UDP only`), and an older connector refuses UDP opens (`malformed target address`).
+- **Connector allowlists are per protocol**: existing rules keep allowing TCP only; add `udp:` rules (`--allow udp:10.20.0.50:514`) for UDP targets.
+- **`door server --tls-cert` prints `https://` URLs**: the `door admin token ready (ui=…)` startup line said `http://` even with TLS on.
 
 ### Connectors and TLS
 

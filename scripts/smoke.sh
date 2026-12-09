@@ -690,7 +690,8 @@ wait_health "$PORT2"
 #     of door cannot serve TLS, so there the gateway is plain and connectors use
 #     --insecure-dev), connectors that dial out and listen on no port, `via` targets reached
 #     only through a connector, the kill switch, connector allowlists, failover, revocation,
-#     certificate pins, and connectors refusing a plain-TCP gateway.
+#     certificate pins, connectors refusing a plain-TCP gateway, and UDP targets (direct and
+#     through a connector) over the same tunnels.
 stop_server
 CPORT=19330
 CTUNNEL=19331
@@ -699,6 +700,7 @@ CECHO=19333
 CHOLD=19334
 CFAKE=19336
 CECHO6=19337
+CUDP=19338
 GW_CA=""
 CONN_TLS="--insecure-dev"
 SCHEME="http"
@@ -761,6 +763,17 @@ PY
   CONN_PIDS="$CONN_PIDS $!"
 fi
 
+# A UDP echo target (for syslog-style UDP targets).
+python3 - "$CUDP" <<'PY' &
+import socket, sys
+s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+s.bind(("127.0.0.1", int(sys.argv[1])))
+while True:
+    data, peer = s.recvfrom(65535)
+    s.sendto(b"UDP-ECHO:" + data, peer)
+PY
+CONN_PIDS="$CONN_PIDS $!"
+
 CADMIN="smoke-conn-admin"
 # shellcheck disable=SC2086
 DOOR_ADMIN_TOKEN="$CADMIN" "$BIN" server --bind 127.0.0.1 --port "$CPORT" --tunnel-port "$CTUNNEL" \
@@ -771,6 +784,10 @@ for _ in $(seq 1 50); do
   sleep 0.1
 done
 ccurl -fsS "${SCHEME}://127.0.0.1:${CPORT}/v1/health" | grep "\"connector_port\":${CCONN}" >/dev/null
+# Every URL in the startup output uses the scheme the gateway actually serves.
+grep "door admin token ready (ui=${SCHEME}://127.0.0.1:${CPORT}/ui)" "$TMP/conn-server.log" >/dev/null
+grep "door gateway listening on ${SCHEME}://127.0.0.1:${CPORT} " "$TMP/conn-server.log" >/dev/null
+if [ "$SCHEME" = "https" ] && grep 'http://' "$TMP/conn-server.log" >/dev/null; then echo "TLS gateway printed an http:// URL" >&2; exit 1; fi
 export DOOR_ADDR="${SCHEME}://127.0.0.1:${CPORT}"
 export DOOR_TOKEN="$CADMIN"
 if [ -n "$GW_CA" ]; then
@@ -800,6 +817,10 @@ PATH=/nonexistent "$BIN" targets add c-out "127.0.0.1:${CFAKE}" --via c-a >/dev/
 if PATH=/nonexistent "$BIN" targets add c-bad "127.0.0.1:${CECHO}" --via nope >/dev/null 2>&1; then echo "via an unknown connector accepted" >&2; exit 1; fi
 PATH=/nonexistent "$BIN" targets add c-echo6 "[::1]:${CECHO6}" --via c-a >/dev/null
 PATH=/nonexistent "$BIN" targets add c-out6 "[::1]:${CFAKE}" --via c-a >/dev/null
+PATH=/nonexistent "$BIN" targets add u-direct "127.0.0.1:${CUDP}" --protocol udp >/dev/null
+PATH=/nonexistent "$BIN" targets add u-via "127.0.0.1:${CUDP}" --protocol udp --via c-a >/dev/null
+PATH=/nonexistent "$BIN" targets add u-tcprule "127.0.0.1:${CECHO}" --protocol udp --via c-a >/dev/null
+PATH=/nonexistent "$BIN" targets add u-both "127.0.0.1:${CUDP}" --protocol tcp+udp >/dev/null
 if PATH=/nonexistent "$BIN" targets add c-bad6 "::1:${CECHO6}" --via c-a >/dev/null 2>&1; then echo "unbracketed IPv6 via address accepted" >&2; exit 1; fi
 
 # conn_echo TARGET LISTEN_PORT: `door connect` through the gateway; prints what came back.
@@ -834,10 +855,72 @@ PY
 [ -z "$(conn_echo c-echo 19340)" ]
 grep 'no connector for this target is connected' "$TMP/cc-19340.log" >/dev/null
 
+# udp_echo TARGET LISTEN_PORT [--udp]: `door connect --once` to a UDP target, two datagrams
+# (after an oversized one that must be dropped); prints the first reply ("" when none came
+# back), and MISSING-SECOND when the second datagram got no reply.
+udp_echo() {
+  # shellcheck disable=SC2086
+  PATH=/nonexistent "$BIN" connect "$1" --listen-port "$2" --once --no-wait --udp-idle 1 --reason smoke ${3:-} >"$TMP/cu-$2.log" 2>&1 &
+  local cpid=$!
+  for _ in $(seq 1 50); do
+    if grep 'door tunnel ready' "$TMP/cu-$2.log" >/dev/null; then break; fi
+    sleep 0.1
+  done
+  python3 - "$2" <<'PY' || true
+import socket, sys
+s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+# macOS refuses UDP datagrams over its 9216-byte default send buffer.
+s.setsockopt(socket.SOL_SOCKET, socket.SO_SNDBUF, 65536)
+s.settimeout(5)
+dst = ("127.0.0.1", int(sys.argv[1]))
+s.sendto(b"x" * 20000, dst)
+s.sendto(b"via-udp", dst)
+try:
+    first = s.recvfrom(65535)[0].decode()
+except OSError:
+    print("")
+    sys.exit(0)
+s.sendto(b"again", dst)
+try:
+    second = s.recvfrom(65535)[0]
+except OSError:
+    second = b""
+if second != b"UDP-ECHO:again":
+    first += " MISSING-SECOND"
+s.settimeout(1)
+try:
+    extra = s.recvfrom(65535)[0]
+    first += " UNEXPECTED:" + extra[:32].decode(errors="replace")
+except OSError:
+    pass
+print(first)
+PY
+  for _ in $(seq 1 100); do
+    if ! kill -0 "$cpid" 2>/dev/null; then break; fi
+    sleep 0.1
+  done
+  if kill -0 "$cpid" 2>/dev/null; then kill "$cpid"; echo "door connect --once (udp) did not exit" >&2; fi
+  wait "$cpid" 2>/dev/null || true
+}
+
+# UDP, direct: datagrams reach the target and replies come back, over the TLS tunnel; the
+# oversized datagram is dropped at door connect, and the session is closed and audited.
+[ "$(udp_echo u-direct 19350)" = "UDP-ECHO:via-udp" ]
+grep 'tunnel ready on 127.0.0.1:19350/udp' "$TMP/cu-19350.log" >/dev/null
+grep 'dropped an oversized datagram' "$TMP/cu-19350.log" >/dev/null
+# tcp+udp targets carry UDP when asked; --udp on a TCP-only target is refused.
+[ "$(udp_echo u-both 19351 --udp)" = "UDP-ECHO:via-udp" ]
+if PATH=/nonexistent "$BIN" connect c-echo --listen-port 19352 --once --udp >"$TMP/cu-19352.log" 2>&1; then echo "--udp accepted for a TCP target" >&2; exit 1; fi
+grep 'does not carry UDP' "$TMP/cu-19352.log" >/dev/null
+ccurl -fsS "${DOOR_ADDR}/v1/audit" -H "X-Door-Token: ${DOOR_TOKEN}" | python3 -c '
+import json, sys
+d = [a["detail"] for a in json.load(sys.stdin)["audit"] if a["action"] == "session_close" and a["target"] == "u-direct"]
+assert d and "transport=udp datagrams_in=2 datagrams_out=2" in d[0], d'
+
 # The connector dials out (token from the environment, never argv) and listens on no port.
 # shellcheck disable=SC2086
 DOOR_CONNECTOR_TOKEN="$TOK_A" "$BIN" connector run --gateway "127.0.0.1:${CCONN}" \
-  --allow "127.0.0.1:${CECHO},127.0.0.0/8:${CHOLD},[::1/128]:${CECHO6}" $CONN_TLS >"$TMP/conn-a.log" 2>&1 &
+  --allow "127.0.0.1:${CECHO},127.0.0.0/8:${CHOLD},[::1/128]:${CECHO6},udp:127.0.0.1:${CUDP}" $CONN_TLS >"$TMP/conn-a.log" 2>&1 &
 CONN_A=$!
 CONN_PIDS="$CONN_PIDS $CONN_A"
 wait_connector() {
@@ -888,6 +971,54 @@ if [ "$HAVE_V6" = "1" ]; then
 else
   echo "note: no IPv6 loopback; skipped the IPv6 connector check" >&2
 fi
+
+# UDP through a connector: the connector holds the UDP socket. Its TCP rule for CECHO does
+# not let a UDP session through.
+[ "$(udp_echo u-via 19353)" = "UDP-ECHO:via-udp" ]
+grep "open sid=.*target=udp:127.0.0.1:${CUDP} (127.0.0.1 udp)" "$TMP/conn-a.log" >/dev/null
+[ -z "$(udp_echo u-tcprule 19354)" ]
+grep "refused sid=.*target=udp:127.0.0.1:${CECHO}: not in connector allowlist (udp)" "$TMP/conn-a.log" >/dev/null
+grep "not in connector allowlist (udp)" "$TMP/cu-19354.log" >/dev/null
+
+# The kill switch cuts a UDP session: door connect --once sees its session end and exits.
+PATH=/nonexistent "$BIN" connect u-via --listen-port 19355 --once --no-wait --udp-idle 600 --reason kill >"$TMP/cu-19355.log" 2>&1 &
+CONNECT_PID=$!
+for _ in $(seq 1 50); do
+  if grep 'door tunnel ready' "$TMP/cu-19355.log" >/dev/null; then break; fi
+  sleep 0.1
+done
+python3 - 19355 "$BIN" "$TMP/cu-19355.log" <<'PY'
+import os, re, socket, subprocess, sys, time
+port, bin_path, log = int(sys.argv[1]), sys.argv[2], sys.argv[3]
+s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+s.settimeout(5)
+s.sendto(b"before-kill", ("127.0.0.1", port))
+assert s.recvfrom(65535)[0] == b"UDP-ECHO:before-kill"
+sid = re.search(r"udp peer \S+ -> session (\S+)", open(log).read()).group(1)
+env = dict(os.environ, PATH="/nonexistent")
+out = subprocess.check_output([bin_path, "sessions", "kill", sid], env=env, text=True)
+assert "terminated" in out, out
+time.sleep(0.5)
+s.settimeout(1)
+s.sendto(b"after-kill", ("127.0.0.1", port))
+try:
+    got = s.recvfrom(65535)[0]
+    raise SystemExit("UDP session survived the kill switch: %r" % got)
+except socket.timeout:
+    pass
+PY
+for _ in $(seq 1 50); do
+  if ! kill -0 "$CONNECT_PID" 2>/dev/null; then break; fi
+  sleep 0.1
+done
+if kill -0 "$CONNECT_PID" 2>/dev/null; then echo "door connect kept a killed UDP session" >&2; exit 1; fi
+wait "$CONNECT_PID" 2>/dev/null || true
+CONNECT_PID=""
+ccurl -fsS "${DOOR_ADDR}/v1/sessions" -H "X-Door-Token: ${DOOR_TOKEN}" | python3 -c '
+import json, sys
+s = [x for x in json.load(sys.stdin)["sessions"] if x["target_name"] == "u-via"]
+assert any(x["status"] == "terminated" and x["connector"] == "c-a" for x in s), s
+assert any(x["status"] == "closed" for x in s), s'
 
 # Kill switch on a session carried by a connector.
 PATH=/nonexistent "$BIN" connect c-hold --listen-port 19343 --once --no-wait --reason kill >"$TMP/cc-19343.log" 2>&1 &

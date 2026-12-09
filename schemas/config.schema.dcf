@@ -2,9 +2,12 @@
 // Usage: add `//@schema $door/config` on line 1 of your `door.dcf` file.
 
 type DoorTarget = {
-  /// Target transport protocol (ssh, postgres, redis, http, or tcp).
-  protocol: ssh | postgres | redis | http | tcp = tcp
+  /// Target protocol (ssh, postgres, redis, http, tcp, udp, or "tcp+udp").
+  /// `udp` targets carry datagrams only (syslog, DNS, a Wazuh agent in UDP mode);
+  /// "tcp+udp" carries both (`door connect --udp` picks UDP). Every other value is TCP only.
+  protocol: ssh | postgres | redis | http | tcp | udp | "tcp+udp" = tcp
   /// Private backend host:port reachable from the Door gateway (e.g. "10.20.0.21:5432").
+  /// The gateway dials direct UDP targets at an IPv4 address (or localhost).
   address: string min 3
   /// Optional human-readable description shown in the Web Console and CLI.
   description?: string

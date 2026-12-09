@@ -10,6 +10,7 @@ use "heap/strings"
 use "std/console"
 use "std/fs"
 use "std/net"
+use "std/net/socket"
 use "std/process"
 use "std/time"
 use core "../core"
@@ -118,9 +119,9 @@ fn print_usage() {
   console.println("Usage:")
   console.println("  door server   [--config door.dcf] [--port 9200] [--tunnel-port 9202] [--connector-port 9203] [--tls-cert C --tls-key K] [--dial-addr URL] [--audit-anchor FILE] [--dev] [--ui]")
   console.println("  door targets  list | add <name> <host:port> [--via c1,c2] ... | rm <name>")
-  console.println("  door connect  <target> [--listen-port 19222] [--once] [--via-dial] [--reason TEXT] [--cert FILE] [--wait 300|--no-wait] [--request ID]")
+  console.println("  door connect  <target> [--listen-port 19222] [--once] [--udp] [--udp-idle 60] [--via-dial] [--reason TEXT] [--cert FILE] [--wait 300|--no-wait] [--request ID]")
   console.println("  door connector create <name> | list | revoke <name>")
-  console.println("  door connector run --gateway HOST:9203 --allow CIDR|HOST:PORTS,... [--token-env VAR | --token-file F] [--insecure-dev]")
+  console.println("  door connector run --gateway HOST:9203 --allow [udp:]CIDR|HOST:PORTS,... [--token-env VAR | --token-file F] [--insecure-dev]")
   console.println("  door sessions list|kill|recording <id>")
   console.println("  door requests list|show|approve|deny <id>")
   console.println("  door token    create [--subject S] [--roles R] [--ttl SECS|--no-expiry] | list | revoke <id>")
@@ -152,17 +153,22 @@ fn print_command_usage(cmd: str) bool {
   }
   if bytes.equal(cmd, "targets") {
     console.println("usage: door targets list")
-    console.println("       door targets add <name> <host:port> [--protocol tcp|ssh|postgres|http] [--roles admin,dba] [--require-approval] [--via c1,c2]")
+    console.println("       door targets add <name> <host:port> [--protocol tcp|ssh|postgres|http|udp|tcp+udp] [--roles admin,dba] [--require-approval] [--via c1,c2]")
     console.println("       door targets rm <name>")
     return true
   }
   if bytes.equal(cmd, "connect") {
     console.println("usage: door connect <target> [--listen-port 19222] [--once] [--reason TEXT] [--wait 300|--no-wait] [--request ID]")
+    console.println("                    [--udp] [--udp-idle 60]")
     console.println("                    [--cert FILE] [--via-dial] [--dial-addr URL] [--dial-token T] [--subject S] [--cert-ttl 300]")
     console.println("")
     console.println("Listens on 127.0.0.1:<listen-port> and carries every local connection over its own gateway")
     console.println("session until Ctrl-C. --once serves one connection and exits. Sessions on approval-gated")
     console.println("targets (JIT) always carry exactly one connection.")
+    console.println("")
+    console.println("UDP targets (protocol udp, or tcp+udp with --udp) listen on local UDP <listen-port>: each")
+    console.println("local peer (source address and port) gets its own session, closed after --udp-idle seconds")
+    console.println("(1-3600) without a datagram either way. Datagrams over 16384 bytes are dropped; at most 64 peers.")
     return true
   }
   if bytes.equal(cmd, "sessions") {
@@ -179,7 +185,7 @@ fn print_command_usage(cmd: str) bool {
   }
   if bytes.equal(cmd, "connector") || bytes.equal(cmd, "connectors") {
     console.println("usage: door connector create <name> | list | revoke <name>")
-    console.println("       door connector run --gateway HOST:PORT --allow CIDR|IP|[IPv6]|HOST:PORTS,... [--token-env VAR | --token-file F]")
+    console.println("       door connector run --gateway HOST:PORT --allow [udp:]CIDR|IP|[IPv6]|HOST:PORTS,... [--token-env VAR | --token-file F]")
     console.println("                          [--ca F | --pin sha256:HEX] [--max-backoff 30] [--insecure-dev]")
     return true
   }
@@ -277,7 +283,10 @@ fn cmd_server(arena: *mem.Arena, args: [][]const u8) i32 {
       console.eprintln("error: the configured admin token was revoked; set a new --admin-token / DOOR_ADMIN_TOKEN")
       return 2
     }
-    console.println("door admin token ready (ui=http://{}:{}/ui)", bind_addr, port)
+    // The API (and its UI) speak TLS exactly when the gateway has a certificate.
+    ui_scheme: str = "http"
+    if tls_cert.len > 0 || tls_key.len > 0 { ui_scheme = "https" }
+    console.println("door admin token ready (ui={}://{}:{}/ui)", ui_scheme, bind_addr, port)
   }
 
   cfg_roles: []core.RoleSpec
@@ -329,7 +338,7 @@ fn cmd_targets(arena: *mem.Arena, args: [][]const u8) i32 {
   }
   if bytes.equal(sub, "add") {
     if args.len < 3 {
-      console.eprintln("usage: door targets add <name> <host:port> [--protocol tcp|ssh|postgres|http] [--roles admin,dba] [--require-approval] [--via connector1,connector2]")
+      console.eprintln("usage: door targets add <name> <host:port> [--protocol tcp|ssh|postgres|http|udp|tcp+udp] [--roles admin,dba] [--require-approval] [--via connector1,connector2]")
       return 2
     }
     proto := find_flag(args, "--protocol", "tcp")
@@ -373,6 +382,12 @@ fn cmd_connect(arena: *mem.Arena, args: [][]const u8) i32 {
   cert := resolve_cert_b64(arena, args)
   reason := find_flag(args, "--reason", "cli connect")
   lport := parse.value<u16>(find_flag(args, "--listen-port", "19222")) catch 19222
+  want_udp := has_flag(args, "--udp")
+  udp_idle := parse.value<i64>(find_flag(args, "--udp-idle", "60")) catch -1
+  if udp_idle < 1 || udp_idle > core.MaxUdpIdleSecs {
+    console.eprintln("error: --udp-idle must be 1-{} seconds", core.MaxUdpIdleSecs)
+    return 2
+  }
 
   explicit_dial := find_flag(args, "--dial-addr", "")
   via_dial := has_flag(args, "--via-dial") || explicit_dial.len > 0 || bytes.equal(env_or(arena, "DOOR_VIA_DIAL", ""), "1")
@@ -403,6 +418,7 @@ fn cmd_connect(arena: *mem.Arena, args: [][]const u8) i32 {
   sid: str = ""
   grant: str = ""
   tport: i64 = 9202
+  protocol: str = "tcp"
   rid := find_flag(args, "--request", "")
   if rid.len == 0 {
     a := authorize_session(arena, srv, tok, cert, target, reason)
@@ -425,6 +441,7 @@ fn cmd_connect(arena: *mem.Arena, args: [][]const u8) i32 {
       sid = a.session_id
       grant = a.grant_token
       tport = a.tunnel_port
+      protocol = a.protocol
     }
   }
   if rid.len > 0 {
@@ -436,6 +453,7 @@ fn cmd_connect(arena: *mem.Arena, args: [][]const u8) i32 {
     sid = g.session_id
     grant = g.grant_token
     tport = g.tunnel_port
+    protocol = g.protocol
     if !once {
       // An approval covers one session, and a session carries one connection.
       console.println("door: approval-gated sessions carry one connection; run door connect again for another")
@@ -448,6 +466,15 @@ fn cmd_connect(arena: *mem.Arena, args: [][]const u8) i32 {
   // The tunnel port speaks TLS exactly when the API does (one --tls-cert covers both).
   tunnel_tls: *const core.ClientTlsOpts = nil
   if bytes.starts_with(core.trim_ascii(srv), "https://") { tunnel_tls = core.get_client_tls_options() }
+
+  // UDP: always for a udp-only target; for tcp+udp only when asked with --udp.
+  if want_udp && !core.protocol_allows_udp(protocol) {
+    console.eprintln("error: target '{}' does not carry UDP (protocol {})", target, protocol)
+    return 2
+  }
+  if want_udp || !core.protocol_allows_tcp(protocol) {
+    return serve_connect_udp(arena, srv, tok, cert, target, reason, lport, host, sid, grant, tport, tunnel_tls, once, udp_idle)
+  }
 
   if once {
     core.run_local_tunnel_once(arena, lport, taddr, sid, grant, tunnel_tls) catch {
@@ -541,6 +568,120 @@ fn serve_connect(
   }
 }
 
+// `door connect` for a UDP target: listens on local UDP <lport> and gives every local peer
+// (source address and port) its own gateway session, opened by the peer's first datagram and
+// closed after `idle_secs` without traffic. --once (and an approval-gated session) serves the
+// first peer only and exits when its session ends.
+fn serve_connect_udp(
+  arena: *mem.Arena,
+  srv: str,
+  tok: str,
+  cert: str,
+  target: str,
+  reason: str,
+  lport: u16,
+  host: str,
+  first_sid: str,
+  first_grant: str,
+  first_tport: i64,
+  tunnel_tls: *const core.ClientTlsOpts,
+  once: bool,
+  idle_secs: i64,
+) i32 {
+  fd := core.udp_local_bind(lport) catch {
+    console.eprintln("error: cannot listen on udp 127.0.0.1:{}", lport)
+    return 1
+  }
+  defer socket.close(fd)
+  t := mem.push<core.UdpPeerTable>(arena)
+  core.udp_peer_table_init(t, fd, core.MaxUdpPeers, idle_secs)
+  if once {
+    console.println("door tunnel ready on 127.0.0.1:{}/udp (session={}) — serving the first peer; idle timeout {}s", lport, first_sid, idle_secs)
+  } else {
+    console.println("door tunnel ready on 127.0.0.1:{}/udp (session={}) — each peer gets its own session, idle timeout {}s; Ctrl-C to stop", lport, first_sid, idle_secs)
+  }
+  spare_sid := first_sid
+  spare_grant := first_grant
+  spare_tport := first_tport
+  spare_at := core.now_unix_secs()
+  served := false
+  buf := mem.push_bytes(arena, core.MaxUdpDatagram + 1)
+  for {
+    if once && served && core.udp_peers_live(t) == 0 { return 0 }
+    from := socket.Address{}
+    r := core.udp_local_recv(fd, buf, &from, 200 * time.Millisecond)
+    now := time.monotonic()
+    _ = core.udp_peer_expire(t, now)
+    if !r.ok {
+      if r.timed_out { continue }
+      console.eprintln("error: receiving on udp 127.0.0.1:{} failed", lport)
+      return 1
+    }
+    // Per-datagram scratch: a long-running listener must not grow its arena forever.
+    scratch := mem.arena_alloc(0)
+    if r.count > core.MaxUdpDatagram {
+      console.eprintln("door: dropped an oversized datagram from {} (more than {} bytes)", core.udp_addr_text(scratch, &from), core.MaxUdpDatagram)
+      mem.arena_release(scratch)
+      continue
+    }
+    idx := core.udp_peer_find(t, &from)
+    if idx < 0 {
+      if once && served {
+        mem.arena_release(scratch)
+        continue
+      }
+      idx = core.udp_peer_claim(t, &from, now)
+      if idx < 0 {
+        console.eprintln("door: dropped a datagram from {}: {} peers already open", core.udp_addr_text(scratch, &from), core.MaxUdpPeers)
+        mem.arena_release(scratch)
+        continue
+      }
+      sid := spare_sid
+      grant := spare_grant
+      tport := spare_tport
+      if sid.len > 0 && core.now_unix_secs() - spare_at > UpfrontGrantMaxAgeSecs {
+        // Too old to start a full-length session: authorize a fresh one instead.
+        sid = ""
+      }
+      spare_sid = ""
+      spare_grant = ""
+      if sid.len == 0 {
+        a := authorize_session(scratch, srv, tok, cert, target, reason)
+        if a.kind == AuthUnreachable {
+          console.eprintln("door: cannot reach door gateway at {}; dropped a datagram from {}", srv, core.udp_addr_text(scratch, &from))
+          core.udp_peer_abandon(t, idx)
+          mem.arena_release(scratch)
+          continue
+        }
+        if a.kind != AuthOk {
+          core.udp_peer_abandon(t, idx)
+          if a.kind == AuthPending {
+            console.eprintln("door: '{}' now requires approval; run door connect again to request it", target)
+          } else {
+            console.eprintln("door: authorization failed (HTTP {}): {}", a.status, a.body)
+          }
+          mem.arena_release(scratch)
+          return 1
+        }
+        sid = a.session_id
+        grant = a.grant_token
+        tport = a.tunnel_port
+      }
+      taddr := strings.format(scratch, "{}:{}", host, tport)
+      if !core.udp_peer_spawn(t, idx, taddr, sid, grant, tunnel_tls) {
+        console.eprintln("door: dropped a datagram from {}: cannot start its tunnel", core.udp_addr_text(scratch, &from))
+        mem.arena_release(scratch)
+        continue
+      }
+      served = true
+      console.println("door: udp peer {} -> session {} ({} open)", core.udp_addr_text(scratch, &from), sid, core.udp_peers_live(t))
+    }
+    _ = core.udp_peer_offer(t, idx, buf[..r.count], now)
+    mem.arena_release(scratch)
+  }
+  return 0
+}
+
 const AuthOk: u8 = 0
 const AuthPending: u8 = 1
 const AuthFailed: u8 = 2
@@ -554,6 +695,7 @@ struct SessionAuth {
   session_id: str,
   grant_token: str,
   tunnel_port: i64,
+  protocol: str,
 }
 
 // POST /v1/sessions/authorize for one new session.
@@ -581,6 +723,7 @@ fn authorize_session(arena: *mem.Arena, srv: str, tok: str, cert: str, target: s
     session_id: json.get<str>(parsed, "session_id") catch "",
     grant_token: json.get<str>(parsed, "grant_token") catch "",
     tunnel_port: json.get<i64>(parsed, "tunnel_port") catch 9202,
+    protocol: json.get<str>(parsed, "protocol") catch "tcp",
   }
 }
 
@@ -590,6 +733,7 @@ struct JitGrant {
   session_id: str,
   grant_token: str,
   tunnel_port: i64,
+  protocol: str,
 }
 
 // Polls GET /v1/requests/<id> until the request is approved (and picks up the single-use
@@ -620,6 +764,7 @@ fn await_jit_grant(arena: *mem.Arena, srv: str, tok: str, cert: str, rid: str, w
         session_id: json.get<str>(p, "session_id") catch "",
         grant_token: grant,
         tunnel_port: json.get<i64>(p, "tunnel_port") catch 9202,
+        protocol: json.get<str>(p, "protocol") catch "tcp",
       }
     }
     if !bytes.equal(status, "pending") {
@@ -805,7 +950,7 @@ fn read_connector_token(arena: *mem.Arena, args: [][]const u8) str {
 fn cmd_connector_run(arena: *mem.Arena, args: [][]const u8) i32 {
   gw := find_flag(args, "--gateway", env_or(arena, "DOOR_CONNECTOR_GATEWAY", ""))
   if gw.len == 0 || core.host_of(gw).len == 0 || core.find_byte(gw, ':') >= gw.len {
-    console.eprintln("usage: door connector run --gateway HOST:PORT --allow CIDR|IP|HOST:PORTS,... [--token-env VAR | --token-file F] [--ca F | --pin sha256:HEX] [--insecure-dev]")
+    console.eprintln("usage: door connector run --gateway HOST:PORT --allow [udp:]CIDR|IP|HOST:PORTS,... [--token-env VAR | --token-file F] [--ca F | --pin sha256:HEX] [--insecure-dev]")
     return 2
   }
   token := read_connector_token(arena, args)

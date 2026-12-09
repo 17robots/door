@@ -1,0 +1,755 @@
+// UDP over door tunnels.
+//
+// A target with `protocol = "udp"` (or "tcp+udp") carries datagrams instead of a byte stream.
+// The tunnel itself stays a TCP connection (TLS when the gateway has --tls-cert), with the
+// same handshake as TCP plus a transport field:
+//
+//   Client -> Gateway:  "DOOR-V1 <session_id> <grant_token> udp\n"
+//   Gateway -> Client:  "OK\n"  (or "ERR <reason>\n")
+//
+// after which both directions carry length-prefixed frames, one per datagram:
+//
+//   [len_hi][len_lo][len bytes of payload]
+//
+// The gateway sends each frame to the target from a UDP socket connected to the target
+// address, so only the target's replies come back, framed the other way. For a `via` target,
+// the connector does that part: the gateway forwards the frames over the connector's data
+// connection, and the connector holds the UDP socket (OPEN carries "udp:host:port").
+//
+// `door connect` keeps one session per local peer (source address and port): the first
+// datagram from a new peer opens a session, replies go back to that peer, and a peer that
+// is quiet for the idle timeout has its session closed. Each session is a normal door
+// session, so RBAC, approvals, deadlines, the kill switch and audit records all apply.
+//
+// Limits: a datagram is at most MaxUdpDatagram bytes (larger ones are dropped wherever they
+// show up: at `door connect`, at the gateway and at the connector); one `door connect` keeps
+// at most MaxUdpPeers peers; empty datagrams are dropped.
+
+use "core/bytes"
+use "core/io"
+use "core/sync/atomic"
+use "heap/mem"
+use "heap/strings"
+use "std/console"
+use "std/net"
+use "std/net/socket"
+use "std/sync"
+use "std/thread/posix"
+use "std/time"
+
+// Largest datagram payload door carries. Bigger than syslog's 2048 recommendation and an
+// EDNS DNS answer, small enough to bound memory per peer.
+pub const MaxUdpDatagram: usize = 16384
+// Most local peers (sessions) one `door connect` carries at once.
+pub const MaxUdpPeers: usize = 64
+// A local peer with no datagram either way for this long has its session closed.
+pub const DefaultUdpIdleSecs: i64 = 60
+pub const MaxUdpIdleSecs: i64 = 3600
+// Datagrams from a peer that arrive while its tunnel is still opening are held up to this
+// many bytes (framed); more are dropped.
+pub const UdpPendingBytes: usize = 32768
+
+// How often a pump reading a UDP socket checks whether the other direction ended.
+const UdpPollSlice: i64 = 200 * time.Millisecond
+
+fn eq_fold(a: str, b: str) bool {
+  if a.len != b.len { return false }
+  for i in 0..a.len {
+    x := a[i]
+    y := b[i]
+    if x >= 'A' && x <= 'Z' { x = x + 32 }
+    if y >= 'A' && y <= 'Z' { y = y + 32 }
+    if x != y { return false }
+  }
+  return true
+}
+
+// Whether a target with this `protocol` carries UDP: "udp" (UDP only) or "tcp+udp".
+pub fn protocol_allows_udp(protocol: str) bool {
+  p := trim_ascii(protocol)
+  return eq_fold(p, "udp") || eq_fold(p, "tcp+udp")
+}
+
+// Whether a target with this `protocol` carries TCP: every protocol except "udp".
+pub fn protocol_allows_tcp(protocol: str) bool {
+  return !eq_fold(trim_ascii(protocol), "udp")
+}
+
+// --- Framing ---
+
+// Writes `payload` as one frame into `dst`; the frame's length, or 0 when the payload is
+// larger than MaxUdpDatagram or `dst` is too small.
+pub fn udp_encode_frame(dst: []u8, payload: []const u8) usize {
+  if payload.len > MaxUdpDatagram || dst.len < payload.len + 2 { return 0 }
+  dst[0] = (payload.len >> 8) & 255
+  dst[1] = payload.len & 255
+  for i in 0..payload.len { dst[2 + i] = payload[i] }
+  return payload.len + 2
+}
+
+// Reassembles frames from a byte stream fed in arbitrary pieces.
+pub struct UdpFrameDecoder {
+  hdr: [2]u8,
+  hdr_len: usize,
+  want: usize,
+  have: usize,
+  skipping: bool,
+  buf: [16384]u8,
+}
+
+pub struct UdpDecodeStep {
+  // Bytes of the input used by this step.
+  consumed: usize,
+  // A whole datagram is in the decoder's buf[..len] (valid until the next step).
+  frame: bool,
+  // A frame declaring more than MaxUdpDatagram bytes was skipped; len is its declared size.
+  oversized: bool,
+  len: usize,
+}
+
+// Consumes `input` until one frame is complete (or skipped as oversized), or the input runs
+// out. Call again with the rest of the input until it is all consumed.
+pub fn udp_decode_step(d: *UdpFrameDecoder, input: []const u8) UdpDecodeStep {
+  i: usize = 0
+  for {
+    if d.hdr_len < 2 {
+      if i >= input.len { return UdpDecodeStep{ consumed: i } }
+      d.hdr[d.hdr_len] = input[i]
+      d.hdr_len += 1
+      i += 1
+      if d.hdr_len < 2 { continue }
+      d.want = (#cast(usize, d.hdr[0]) << 8) | #cast(usize, d.hdr[1])
+      d.have = 0
+      d.skipping = d.want > MaxUdpDatagram || d.want > d.buf.len
+    }
+    if d.have < d.want {
+      if i >= input.len { return UdpDecodeStep{ consumed: i } }
+      n := d.want - d.have
+      if n > input.len - i { n = input.len - i }
+      if !d.skipping {
+        for k in 0..n { d.buf[d.have + k] = input[i + k] }
+      }
+      d.have += n
+      i += n
+      if d.have < d.want { return UdpDecodeStep{ consumed: i } }
+    }
+    d.hdr_len = 0
+    if d.skipping {
+      d.skipping = false
+      return UdpDecodeStep{ consumed: i, oversized: true, len: d.want }
+    }
+    return UdpDecodeStep{ consumed: i, frame: true, len: d.want }
+  }
+  return UdpDecodeStep{ consumed: i }
+}
+
+// --- UDP sockets ---
+
+fn ipv4_of_text(text: str, out: *[4]u8) bool {
+  parts: usize = 0
+  cur: u32 = 0
+  digits: usize = 0
+  for c in text {
+    if c == '.' {
+      if digits == 0 || parts >= 3 { return false }
+      out.*[parts] = #cast(u8, cur)
+      parts += 1
+      cur = 0
+      digits = 0
+      continue
+    }
+    if c < '0' || c > '9' { return false }
+    cur = cur * 10 + (c - '0')
+    digits += 1
+    if cur > 255 || digits > 3 { return false }
+  }
+  if digits == 0 || parts != 3 { return false }
+  out.*[3] = #cast(u8, cur)
+  return true
+}
+
+// A UDP socket connected to "ip:port" (IPv4 literal, or localhost), as the gateway dials a
+// direct target. Only datagrams from that address are received on it.
+pub fn udp_connect_v4(addr: str) isize!io.IoErr {
+  hp := parse_host_port(addr)
+  if hp.port == 0 { fail .InvalidInput }
+  host := hp.host
+  if bytes.equal(host, "localhost") { host = "127.0.0.1" }
+  ip: [4]u8
+  if !ipv4_of_text(host, &ip) { fail .InvalidInput }
+  sa := socket.ipv4(ip[0], ip[1], ip[2], ip[3], hp.port)
+  fd := try socket.open(socket.AddressFamilyIpv4, socket.SocketDatagram, 0)
+  socket.connect_ipv4(fd, &sa) catch err {
+    socket.close(fd)
+    fail err
+  }
+  udp_raise_send_buffer(fd)
+  return fd
+}
+
+// A UDP socket connected to `ip:port` (4 bytes, network order), as a connector dials.
+pub fn udp_connect_ip4(ip: u32, port: u16) isize!io.IoErr {
+  sa := socket.ipv4((ip >> 24) & 255, (ip >> 16) & 255, (ip >> 8) & 255, ip & 255, port)
+  fd := try socket.open(socket.AddressFamilyIpv4, socket.SocketDatagram, 0)
+  socket.connect_ipv4(fd, &sa) catch err {
+    socket.close(fd)
+    fail err
+  }
+  udp_raise_send_buffer(fd)
+  return fd
+}
+
+pub fn udp_connect_ip6(ip6: [16]u8, port: u16) isize!io.IoErr {
+  sa := socket.ipv6(ip6, port, 0)
+  fd := try socket.open(socket.AddressFamilyIpv6, socket.SocketDatagram, 0)
+  socket.connect_ipv6(fd, &sa) catch err {
+    socket.close(fd)
+    fail err
+  }
+  udp_raise_send_buffer(fd)
+  return fd
+}
+
+// The local UDP socket `door connect` listens on: 127.0.0.1:<port>.
+pub fn udp_local_bind(port: u16) isize!io.IoErr {
+  sa := socket.ipv4(127, 0, 0, 1, port)
+  fd := try socket.open(socket.AddressFamilyIpv4, socket.SocketDatagram, 0)
+  socket.bind_ipv4(fd, &sa) catch err {
+    socket.close(fd)
+    fail err
+  }
+  udp_raise_send_buffer(fd)
+  return fd
+}
+
+// --- Relaying datagrams (gateway and connector) ---
+
+struct UdpPump {
+  lock: sync.Mutex,
+  // Source: a framed stream, or (src_fd >= 0) a connected UDP socket.
+  src: *DoorStream,
+  src_fd: isize,
+  // Destination: a framed stream, or (dst_fd >= 0) a connected UDP socket.
+  dst: *DoorStream,
+  dst_fd: isize,
+  // Set when either direction ends; a pump reading a socket polls it.
+  stop: *atomic.AtomicU32,
+  datagrams: i64,
+  bytes_moved: i64,
+  dropped: i64,
+  record: bool,
+  rec_buf: []u8,
+  rec_len: usize,
+}
+
+// Hands one datagram to the destination. False when the destination is gone.
+fn udp_pump_deliver(p: *UdpPump, data: []const u8, frame_buf: []u8) bool {
+  if data.len == 0 || data.len > MaxUdpDatagram {
+    p.dropped += 1
+    return true
+  }
+  if p.dst_fd >= 0 {
+    sent := true
+    _ = socket.send(p.dst_fd, data, 0) catch {
+      // UDP is lossy: an ICMP error from an earlier datagram (or a full buffer) loses this one.
+      sent = false
+      break 0
+    }
+    if !sent {
+      p.dropped += 1
+      return true
+    }
+  } else {
+    n := udp_encode_frame(frame_buf, data)
+    stream_write_all(p.dst, frame_buf[..n]) catch { return false }
+  }
+  p.datagrams += 1
+  p.bytes_moved += #cast(i64, data.len)
+  if p.record && p.rec_len < p.rec_buf.len {
+    sanitize_transcript_append(p.rec_buf, &p.rec_len, data)
+    if p.rec_len < p.rec_buf.len {
+      p.rec_buf[p.rec_len] = '\n'
+      p.rec_len += 1
+    }
+  }
+  return true
+}
+
+// Decodes `data` and delivers every whole frame in it. False when the destination is gone.
+// (Kept as its own function: written as a flag set inside the nested decode loop and tested
+// by the outer read loop, release builds ended the pump after the first frame.)
+fn udp_pump_feed(p: *UdpPump, dec: *UdpFrameDecoder, data: []const u8, frame_buf: []u8) bool {
+  off: usize = 0
+  for off < data.len {
+    st := udp_decode_step(dec, data[off..])
+    off += st.consumed
+    if st.oversized { p.dropped += 1 }
+    if st.frame {
+      if !udp_pump_deliver(p, dec.buf[..st.len], frame_buf) { return false }
+    }
+  }
+  return true
+}
+
+fn udp_pump_loop(p: *UdpPump) isize {
+  sync.lock(&p.lock)
+  sync.unlock(&p.lock)
+  frame: [16386]u8
+  if p.src_fd >= 0 {
+    rbuf: [16385]u8
+    errors: u32 = 0
+    zeros: u32 = 0
+    for atomic.load_u32(p.stop, atomic.SeqCst) == 0 {
+      ev: i16 = socket.wait(p.src_fd, socket.PollReadable, UdpPollSlice) catch -1
+      if ev < 0 { break }
+      if ev == 0 { continue }
+      got := true
+      n := socket.receive(p.src_fd, rbuf[..], 0) catch {
+        got = false
+        break 0
+      }
+      if !got {
+        // An ICMP "port unreachable" for an earlier datagram surfaces here once; keep going,
+        // but never spin on a socket that only fails.
+        errors += 1
+        if errors > 1000 { break }
+        continue
+      }
+      errors = 0
+      if n == 0 {
+        // An empty datagram, or a socket the kill switch shut down (it then reads as empty
+        // forever): not forwarded, and never spun on.
+        zeros += 1
+        if zeros > 1000 { break }
+        continue
+      }
+      zeros = 0
+      if n > MaxUdpDatagram {
+        p.dropped += 1
+        continue
+      }
+      if !udp_pump_deliver(p, rbuf[..n], frame[..]) { break }
+    }
+  } else {
+    dec := UdpFrameDecoder{}
+    rbuf: [16384]u8
+    for {
+      n := stream_read(p.src, rbuf[..]) catch 0
+      if n == 0 { break }
+      if !udp_pump_feed(p, &dec, rbuf[..n], frame[..]) { break }
+    }
+  }
+  atomic.store_u32(p.stop, 1, atomic.SeqCst)
+  // Wake the other direction: its source is this pump's destination stream (a pump reading
+  // a socket notices `stop` on its own).
+  if p.dst_fd < 0 && p.dst != nil { stream_shutdown(p.dst) }
+  sync.lock(&p.lock)
+  sync.unlock(&p.lock)
+  return 0
+}
+
+pub struct UdpRelayResult {
+  // Client -> target ("in") and target -> client ("out"), in payload bytes and datagrams.
+  bytes_in: i64,
+  bytes_out: i64,
+  datagrams_in: i64,
+  datagrams_out: i64,
+  dropped: i64,
+  rec_in: []u8,
+  rec_out: []u8,
+}
+
+// Relays datagrams between the framed stream `client` and the upstream, which is either the
+// framed stream `up` or (up_fd >= 0) a connected UDP socket, until either side ends or is
+// cut (kill switch, deadline, connector gone). With `record`, keeps bounded printable
+// transcripts of both directions.
+pub fn udp_relay(arena: *mem.Arena, client: *DoorStream, up: *DoorStream, up_fd: isize, record: bool) UdpRelayResult {
+  stop := atomic.AtomicU32{}
+  atomic.store_u32(&stop, 0, atomic.SeqCst)
+  empty: []u8
+  rec_in := empty
+  rec_out := empty
+  if record {
+    rec_in = mem.push_bytes(arena, 8192)
+    rec_out = mem.push_bytes(arena, 8192)
+  }
+  p_in := UdpPump{ lock: sync.mutex(), src: client, src_fd: -1, dst: up, dst_fd: up_fd, stop: &stop, record: record, rec_buf: rec_in }
+  p_out := UdpPump{ lock: sync.mutex(), src: up, src_fd: up_fd, dst: client, dst_fd: -1, stop: &stop, record: record, rec_buf: rec_out }
+  sync.lock(&p_in.lock)
+  no_t: *posix.Thread = nil
+  th := posix.spawn<UdpPump>(arena, 256 * mem.KiB, udp_pump_loop, &p_in) catch no_t
+  sync.unlock(&p_in.lock)
+  if th == nil {
+    stream_shutdown(client)
+    return UdpRelayResult{}
+  }
+  _ = udp_pump_loop(&p_out)
+  stream_shutdown(client)
+  if up != nil && up_fd < 0 { stream_shutdown(up) }
+  _ = posix.join(th) catch {}
+  sync.lock(&p_in.lock)
+  sync.unlock(&p_in.lock)
+  return UdpRelayResult{
+    bytes_in: p_in.bytes_moved,
+    bytes_out: p_out.bytes_moved,
+    datagrams_in: p_in.datagrams,
+    datagrams_out: p_out.datagrams,
+    dropped: p_in.dropped + p_out.dropped,
+    rec_in: rec_in[..p_in.rec_len],
+    rec_out: rec_out[..p_out.rec_len],
+  }
+}
+
+// --- `door connect` for UDP targets: one session per local peer ---
+
+const UdpPeerFree: u8 = 0
+// The peer's tunnel is opening; its datagrams are held in `pending`.
+const UdpPeerStarting: u8 = 1
+const UdpPeerReady: u8 = 2
+// The tunnel is ending; datagrams from the peer are dropped until the slot is free again.
+const UdpPeerClosing: u8 = 3
+
+pub struct UdpPeer {
+  state: u8,
+  addr: socket.Address,
+  // Monotonic time of the last datagram either way.
+  last_active: i64,
+  // The peer's tunnel to the gateway (owned by its thread), set while Ready.
+  stream: *DoorStream,
+  // The main loop is writing a frame to `stream`; the thread waits before freeing it.
+  writing: bool,
+  pending: [32768]u8,
+  pending_len: usize,
+}
+
+pub struct UdpPeerTable {
+  lock: sync.Mutex,
+  cond: sync.Condition,
+  // The local UDP socket replies are sent from.
+  fd: isize,
+  max_peers: usize,
+  idle_ns: i64,
+  // Tunnels that have ended (any reason).
+  finished: u32,
+  peers: [64]UdpPeer,
+}
+
+pub const UdpOfferSent: u8 = 0
+pub const UdpOfferQueued: u8 = 1
+pub const UdpOfferDropped: u8 = 2
+
+// `max_peers` is capped at MaxUdpPeers; `idle_secs` at MaxUdpIdleSecs (<= 0: the default).
+pub fn udp_peer_table_init(t: *UdpPeerTable, fd: isize, max_peers: usize, idle_secs: i64) {
+  t.lock = sync.mutex()
+  t.cond = sync.condition()
+  t.fd = fd
+  t.max_peers = max_peers
+  if t.max_peers == 0 || t.max_peers > t.peers.len { t.max_peers = t.peers.len }
+  secs := idle_secs
+  if secs <= 0 { secs = DefaultUdpIdleSecs }
+  if secs > MaxUdpIdleSecs { secs = MaxUdpIdleSecs }
+  t.idle_ns = secs * time.Second
+  t.finished = 0
+  for i in 0..t.peers.len {
+    t.peers[i].state = UdpPeerFree
+    t.peers[i].stream = nil
+    t.peers[i].writing = false
+    t.peers[i].pending_len = 0
+  }
+}
+
+fn addr_equal(a: *const socket.Address, b: *const socket.Address) bool {
+  if a.length != b.length || a.length > a.bytes.len { return false }
+  for i in 0..a.length {
+    if a.bytes[i] != b.bytes[i] { return false }
+  }
+  return true
+}
+
+// The slot of the live peer at `addr`, or -1.
+pub fn udp_peer_find(t: *UdpPeerTable, addr: *const socket.Address) isize {
+  sync.lock(&t.lock)
+  defer sync.unlock(&t.lock)
+  for i in 0..t.max_peers {
+    if t.peers[i].state != UdpPeerFree && addr_equal(&t.peers[i].addr, addr) { return #cast(isize, i) }
+  }
+  return -1
+}
+
+// Claims a slot for a new peer (state Starting); -1 when MaxUdpPeers are already live.
+pub fn udp_peer_claim(t: *UdpPeerTable, addr: *const socket.Address, now: i64) isize {
+  sync.lock(&t.lock)
+  defer sync.unlock(&t.lock)
+  for i in 0..t.max_peers {
+    p := &t.peers[i]
+    if p.state == UdpPeerFree {
+      p.state = UdpPeerStarting
+      p.addr = addr.*
+      p.last_active = now
+      p.stream = nil
+      p.writing = false
+      p.pending_len = 0
+      return #cast(isize, i)
+    }
+  }
+  return -1
+}
+
+// Frees a claimed slot whose tunnel was never started (authorization failed).
+pub fn udp_peer_abandon(t: *UdpPeerTable, idx: isize) {
+  if idx < 0 { return }
+  sync.lock(&t.lock)
+  p := &t.peers[#cast(usize, idx)]
+  p.state = UdpPeerFree
+  p.pending_len = 0
+  sync.unlock(&t.lock)
+}
+
+fn udp_peer_release(t: *UdpPeerTable, idx: usize) {
+  sync.lock(&t.lock)
+  p := &t.peers[idx]
+  p.state = UdpPeerFree
+  p.stream = nil
+  p.pending_len = 0
+  t.finished += 1
+  sync.condition_broadcast(&t.cond)
+  sync.unlock(&t.lock)
+}
+
+// Peers whose tunnel is opening or open.
+pub fn udp_peers_live(t: *UdpPeerTable) usize {
+  sync.lock(&t.lock)
+  defer sync.unlock(&t.lock)
+  n: usize = 0
+  for i in 0..t.peers.len {
+    if t.peers[i].state != UdpPeerFree { n += 1 }
+  }
+  return n
+}
+
+pub fn udp_peers_finished(t: *UdpPeerTable) u32 {
+  sync.lock(&t.lock)
+  defer sync.unlock(&t.lock)
+  return t.finished
+}
+
+// Closes the tunnels of peers idle for longer than the table's idle timeout. Returns how many.
+pub fn udp_peer_expire(t: *UdpPeerTable, now: i64) usize {
+  n: usize = 0
+  sync.lock(&t.lock)
+  for i in 0..t.peers.len {
+    p := &t.peers[i]
+    if p.state != UdpPeerReady { continue }
+    if now - p.last_active <= t.idle_ns { continue }
+    p.state = UdpPeerClosing
+    if p.stream != nil { stream_shutdown(p.stream) }
+    n += 1
+  }
+  sync.unlock(&t.lock)
+  return n
+}
+
+// Sends one datagram from local peer `idx` toward its target: framed onto its tunnel when it
+// is open, held while it is opening (up to UdpPendingBytes), else dropped. Oversized and
+// empty datagrams are always dropped.
+pub fn udp_peer_offer(t: *UdpPeerTable, idx: isize, data: []const u8, now: i64) u8 {
+  if idx < 0 || data.len == 0 || data.len > MaxUdpDatagram { return UdpOfferDropped }
+  sync.lock(&t.lock)
+  p := &t.peers[#cast(usize, idx)]
+  if p.state == UdpPeerStarting {
+    if p.pending_len + data.len + 2 > p.pending.len {
+      sync.unlock(&t.lock)
+      return UdpOfferDropped
+    }
+    n := udp_encode_frame(p.pending[p.pending_len..], data)
+    p.pending_len += n
+    p.last_active = now
+    sync.unlock(&t.lock)
+    return UdpOfferQueued
+  }
+  if p.state != UdpPeerReady || p.stream == nil {
+    sync.unlock(&t.lock)
+    return UdpOfferDropped
+  }
+  p.writing = true
+  p.last_active = now
+  s := p.stream
+  sync.unlock(&t.lock)
+  frame: [16386]u8
+  n := udp_encode_frame(frame[..], data)
+  ok := true
+  stream_write_all(s, frame[..n]) catch { ok = false }
+  sync.lock(&t.lock)
+  p.writing = false
+  sync.condition_broadcast(&t.cond)
+  sync.unlock(&t.lock)
+  if !ok { return UdpOfferDropped }
+  return UdpOfferSent
+}
+
+struct UdpPeerCtx {
+  arena: *mem.Arena,
+  t: *UdpPeerTable,
+  idx: usize,
+  addr: socket.Address,
+  tunnel_addr: str,
+  session_id: str,
+  grant: str,
+  tls_opts: *const ClientTlsOpts,
+  ready_lock: sync.Mutex,
+}
+
+// Moves the datagrams held while the tunnel opened onto it, then marks the peer Ready.
+fn udp_peer_flush(t: *UdpPeerTable, idx: usize, s: *DoorStream) bool {
+  buf: [32768]u8
+  for {
+    sync.lock(&t.lock)
+    p := &t.peers[idx]
+    n := p.pending_len
+    for k in 0..n { buf[k] = p.pending[k] }
+    p.pending_len = 0
+    if n == 0 {
+      if p.state == UdpPeerStarting {
+        p.stream = s
+        p.state = UdpPeerReady
+      }
+      sync.unlock(&t.lock)
+      return true
+    }
+    sync.unlock(&t.lock)
+    stream_write_all(s, buf[..n]) catch { return false }
+  }
+  return true
+}
+
+// Sends every whole frame in `data` (replies from the target) to the local peer at `to`.
+fn udp_peer_reply(t: *UdpPeerTable, idx: usize, to: *const socket.Address, dec: *UdpFrameDecoder, data: []const u8) {
+  off: usize = 0
+  for off < data.len {
+    st := udp_decode_step(dec, data[off..])
+    off += st.consumed
+    if st.frame && st.len > 0 {
+      _ = socket.send_to(t.fd, dec.buf[..st.len], 0, to.bytes[..to.length]) catch 0
+      sync.lock(&t.lock)
+      t.peers[idx].last_active = time.monotonic()
+      sync.unlock(&t.lock)
+    }
+  }
+}
+
+fn udp_peer_thread(ctx: *UdpPeerCtx) isize {
+  sync.lock(&ctx.ready_lock)
+  sync.unlock(&ctx.ready_lock)
+  arena := ctx.arena
+  t := ctx.t
+  idx := ctx.idx
+  mem.arena_transfer(arena)
+  defer thread_arena_release(arena)
+
+  gw := DoorStream{}
+  opened := false
+  err_text: str = ""
+  conn_ok := true
+  empty_c := net.Connection{}
+  gconn := dial_host_port(arena, ctx.tunnel_addr) catch {
+    conn_ok = false
+    break empty_c
+  }
+  if conn_ok {
+    stream_init_plain(&gw, gconn)
+    opened = true
+    err_text = tunnel_client_handshake(arena, &gw, ctx.tunnel_addr, ctx.session_id, ctx.grant, ctx.tls_opts, "udp")
+  } else {
+    err_text = strings.format(arena, "cannot reach the tunnel port {}", ctx.tunnel_addr)
+  }
+  if err_text.len > 0 {
+    console.eprintln("door udp tunnel (session={}): {}", ctx.session_id, err_text)
+  } else if udp_peer_flush(t, idx, &gw) {
+    dec := UdpFrameDecoder{}
+    rbuf: [16384]u8
+    for {
+      n := stream_read(&gw, rbuf[..]) catch 0
+      if n == 0 { break }
+      udp_peer_reply(t, idx, &ctx.addr, &dec, rbuf[..n])
+    }
+  }
+
+  // Stop the main loop writing to the stream, then free it.
+  sync.lock(&t.lock)
+  t.peers[idx].state = UdpPeerClosing
+  t.peers[idx].stream = nil
+  for t.peers[idx].writing {
+    _ = sync.condition_wait_timeout(&t.cond, &t.lock, 100 * time.Millisecond) catch .TimedOut
+  }
+  sync.unlock(&t.lock)
+  if opened { stream_close(&gw) }
+  udp_peer_release(t, idx)
+  return 0
+}
+
+// Starts the tunnel of claimed peer `idx` over session `session_id` on a new thread. False
+// (and the slot freed) when no thread could be started.
+pub fn udp_peer_spawn(
+  t: *UdpPeerTable,
+  idx: isize,
+  tunnel_addr: str,
+  session_id: str,
+  grant_token: str,
+  tls_opts: *const ClientTlsOpts,
+) bool {
+  if idx < 0 { return false }
+  a := thread_arena_alloc()
+  ctx := mem.push<UdpPeerCtx>(a)
+  ctx.arena = a
+  ctx.t = t
+  ctx.idx = #cast(usize, idx)
+  sync.lock(&t.lock)
+  ctx.addr = t.peers[ctx.idx].addr
+  sync.unlock(&t.lock)
+  ctx.tunnel_addr = strings.clone(a, tunnel_addr)
+  ctx.session_id = strings.clone(a, session_id)
+  ctx.grant = strings.clone(a, grant_token)
+  ctx.tls_opts = tls_opts
+  ctx.ready_lock = sync.mutex()
+  sync.lock(&ctx.ready_lock)
+  no_t: *posix.Thread = nil
+  th := posix.spawn<UdpPeerCtx>(a, 256 * mem.KiB, udp_peer_thread, ctx) catch no_t
+  sync.unlock(&ctx.ready_lock)
+  if th == nil {
+    thread_arena_release(a)
+    udp_peer_abandon(t, idx)
+    return false
+  }
+  return true
+}
+
+pub struct UdpRecv {
+  count: usize,
+  ok: bool,
+  timed_out: bool,
+}
+
+// Waits at most `timeout_ns` for one datagram on the local socket. A datagram larger than
+// `buf` minus one byte shows up as count == buf.len (truncated): treat it as oversized.
+pub fn udp_local_recv(fd: isize, buf: []u8, from: *socket.Address, timeout_ns: i64) UdpRecv {
+  ev: i16 = socket.wait(fd, socket.PollReadable, timeout_ns) catch -1
+  if ev < 0 { return UdpRecv{} }
+  if ev == 0 { return UdpRecv{ timed_out: true } }
+  alen: u32 = 0
+  ok := true
+  n := socket.receive_from(fd, buf, 0, from.bytes[..], &alen) catch {
+    ok = false
+    break 0
+  }
+  if !ok { return UdpRecv{ timed_out: true } }
+  from.length = alen
+  if from.length > from.bytes.len { from.length = from.bytes.len }
+  return UdpRecv{ count: n, ok: true }
+}
+
+pub fn udp_addr_text(arena: *mem.Arena, a: *const socket.Address) str {
+  ip := socket.address_ip(a)
+  buf := mem.push_bytes(arena, 64)
+  t := socket.ip_text(buf, ip)
+  return strings.format(arena, "{}:{}", t, ip.port)
+}
