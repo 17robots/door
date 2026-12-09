@@ -145,14 +145,6 @@ fn cert_subject_of(identity: str) str {
   return identity
 }
 
-// Requests left pending by a door before 0.3.0 carry no requester credential, so neither
-// approval nor grant pickup can be bound to the credential that made them.
-fn request_predates_binding(ar: *const AccessRequestRecord) bool {
-  return !ar.via_cert && ar.requester_token_id.len == 0
-}
-
-const LegacyRequestError: str = "this request predates door 0.3.0 and must be made again"
-
 // Whether the caller holds the credential that made the request: the very same token
 // (door_authenticate only accepts tokens that are not revoked or expired), or, for a request
 // made with a dial certificate, a certificate for the same subject.
@@ -725,11 +717,6 @@ fn d_request_get(res: *http.Response, req: *const http.Request, st: *DoorServerS
     if s.id.len > 0 && bytes.equal(s.status, "authorized") && s.grant_hash.len == 0 && now_unix_secs() < s.expires_at {
       // The grant goes only to the credential that made the request, and only while that
       // credential is still allowed to reach the target.
-      if request_predates_binding(&ar) {
-        sync.unlock(&st.lock)
-        try send_json(res, 409, json_err(arena, LegacyRequestError))
-        return
-      }
       if !is_requesting_credential(&sub, &ar) {
         _ = record_door_audit(st.store, sub.subject, "jit_grant_pickup", ar.target_name, "denied", strings.format(arena, "req={} not the requesting credential", ar.id)) catch {}
         sync.unlock(&st.lock)
@@ -786,11 +773,6 @@ fn d_request_approve(res: *http.Response, req: *const http.Request, st: *DoorSer
   if tgt.name.len == 0 {
     sync.unlock(&st.lock)
     try send_json(res, 404, json_err(arena, strings.format(arena, "target '{}' no longer exists", ar.target_name)))
-    return
-  }
-  if request_predates_binding(&ar) {
-    sync.unlock(&st.lock)
-    try send_json(res, 409, json_err(arena, LegacyRequestError))
     return
   }
   // Re-run the access check against the requester's CURRENT credential and the

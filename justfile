@@ -34,5 +34,8 @@ site:
     {{dyn}} build site --release --output build/door-site
     ./build/door-site . build/site
 
-verify: vet test release
+# Live end-to-end suite against the release binary (scripts/smoke.sh, helpers in scripts/smoke_lib.py)
+smoke: release
     ./scripts/smoke.sh ./build/door
+
+verify: vet test smoke

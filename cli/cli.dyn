@@ -103,10 +103,16 @@ pub fn run(arena: *mem.Arena, args: [][]const u8) i32 {
   if bytes.equal(cmd, "connect") { return cmd_connect(arena, rest) }
   if bytes.equal(cmd, "sessions") { return cmd_sessions(arena, rest) }
   if bytes.equal(cmd, "requests") { return cmd_requests(arena, rest) }
-  if bytes.equal(cmd, "token") || bytes.equal(cmd, "tokens") { return cmd_token(arena, rest) }
-  if bytes.equal(cmd, "connector") || bytes.equal(cmd, "connectors") { return cmd_connector(arena, rest) }
+  if bytes.equal(cmd, "token") { return cmd_token(arena, rest) }
+  if bytes.equal(cmd, "connector") { return cmd_connector(arena, rest) }
   if bytes.equal(cmd, "audit") { return cmd_audit(arena, rest) }
-  if bytes.equal(cmd, "schemas") { return cmd_schemas(arena) }
+  if bytes.equal(cmd, "schemas") {
+    if rest.len > 0 {
+      console.eprintln("usage: door schemas")
+      return 2
+    }
+    return cmd_schemas(arena)
+  }
   if bytes.equal(cmd, "validate") { return cmd_validate(arena, rest) }
 
   console.eprintln("error: unknown command '{}'", cmd)
@@ -122,13 +128,13 @@ fn print_usage() {
   console.println("  door targets  list | add <name> <host:port> [--via c1,c2] ... | rm <name>")
   console.println("  door connect  <target> [--listen-port 19222] [--once] [--udp] [--udp-idle 60] [--via-dial] [--reason TEXT] [--cert FILE] [--wait 300|--no-wait] [--request ID]")
   console.println("  door connector create <name> [--roles R] | list | revoke <name> | roles <name> [R1,R2]")
-  console.println("  door connector run --gateway HOST:9203 --allow [udp:]CIDR|HOST:PORTS,... [--client-tunnels [udp:]TARGET=127.0.0.1:PORT,...] [--token-env VAR | --token-file F] [--insecure-dev]")
+  console.println("  door connector run --gateway HOST:9203 --allow [udp:]CIDR|HOST:PORTS,... [--client-tunnels [udp:]TARGET=127.0.0.1:PORT,...] [--token-file F] [--insecure-dev]")
   console.println("  door sessions list|kill|recording <id>")
   console.println("  door requests list|show|approve|deny <id>")
   console.println("  door token    create [--subject S] [--roles R] [--ttl SECS|--no-expiry] | list | revoke <id>")
   console.println("  door audit    [--verify] | reanchor --confirm <head_hash>")
   console.println("  door validate <door.dcf>")
-  console.println("  door schemas  [install]")
+  console.println("  door schemas")
   console.println("  door self-update [VERSION] [--check] [--force]")
   console.println("")
   console.println("Client TLS (https:// gateways): --ca FILE | DOOR_CA, --pin sha256:HEX | DOOR_PIN (default: system roots)")
@@ -180,14 +186,14 @@ fn print_command_usage(cmd: str) bool {
     console.println("usage: door requests list | show <id> | approve <id> | deny <id>")
     return true
   }
-  if bytes.equal(cmd, "token") || bytes.equal(cmd, "tokens") {
+  if bytes.equal(cmd, "token") {
     console.println("usage: door token create [--subject S] [--roles R] [--ttl SECS|--no-expiry] | list | revoke <id>")
     return true
   }
-  if bytes.equal(cmd, "connector") || bytes.equal(cmd, "connectors") {
+  if bytes.equal(cmd, "connector") {
     console.println("usage: door connector create <name> [--roles R1,R2] | list | revoke <name>")
     console.println("       door connector roles <name> [R1,R2]     (no roles: remove them all)")
-    console.println("       door connector run --gateway HOST:PORT --allow [udp:]CIDR|IP|[IPv6]|HOST:PORTS,... [--token-env VAR | --token-file F]")
+    console.println("       door connector run --gateway HOST:PORT --allow [udp:]CIDR|IP|[IPv6]|HOST:PORTS,... [--token-file F]")
     console.println("                          [--client-tunnels [udp:]TARGET=127.0.0.1:PORT,...] [--ca F | --pin sha256:HEX]")
     console.println("                          [--max-backoff 30] [--insecure-dev]")
     console.println("")
@@ -208,7 +214,7 @@ fn print_command_usage(cmd: str) bool {
     return true
   }
   if bytes.equal(cmd, "schemas") {
-    console.println("usage: door schemas [install]   (writes the DCF schema under $HOME/.door/schemas)")
+    console.println("usage: door schemas   (writes the DCF schema under $HOME/.door/schemas)")
     return true
   }
   if bytes.equal(cmd, "version") || bytes.equal(cmd, "--version") {
@@ -404,7 +410,7 @@ fn cmd_connect(arena: *mem.Arena, args: [][]const u8) i32 {
   if via_dial && cert.len == 0 {
     dial_addr := explicit_dial
     if dial_addr.len == 0 { dial_addr = env_or(arena, "DIAL_ADDR", "http://127.0.0.1:8200") }
-    dial_tok := find_flag(args, "--dial-token", env_or(arena, "DIAL_TOKEN", env_or(arena, "VAULT_TOKEN", "")))
+    dial_tok := find_flag(args, "--dial-token", env_or(arena, "DIAL_TOKEN", ""))
     subj := find_flag(args, "--subject", env_or(arena, "USER", "operator"))
     ttl := parse.value<i64>(find_flag(args, "--cert-ttl", "300")) catch 300
     minted := core.mint_dial_access_cert(arena, dial_addr, dial_tok, subj, target, ttl)
@@ -948,7 +954,7 @@ fn cmd_connector(arena: *mem.Arena, args: [][]const u8) i32 {
 // The connector token, from a 0600 file or an environment variable, never from argv.
 fn read_connector_token(arena: *mem.Arena, args: [][]const u8) str {
   if has_flag(args, "--token") {
-    console.eprintln("error: connector tokens are never accepted on the command line; use --token-env VAR (default DOOR_CONNECTOR_TOKEN) or --token-file FILE")
+    console.eprintln("error: connector tokens are never accepted on the command line; use DOOR_CONNECTOR_TOKEN or --token-file FILE")
     return ""
   }
   file := find_flag(args, "--token-file", "")
@@ -967,16 +973,15 @@ fn read_connector_token(arena: *mem.Arena, args: [][]const u8) str {
     if t.len == 0 { console.eprintln("error: --token-file '{}' is empty", file) }
     return t
   }
-  var := find_flag(args, "--token-env", "DOOR_CONNECTOR_TOKEN")
-  t := env_or(arena, var, "")
-  if t.len == 0 { console.eprintln("error: no connector token: set {} or pass --token-file FILE (mode 0600)", var) }
+  t := env_or(arena, "DOOR_CONNECTOR_TOKEN", "")
+  if t.len == 0 { console.eprintln("error: no connector token: set DOOR_CONNECTOR_TOKEN or pass --token-file FILE (mode 0600)") }
   return t
 }
 
 fn cmd_connector_run(arena: *mem.Arena, args: [][]const u8) i32 {
   gw := find_flag(args, "--gateway", env_or(arena, "DOOR_CONNECTOR_GATEWAY", ""))
   if gw.len == 0 || core.host_of(gw).len == 0 || core.find_byte(gw, ':') >= gw.len {
-    console.eprintln("usage: door connector run --gateway HOST:PORT --allow [udp:]CIDR|IP|HOST:PORTS,... [--client-tunnels [udp:]TARGET=127.0.0.1:PORT,...] [--token-env VAR | --token-file F] [--ca F | --pin sha256:HEX] [--insecure-dev]")
+    console.eprintln("usage: door connector run --gateway HOST:PORT --allow [udp:]CIDR|IP|HOST:PORTS,... [--client-tunnels [udp:]TARGET=127.0.0.1:PORT,...] [--token-file F] [--ca F | --pin sha256:HEX] [--insecure-dev]")
     return 2
   }
   token := read_connector_token(arena, args)

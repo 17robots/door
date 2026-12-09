@@ -625,13 +625,13 @@ fn test_jit_pickup_bound_to_requesting_credential() {
   sib := api(arena, &st, d_request_get, "GET", "/v1/requests/:id", b2, rid2, "")
   testing.expect(sib.status == 403 && !bytes.contains(sib.body, "grant_token"), sib.body)
 
-  // A request left pending by a door before 0.3.0 has no requester credential.
-  _ = create_access_request(&store, &AccessRequestRecord{ id: "req_legacy", subject: "bob", target_name: "db", status: "pending", created_at: now_unix_secs() }) catch {}
-  lg := api(arena, &st, d_request_approve, "POST", "/v1/requests/:id/approve", adm, "req_legacy", "{}")
-  testing.expect(lg.status == 409 && bytes.contains(lg.body, "predates door 0.3.0 and must be made again"), lg.body)
+  // A request with no recorded requester credential cannot be approved.
+  _ = create_access_request(&store, &AccessRequestRecord{ id: "req_nocred", subject: "bob", target_name: "db", status: "pending", created_at: now_unix_secs() }) catch {}
+  lg := api(arena, &st, d_request_approve, "POST", "/v1/requests/:id/approve", adm, "req_nocred", "{}")
+  testing.expect(lg.status == 403, lg.body)
   empty_l := AccessRequestRecord{}
-  still := get_access_request(arena, &store, "req_legacy") catch empty_l
-  testing.expect(bytes.equal(still.status, "pending"), "legacy request is left pending")
+  still := get_access_request(arena, &store, "req_nocred") catch empty_l
+  testing.expect(bytes.equal(still.status, "pending"), "a request without a requester credential is left pending")
 }
 
 // Fixes 6 and 7: a dial-cert caller is `dial:<subject>` everywhere ownership is compared, and
