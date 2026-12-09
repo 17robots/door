@@ -240,7 +240,7 @@ fn bc_roles(c: *BodyCheck, obj: *const json.Value, key: str, fallback: str) str 
     bc_fail(c, key, "must be a string or an array of strings")
     return fallback
   }
-  items := array.make<str>(c.arena)
+  items := array.make_in<str>(c.arena)
   for i in 0..json.count(v) {
     e := json.at(v, i)
     if json.kind(e) != .String {
@@ -330,17 +330,16 @@ fn d_targets_list(res: *http.Response, req: *const http.Request, st: *DoorServer
   sync.lock(&st.lock)
   tgts := list_targets(arena, st.store) catch []
   sync.unlock(&st.lock)
-  b := strings.Builder{}
-  strings.append(arena, &b, "{\"targets\":[")
+  b := strings.Builder{ arena: arena }
+  strings.push(&b, "{\"targets\":[")
   for i in 0..tgts.len {
-    if i > 0 { strings.append(arena, &b, ",") }
+    if i > 0 { strings.push(&b, ",") }
     t := &tgts[i]
     ra: str = "false"
     if t.require_approval { ra = "true" }
     rs: str = "false"
     if t.record_session { rs = "true" }
-    strings.append(
-      arena,
+    strings.push(
       &b,
       strings.format(
       arena,
@@ -358,7 +357,7 @@ fn d_targets_list(res: *http.Response, req: *const http.Request, st: *DoorServer
     ),
     )
   }
-  strings.append(arena, &b, "]}")
+  strings.push(&b, "]}")
   try send_json(res, 200, strings.bytes(&b))
 }
 
@@ -589,13 +588,12 @@ fn d_sessions_list(res: *http.Response, req: *const http.Request, st: *DoorServe
   sync.lock(&st.lock)
   sess := list_sessions_scoped(arena, st.store, 100, sub.subject, subject_is_admin(&sub)) catch []
   sync.unlock(&st.lock)
-  b := strings.Builder{}
-  strings.append(arena, &b, "{\"sessions\":[")
+  b := strings.Builder{ arena: arena }
+  strings.push(&b, "{\"sessions\":[")
   for i in 0..sess.len {
-    if i > 0 { strings.append(arena, &b, ",") }
+    if i > 0 { strings.push(&b, ",") }
     s := &sess[i]
-    strings.append(
-      arena,
+    strings.push(
       &b,
       strings.format(
       arena,
@@ -614,7 +612,7 @@ fn d_sessions_list(res: *http.Response, req: *const http.Request, st: *DoorServe
     ),
     )
   }
-  strings.append(arena, &b, "]}")
+  strings.push(&b, "]}")
   try send_json(res, 200, strings.bytes(&b))
 }
 
@@ -681,13 +679,13 @@ fn d_requests_list(res: *http.Response, req: *const http.Request, st: *DoorServe
   sync.lock(&st.lock)
   reqs := list_access_requests_scoped(arena, st.store, sub.subject, subject_is_admin(&sub)) catch []
   sync.unlock(&st.lock)
-  b := strings.Builder{}
-  strings.append(arena, &b, "{\"requests\":[")
+  b := strings.Builder{ arena: arena }
+  strings.push(&b, "{\"requests\":[")
   for i in 0..reqs.len {
-    if i > 0 { strings.append(arena, &b, ",") }
-    strings.append(arena, &b, request_json(arena, &reqs[i]))
+    if i > 0 { strings.push(&b, ",") }
+    strings.push(&b, request_json(arena, &reqs[i]))
   }
-  strings.append(arena, &b, "]}")
+  strings.push(&b, "]}")
   try send_json(res, 200, strings.bytes(&b))
 }
 
@@ -886,16 +884,16 @@ fn d_tokens_list(res: *http.Response, req: *const http.Request, st: *DoorServerS
   sync.lock(&st.lock)
   toks := list_door_tokens(arena, st.store) catch []
   sync.unlock(&st.lock)
-  b := strings.Builder{}
-  strings.append(arena, &b, "{\"tokens\":[")
+  b := strings.Builder{ arena: arena }
+  strings.push(&b, "{\"tokens\":[")
   for i in 0..toks.len {
-    if i > 0 { strings.append(arena, &b, ",") }
+    if i > 0 { strings.push(&b, ",") }
     t := &toks[i]
     rv: str = "false"
     if t.revoked { rv = "true" }
-    strings.append(arena, &b, strings.format(arena, "{{\"id\":{},\"subject\":{},\"roles\":{},\"expires_at\":{},\"revoked\":{}}}", json.write_string(arena, t.id), json.write_string(arena, t.subject), json.write_string(arena, t.roles), t.expires_at, rv))
+    strings.push(&b, strings.format(arena, "{{\"id\":{},\"subject\":{},\"roles\":{},\"expires_at\":{},\"revoked\":{}}}", json.write_string(arena, t.id), json.write_string(arena, t.subject), json.write_string(arena, t.roles), t.expires_at, rv))
   }
-  strings.append(arena, &b, "]}")
+  strings.push(&b, "]}")
   try send_json(res, 200, strings.bytes(&b))
 }
 
@@ -987,14 +985,14 @@ fn d_audit_list(res: *http.Response, req: *const http.Request, st: *DoorServerSt
   sync.lock(&st.lock)
   recs := list_door_audit_scoped(arena, st.store, 100, sub.subject, subject_is_admin(&sub)) catch []
   sync.unlock(&st.lock)
-  b := strings.Builder{}
-  strings.append(arena, &b, "{\"audit\":[")
+  b := strings.Builder{ arena: arena }
+  strings.push(&b, "{\"audit\":[")
   for i in 0..recs.len {
-    if i > 0 { strings.append(arena, &b, ",") }
+    if i > 0 { strings.push(&b, ",") }
     a := &recs[i]
-    strings.append(arena, &b, strings.format(arena, "{{\"id\":{},\"subject\":{},\"action\":{},\"target\":{},\"outcome\":{},\"detail\":{},\"created_at\":{},\"entry_hash\":{},\"hash_version\":{}}}", a.id, json.write_string(arena, a.subject), json.write_string(arena, a.action), json.write_string(arena, a.target), json.write_string(arena, a.outcome), json.write_string(arena, a.detail), a.created_at, json.write_string(arena, a.entry_hash), a.hash_version))
+    strings.push(&b, strings.format(arena, "{{\"id\":{},\"subject\":{},\"action\":{},\"target\":{},\"outcome\":{},\"detail\":{},\"created_at\":{},\"entry_hash\":{},\"hash_version\":{}}}", a.id, json.write_string(arena, a.subject), json.write_string(arena, a.action), json.write_string(arena, a.target), json.write_string(arena, a.outcome), json.write_string(arena, a.detail), a.created_at, json.write_string(arena, a.entry_hash), a.hash_version))
   }
-  strings.append(arena, &b, "]}")
+  strings.push(&b, "]}")
   try send_json(res, 200, strings.bytes(&b))
 }
 
@@ -1104,13 +1102,13 @@ fn d_connectors_list(res: *http.Response, req: *const http.Request, st: *DoorSer
   sync.lock(&st.lock)
   cons := list_connectors(arena, st.store) catch []
   sync.unlock(&st.lock)
-  b := strings.Builder{}
-  strings.append(arena, &b, "{\"connectors\":[")
+  b := strings.Builder{ arena: arena }
+  strings.push(&b, "{\"connectors\":[")
   for i in 0..cons.len {
-    if i > 0 { strings.append(arena, &b, ",") }
-    strings.append(arena, &b, connector_json(arena, st, &cons[i]))
+    if i > 0 { strings.push(&b, ",") }
+    strings.push(&b, connector_json(arena, st, &cons[i]))
   }
-  strings.append(arena, &b, "]}")
+  strings.push(&b, "]}")
   try send_json(res, 200, strings.bytes(&b))
 }
 

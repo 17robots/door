@@ -23,6 +23,7 @@ use "std/net"
 use "std/net/dns"
 use "std/net/socket"
 use "std/sync"
+use "std/thread"
 use "std/thread/posix"
 use "std/time"
 
@@ -158,7 +159,7 @@ struct TunnelPipe {
   rec_len: usize,
 }
 
-fn tunnel_pipe_loop(p: *TunnelPipe) isize {
+fn tunnel_pipe_loop(p: *TunnelPipe) {
   sync.lock(&p.lock)
   sync.unlock(&p.lock)
   buf: [8192]u8
@@ -174,7 +175,6 @@ fn tunnel_pipe_loop(p: *TunnelPipe) isize {
   stream_close_write(p.dst)
   sync.lock(&p.lock)
   sync.unlock(&p.lock)
-  return 0
 }
 
 struct TunnelConnCtx {
@@ -227,14 +227,13 @@ pub fn tunnel_reap_expired(ts: *TunnelServer, now: i64) usize {
   return n
 }
 
-fn tunnel_reaper_loop(ts: *TunnelServer) isize {
+fn tunnel_reaper_loop(ts: *TunnelServer) {
   sync.lock(&ts.slots_lock)
   sync.unlock(&ts.slots_lock)
   for atomic.load_u32(&ts.running, atomic.SeqCst) != 0 {
     _ = tunnel_reap_expired(ts, now_unix_secs())
     time.sleep(200 * time.Millisecond)
   }
-  return 0
 }
 
 fn tunnel_unregister_active(ts: *TunnelServer, slot: isize) {
@@ -280,7 +279,7 @@ pub fn tunnel_kill_connector(ts: *TunnelServer, connector: str) usize {
   return n
 }
 
-fn tunnel_handle_conn(ctx: *TunnelConnCtx) isize {
+fn tunnel_handle_conn(ctx: *TunnelConnCtx) {
   sync.lock(&ctx.ready_lock)
   sync.unlock(&ctx.ready_lock)
   arena := ctx.arena
@@ -298,7 +297,7 @@ fn tunnel_handle_conn(ctx: *TunnelConnCtx) isize {
   // 0. TLS (when the gateway has a certificate).
   if ts.tls_ctx != nil {
     terr := tls_stream_accept(arena, client, ts.tls_ctx, TunnelHandshakeTimeout)
-    if terr.len > 0 { return 0 }
+    if terr.len > 0 { return }
   }
 
   // 1. Read handshake line: "DOOR-V1 <session_id> <grant_token>\n"
@@ -307,13 +306,13 @@ fn tunnel_handle_conn(ctx: *TunnelConnCtx) isize {
   line := trim_ascii(lr.line)
   if !lr.ok || !bytes.starts_with(line, "DOOR-V1 ") {
     stream_write_all(client, "ERR invalid handshake\n") catch {}
-    return 0
+    return
   }
   rest := trim_ascii(line[8..])
   sp := find_byte(rest, ' ')
   if sp == 0 || sp + 1 >= rest.len {
     stream_write_all(client, "ERR missing session_id or grant\n") catch {}
-    return 0
+    return
   }
   sid := rest[..sp]
   tail := trim_ascii(rest[sp + 1..])
@@ -323,7 +322,7 @@ fn tunnel_handle_conn(ctx: *TunnelConnCtx) isize {
   if sp2 < tail.len { transport = trim_ascii(tail[sp2 + 1..]) }
   if !bytes.equal(transport, "tcp") && !bytes.equal(transport, "udp") {
     stream_write_all(client, "ERR unknown transport (tcp or udp)\n") catch {}
-    return 0
+    return
   }
   use_udp := bytes.equal(transport, "udp")
   ghash := sha256_hex(arena, grant)
@@ -335,18 +334,18 @@ fn tunnel_handle_conn(ctx: *TunnelConnCtx) isize {
   if sess.id.len == 0 || sess.grant_hash.len == 0 || !bytes.equal(sess.grant_hash, ghash) {
     sync.unlock(ts.store_lock)
     stream_write_all(client, "ERR unauthorized session grant\n") catch {}
-    return 0
+    return
   }
   if !bytes.equal(sess.status, "authorized") {
     sync.unlock(ts.store_lock)
     stream_write_all(client, "ERR session already used or revoked\n") catch {}
-    return 0
+    return
   }
   if now_unix_secs() >= sess.expires_at {
     _ = update_session_state(ts.store, sid, "expired", 0, 0, "", now_unix_secs()) catch {}
     sync.unlock(ts.store_lock)
     stream_write_all(client, "ERR session grant expired\n") catch {}
-    return 0
+    return
   }
   empty_t := TargetRecord{}
   tgt := get_target(arena, ts.store, sess.target_name) catch empty_t
@@ -355,7 +354,7 @@ fn tunnel_handle_conn(ctx: *TunnelConnCtx) isize {
     update_session_state(ts.store, sid, "failed", 0, 0, "", now_unix_secs()) catch {}
     sync.unlock(ts.store_lock)
     stream_write_all(client, "ERR target no longer exists\n") catch {}
-    return 0
+    return
   }
   // A UDP-only target never gets a TCP stream, and a TCP target never gets datagrams.
   wrong_transport: str = ""
@@ -369,7 +368,7 @@ fn tunnel_handle_conn(ctx: *TunnelConnCtx) isize {
     record_door_audit(ts.store, sess.subject, "session_connect", sess.target_name, "denied", strings.format(arena, "sid={} transport={} protocol={}", sid, transport, tgt.protocol)) catch {}
     sync.unlock(ts.store_lock)
     stream_write_all(client, wrong_transport) catch {}
-    return 0
+    return
   }
   record_on := tgt.record_session
   via := tgt.via
@@ -398,7 +397,7 @@ fn tunnel_handle_conn(ctx: *TunnelConnCtx) isize {
       update_session_state(ts.store, sid, "failed", 0, 0, "", now_unix_secs()) catch {}
       sync.unlock(ts.store_lock)
       stream_write_all(client, strings.format(arena, "ERR backend target unreachable: {}\n", cu.error)) catch {}
-      return 0
+      return
     }
     upstream = cu.stream
     up_pending = cu.pending
@@ -411,14 +410,14 @@ fn tunnel_handle_conn(ctx: *TunnelConnCtx) isize {
       stream_write_all(client, "ERR backend target unreachable\n") catch {}
       break -1
     }
-    if udp_fd < 0 { return 0 }
+    if udp_fd < 0 { return }
   } else {
     dconn := connect_host_port_v4(arena, sess.target_address) catch {
       sync.lock(ts.store_lock)
       update_session_state(ts.store, sid, "failed", 0, 0, "", now_unix_secs()) catch {}
       sync.unlock(ts.store_lock)
       stream_write_all(client, "ERR backend target unreachable\n") catch {}
-      return 0
+      return
     }
     stream_init_plain(&direct, dconn)
     direct_open = true
@@ -431,7 +430,7 @@ fn tunnel_handle_conn(ctx: *TunnelConnCtx) isize {
   slot := tunnel_register_active(ts, sid, stream_fd(client), up_fd, sess.expires_at, via_name)
   if slot < 0 {
     stream_write_all(client, "ERR gateway at capacity\n") catch {}
-    return 0
+    return
   }
   defer tunnel_unregister_active(ts, slot)
   if ts.test_gate != nil {
@@ -456,10 +455,10 @@ fn tunnel_handle_conn(ctx: *TunnelConnCtx) isize {
   sync.unlock(ts.store_lock)
   if !activated {
     stream_write_all(client, "ERR session already used or revoked\n") catch {}
-    return 0
+    return
   }
 
-  stream_write_all(client, "OK\n") catch { return 0 }
+  stream_write_all(client, "OK\n") catch { return }
 
   if use_udp {
     // 4u. Datagrams both ways until either side ends or the session is cut.
@@ -471,7 +470,7 @@ fn tunnel_handle_conn(ctx: *TunnelConnCtx) isize {
       urec = strings.format(arena, "--- CLIENT -> TARGET (udp) ---\n{}\n--- TARGET -> CLIENT (udp) ---\n{}", rr.rec_in, rr.rec_out)
     }
     tunnel_finish(arena, ts, sid, &sess, rr.bytes_in, rr.bytes_out, urec, strings.format(arena, " transport=udp datagrams_in={} datagrams_out={} dropped={}", rr.datagrams_in, rr.datagrams_out, rr.dropped))
-    return 0
+    return
   }
 
   // 4. Full-duplex audited TCP streaming with bounded transcript capture
@@ -482,9 +481,9 @@ fn tunnel_handle_conn(ctx: *TunnelConnCtx) isize {
 
   sync.lock(&p_in.lock)
   no_t: *posix.Thread = nil
-  th := posix.spawn<TunnelPipe>(arena, 256 * mem.KiB, tunnel_pipe_loop, &p_in) catch no_t
+  th := posix.spawn<TunnelPipe>(arena, tunnel_pipe_loop, &p_in, thread.SpawnOptions{ stack_size: 256 * mem.KiB }) catch no_t
   sync.unlock(&p_in.lock)
-  _ = tunnel_pipe_loop(&p_out)
+  tunnel_pipe_loop(&p_out)
   stream_shutdown(client)
   stream_shutdown(upstream)
   if th != nil {
@@ -499,7 +498,7 @@ fn tunnel_handle_conn(ctx: *TunnelConnCtx) isize {
   }
 
   tunnel_finish(arena, ts, sid, &sess, p_in.bytes_moved, p_out.bytes_moved, rec_str, "")
-  return 0
+  return
 }
 
 // Records the end of a tunnel: final status (closed / terminated / expired), byte counts,
@@ -519,7 +518,7 @@ fn tunnel_finish(arena: *mem.Arena, ts: *TunnelServer, sid: str, sess: *const Se
   sync.unlock(ts.store_lock)
 }
 
-fn tunnel_accept_loop(ts: *TunnelServer) isize {
+fn tunnel_accept_loop(ts: *TunnelServer) {
   sync.lock(&ts.slots_lock)
   sync.unlock(&ts.slots_lock)
   for atomic.load_u32(&ts.running, atomic.SeqCst) != 0 {
@@ -540,7 +539,7 @@ fn tunnel_accept_loop(ts: *TunnelServer) isize {
     sync.lock(&ctx.ready_lock)
     _ = atomic.fetch_add_u32(&ts.active_conns, 1, atomic.SeqCst)
     no_t: *posix.Thread = nil
-    t := posix.spawn<TunnelConnCtx>(c_arena, 256 * mem.KiB, tunnel_handle_conn, ctx) catch no_t
+    t := posix.spawn<TunnelConnCtx>(c_arena, tunnel_handle_conn, ctx, thread.SpawnOptions{ stack_size: 256 * mem.KiB }) catch no_t
     if t != nil {
       sync.unlock(&ctx.ready_lock)
     } else {
@@ -550,7 +549,6 @@ fn tunnel_accept_loop(ts: *TunnelServer) isize {
       thread_arena_release(c_arena)
     }
   }
-  return 0
 }
 
 pub fn start_tunnel_server(
@@ -594,9 +592,9 @@ pub fn start_tunnel_server_with(
   atomic.store_u32(&ts.active_conns, 0, atomic.SeqCst)
   sync.lock(&ts.slots_lock)
   no_t: *posix.Thread = nil
-  ts.thread = posix.spawn<TunnelServer>(own, 256 * mem.KiB, tunnel_accept_loop, ts) catch no_t
+  ts.thread = posix.spawn<TunnelServer>(own, tunnel_accept_loop, ts, thread.SpawnOptions{ stack_size: 256 * mem.KiB }) catch no_t
   if ts.thread != nil {
-    ts.reaper = posix.spawn<TunnelServer>(own, 128 * mem.KiB, tunnel_reaper_loop, ts) catch no_t
+    ts.reaper = posix.spawn<TunnelServer>(own, tunnel_reaper_loop, ts, thread.SpawnOptions{ stack_size: 128 * mem.KiB }) catch no_t
   }
   sync.unlock(&ts.slots_lock)
   if ts.thread == nil || ts.reaper == nil {
@@ -751,7 +749,7 @@ struct LocalTunnelCtx {
   ready_lock: sync.Mutex,
 }
 
-fn local_tunnel_thread(ctx: *LocalTunnelCtx) isize {
+fn local_tunnel_thread(ctx: *LocalTunnelCtx) {
   sync.lock(&ctx.ready_lock)
   sync.unlock(&ctx.ready_lock)
   arena := ctx.arena
@@ -765,10 +763,9 @@ fn local_tunnel_thread(ctx: *LocalTunnelCtx) isize {
     _ = atomic.fetch_sub_u32(&lt.active, 1, atomic.SeqCst)
   }
   local_tunnel_serve(arena, &local, ctx.tunnel_addr, ctx.session_id, ctx.grant, ctx.tls_opts) catch {
-    return 0
+    return
   }
   _ = atomic.fetch_add_u32(&lt.served, 1, atomic.SeqCst)
-  return 0
 }
 
 // Takes ownership of the accepted local `conn` and carries it over its own gateway session on
@@ -800,7 +797,7 @@ pub fn local_tunnel_spawn(
   ctx.ready_lock = sync.mutex()
   sync.lock(&ctx.ready_lock)
   no_t: *posix.Thread = nil
-  t := posix.spawn<LocalTunnelCtx>(a, 256 * mem.KiB, local_tunnel_thread, ctx) catch no_t
+  t := posix.spawn<LocalTunnelCtx>(a, local_tunnel_thread, ctx, thread.SpawnOptions{ stack_size: 256 * mem.KiB }) catch no_t
   sync.unlock(&ctx.ready_lock)
   if t == nil {
     _ = atomic.fetch_sub_u32(&lt.active, 1, atomic.SeqCst)
@@ -817,9 +814,9 @@ pub fn splice_streams(arena: *mem.Arena, a: *DoorStream, b: *DoorStream) {
   p2 := TunnelPipe{ lock: sync.mutex(), src: b, dst: a }
   sync.lock(&p1.lock)
   no_t: *posix.Thread = nil
-  th := posix.spawn<TunnelPipe>(arena, 256 * mem.KiB, tunnel_pipe_loop, &p1) catch no_t
+  th := posix.spawn<TunnelPipe>(arena, tunnel_pipe_loop, &p1, thread.SpawnOptions{ stack_size: 256 * mem.KiB }) catch no_t
   sync.unlock(&p1.lock)
-  _ = tunnel_pipe_loop(&p2)
+  tunnel_pipe_loop(&p2)
   stream_shutdown(a)
   stream_shutdown(b)
   if th != nil {

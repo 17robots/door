@@ -121,11 +121,11 @@ pub struct LineRead {
 pub fn stream_read_line(s: *DoorStream, buf: []u8, timeout_ns: i64) LineRead {
   n: usize = 0
   one: [1]u8
-  start := time.monotonic()
+  start := time.monotonic_ns()
   for {
     left: i64 = -1
     if timeout_ns >= 0 {
-      left = timeout_ns - (time.monotonic() - start)
+      left = timeout_ns - (time.monotonic_ns() - start)
       if left <= 0 { return LineRead{ timed_out: true } }
     }
     r := stream_read_timeout(s, one[..], left) catch { return LineRead{} }
@@ -208,11 +208,11 @@ pub fn line_buf_read(s: *DoorStream, lb: *LineBuf, timeout_ns: i64) LineRead {
     lb.ready = false
   }
   one: [1]u8
-  start := time.monotonic()
+  start := time.monotonic_ns()
   for {
     left: i64 = -1
     if timeout_ns >= 0 {
-      left = timeout_ns - (time.monotonic() - start)
+      left = timeout_ns - (time.monotonic_ns() - start)
       if left < 0 { left = 0 }
     }
     r := stream_read_timeout(s, one[..], left) catch { return LineRead{} }

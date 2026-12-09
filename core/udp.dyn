@@ -291,7 +291,7 @@ fn udp_pump_feed(p: *UdpPump, dec: *UdpFrameDecoder, data: []const u8, frame_buf
   return true
 }
 
-fn udp_pump_loop(p: *UdpPump) isize {
+fn udp_pump_loop(p: *UdpPump) {
   sync.lock(&p.lock)
   sync.unlock(&p.lock)
   frame: [16386]u8
@@ -345,7 +345,7 @@ fn udp_pump_loop(p: *UdpPump) isize {
   if p.dst_fd < 0 && p.dst != nil { stream_shutdown(p.dst) }
   sync.lock(&p.lock)
   sync.unlock(&p.lock)
-  return 0
+  return
 }
 
 pub struct UdpRelayResult {
@@ -377,7 +377,7 @@ pub fn udp_relay(arena: *mem.Arena, client: *DoorStream, up: *DoorStream, up_fd:
   p_out := UdpPump{ lock: sync.mutex(), src: up, src_fd: up_fd, dst: client, dst_fd: -1, stop: &stop, record: record, rec_buf: rec_out }
   sync.lock(&p_in.lock)
   no_t: *posix.Thread = nil
-  th := posix.spawn<UdpPump>(arena, 256 * mem.KiB, udp_pump_loop, &p_in) catch no_t
+  th := posix.spawn<UdpPump>(arena, udp_pump_loop, &p_in, thread.SpawnOptions{ stack_size: 256 * mem.KiB }) catch no_t
   sync.unlock(&p_in.lock)
   if th == nil {
     stream_shutdown(client)
@@ -631,13 +631,13 @@ fn udp_peer_reply(t: *UdpPeerTable, idx: usize, to: *const socket.Address, dec: 
     if st.frame && st.len > 0 {
       _ = socket.send_to(t.fd, dec.buf[..st.len], 0, to.bytes[..to.length]) catch 0
       sync.lock(&t.lock)
-      t.peers[idx].last_active = time.monotonic()
+      t.peers[idx].last_active = time.monotonic_ns()
       sync.unlock(&t.lock)
     }
   }
 }
 
-fn udp_peer_thread(ctx: *UdpPeerCtx) isize {
+fn udp_peer_thread(ctx: *UdpPeerCtx) {
   sync.lock(&ctx.ready_lock)
   sync.unlock(&ctx.ready_lock)
   arena := ctx.arena
@@ -684,7 +684,7 @@ fn udp_peer_thread(ctx: *UdpPeerCtx) isize {
   sync.unlock(&t.lock)
   if opened { stream_close(&gw) }
   udp_peer_release(t, idx)
-  return 0
+  return
 }
 
 // Starts the tunnel of claimed peer `idx` over session `session_id` on a new thread. False
@@ -713,7 +713,7 @@ pub fn udp_peer_spawn(
   ctx.ready_lock = sync.mutex()
   sync.lock(&ctx.ready_lock)
   no_t: *posix.Thread = nil
-  th := posix.spawn<UdpPeerCtx>(a, 256 * mem.KiB, udp_peer_thread, ctx) catch no_t
+  th := posix.spawn<UdpPeerCtx>(a, udp_peer_thread, ctx, thread.SpawnOptions{ stack_size: 256 * mem.KiB }) catch no_t
   sync.unlock(&ctx.ready_lock)
   if th == nil {
     thread_arena_release(a)

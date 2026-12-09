@@ -23,6 +23,7 @@ use "std/net/http"
 use "std/net/socket"
 use "std/sync"
 use "std/testing"
+use "std/thread"
 use "std/thread/posix"
 use "std/time"
 use sq "vendor/sqlite"
@@ -81,7 +82,7 @@ struct HoldSrv {
   stop: atomic.AtomicU32,
 }
 
-fn hold_srv_loop(h: *HoldSrv) isize {
+fn hold_srv_loop(h: *HoldSrv) {
   sync.lock(&h.lock)
   sync.unlock(&h.lock)
   for atomic.load_u32(&h.stop, atomic.SeqCst) == 0 {
@@ -95,7 +96,6 @@ fn hold_srv_loop(h: *HoldSrv) isize {
   }
   sync.lock(&h.lock)
   sync.unlock(&h.lock)
-  return 0
 }
 
 fn handshake(arena: *mem.Arena, port: u16, sid: str, grant: str) net.Connection {
@@ -144,7 +144,7 @@ fn test_tunnel_capacity_terminate_and_deadline() {
   hs := HoldSrv{ lock: sync.mutex(), listener: hl }
   sync.lock(&hs.lock)
   no_t: *posix.Thread = nil
-  hth := posix.spawn<HoldSrv>(arena, 256 * mem.KiB, hold_srv_loop, &hs) catch no_t
+  hth := posix.spawn<HoldSrv>(arena, hold_srv_loop, &hs, thread.SpawnOptions{ stack_size: 256 * mem.KiB }) catch no_t
   sync.unlock(&hs.lock)
   testing.expect(hth != nil, "hold thread spawned")
 
@@ -735,7 +735,7 @@ fn test_terminate_inside_register_activate_window() {
   hs := HoldSrv{ lock: sync.mutex(), listener: hl }
   sync.lock(&hs.lock)
   no_t: *posix.Thread = nil
-  hth := posix.spawn<HoldSrv>(arena, 256 * mem.KiB, hold_srv_loop, &hs) catch no_t
+  hth := posix.spawn<HoldSrv>(arena, hold_srv_loop, &hs, thread.SpawnOptions{ stack_size: 256 * mem.KiB }) catch no_t
   sync.unlock(&hs.lock)
 
   store := open_mem_store(arena)

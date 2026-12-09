@@ -14,6 +14,7 @@ use "std/net/http"
 use "std/net/socket"
 use "std/sync"
 use "std/testing"
+use "std/thread"
 use "std/thread/posix"
 use "std/time"
 
@@ -312,7 +313,7 @@ struct MultiEcho {
   stop: atomic.AtomicU32,
 }
 
-fn multi_echo_loop(e: *MultiEcho) isize {
+fn multi_echo_loop(e: *MultiEcho) {
   sync.lock(&e.lock)
   sync.unlock(&e.lock)
   for atomic.load_u32(&e.stop, atomic.SeqCst) == 0 {
@@ -330,7 +331,6 @@ fn multi_echo_loop(e: *MultiEcho) isize {
     _ = net.connection_read(&c, buf[..]) catch 0
     net.connection_close(&c)
   }
-  return 0
 }
 
 struct AgentRunner {
@@ -341,7 +341,7 @@ struct AgentRunner {
   rc: i32,
 }
 
-fn agent_runner_loop(r: *AgentRunner) isize {
+fn agent_runner_loop(r: *AgentRunner) {
   sync.lock(&r.lock)
   sync.unlock(&r.lock)
   // Like `door connector run`, the agent owns its arena on its own thread.
@@ -349,7 +349,6 @@ fn agent_runner_loop(r: *AgentRunner) isize {
   r.rc = run_connector(a, &r.agent)
   thread_arena_release(a)
   atomic.store_u32(&r.done, 1, atomic.SeqCst)
-  return 0
 }
 
 fn start_agent(arena: *mem.Arena, r: *AgentRunner, token: str, allow: str, gw_port: u16) *posix.Thread {
@@ -365,7 +364,7 @@ fn start_agent(arena: *mem.Arena, r: *AgentRunner, token: str, allow: str, gw_po
   connector_agent_init(&r.agent, cfg)
   sync.lock(&r.lock)
   no_t: *posix.Thread = nil
-  t := posix.spawn<AgentRunner>(arena, 256 * mem.KiB, agent_runner_loop, r) catch no_t
+  t := posix.spawn<AgentRunner>(arena, agent_runner_loop, r, thread.SpawnOptions{ stack_size: 256 * mem.KiB }) catch no_t
   sync.unlock(&r.lock)
   return t
 }
@@ -418,7 +417,7 @@ fn test_live_connectors_route_failover_refuse_and_revoke() {
   echo := MultiEcho{ lock: sync.mutex(), listener: el }
   sync.lock(&echo.lock)
   no_t: *posix.Thread = nil
-  eth := posix.spawn<MultiEcho>(arena, 256 * mem.KiB, multi_echo_loop, &echo) catch no_t
+  eth := posix.spawn<MultiEcho>(arena, multi_echo_loop, &echo, thread.SpawnOptions{ stack_size: 256 * mem.KiB }) catch no_t
   sync.unlock(&echo.lock)
 
   store := open_mem_store(arena)

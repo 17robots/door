@@ -194,7 +194,7 @@ struct UdpEchoSrv {
   stop: atomic.AtomicU32,
 }
 
-fn udp_echo_loop(e: *UdpEchoSrv) isize {
+fn udp_echo_loop(e: *UdpEchoSrv) {
   sync.lock(&e.lock)
   sync.unlock(&e.lock)
   buf: [2048]u8
@@ -221,7 +221,7 @@ fn udp_echo_loop(e: *UdpEchoSrv) isize {
   }
   sync.lock(&e.lock)
   sync.unlock(&e.lock)
-  return 0
+  return
 }
 
 fn udp_handshake(arena: *mem.Arena, port: u16, sid: str, grant: str, transport: str) net.Connection {
@@ -294,7 +294,7 @@ fn test_live_udp_tunnel_direct_target() {
   es := UdpEchoSrv{ lock: sync.mutex(), fd: efd }
   sync.lock(&es.lock)
   no_t: *posix.Thread = nil
-  eth := posix.spawn<UdpEchoSrv>(arena, 256 * mem.KiB, udp_echo_loop, &es) catch no_t
+  eth := posix.spawn<UdpEchoSrv>(arena, udp_echo_loop, &es, thread.SpawnOptions{ stack_size: 256 * mem.KiB }) catch no_t
   sync.unlock(&es.lock)
   testing.expect(eth != nil, "echo thread spawned")
 
@@ -373,22 +373,22 @@ fn test_live_udp_tunnel_direct_target() {
   r := udp_local_recv(lfd, rb[..], &from, 2 * time.Second)
   testing.expect(r.ok && r.count == 4, "the local socket receives the peer's datagram")
   testing.expect(socket.address_ip(&from).port == 19478, "the peer is identified by its source port")
-  idx := udp_peer_claim(t, &from, time.monotonic())
+  idx := udp_peer_claim(t, &from, time.monotonic_ns())
   testing.expect(idx >= 0, "peer claimed")
   testing.expect(udp_peer_spawn(t, idx, "127.0.0.1:19476", "sess_u4", "gu4", nil), "peer tunnel started")
-  testing.expect(udp_peer_offer(t, idx, rb[..r.count], time.monotonic()) != UdpOfferDropped, "first datagram held or sent")
+  testing.expect(udp_peer_offer(t, idx, rb[..r.count], time.monotonic_ns()) != UdpOfferDropped, "first datagram held or sent")
   ev: i16 = socket.wait(pfd, socket.PollReadable, 5 * time.Second) catch -1
   testing.expect(ev > 0, "a reply reaches the peer")
   pb: [64]u8
   pn := socket.receive(pfd, pb[..], 0) catch 0
   testing.expect(bytes.equal(pb[..pn], "UDP-ECHO:four"), strings.format(arena, "the peer got its reply ({})", pb[..pn]))
-  testing.expect(udp_peer_offer(t, idx, "five", time.monotonic()) == UdpOfferSent, "later datagrams go straight onto the open tunnel")
+  testing.expect(udp_peer_offer(t, idx, "five", time.monotonic_ns()) == UdpOfferSent, "later datagrams go straight onto the open tunnel")
   ev2: i16 = socket.wait(pfd, socket.PollReadable, 5 * time.Second) catch -1
   pn2 := socket.receive(pfd, pb[..], 0) catch 0
   testing.expect(ev2 > 0 && bytes.equal(pb[..pn2], "UDP-ECHO:five"), "second reply")
   expired: usize = 0
   for _ in 0..100 {
-    expired += udp_peer_expire(t, time.monotonic())
+    expired += udp_peer_expire(t, time.monotonic_ns())
     if udp_peers_finished(t) == 1 { break }
     time.sleep(50 * time.Millisecond)
   }
@@ -408,12 +408,12 @@ fn audit_dump(arena: *mem.Arena, store: *DoorStore, slock: *sync.Mutex) str {
   empty_a: []AuditRecord
   rows := list_door_audit(arena, store, 200) catch empty_a
   sync.unlock(slock)
-  b := strings.Builder{}
+  b := strings.Builder{ arena: arena }
   for r in rows {
-    strings.append(arena, &b, r.action)
-    strings.append(arena, &b, " ")
-    strings.append(arena, &b, r.detail)
-    strings.append(arena, &b, "\n")
+    strings.push(&b, r.action)
+    strings.push(&b, " ")
+    strings.push(&b, r.detail)
+    strings.push(&b, "\n")
   }
   return strings.bytes(&b)
 }

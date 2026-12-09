@@ -14,6 +14,7 @@ use "std/net"
 use "std/net/socket"
 use "std/sync"
 use "std/testing"
+use "std/thread"
 use "std/thread/posix"
 use sq "vendor/sqlite"
 
@@ -59,10 +60,10 @@ struct EchoSrv {
   listener: net.Listener,
 }
 
-fn echo_srv_once(e: *EchoSrv) isize {
+fn echo_srv_once(e: *EchoSrv) {
   sync.lock(&e.lock)
   sync.unlock(&e.lock)
-  c := net.listener_accept(&e.listener) catch { return 0 }
+  c := net.listener_accept(&e.listener) catch { return }
   defer net.connection_close(&c)
   buf: [256]u8
   n := net.connection_read(&c, buf[..]) catch 0
@@ -72,7 +73,6 @@ fn echo_srv_once(e: *EchoSrv) isize {
   }
   sync.lock(&e.lock)
   sync.unlock(&e.lock)
-  return 0
 }
 
 fn test_live_audited_zero_trust_tunnel_and_audit_chain() {
@@ -89,7 +89,7 @@ fn test_live_audited_zero_trust_tunnel_and_audit_chain() {
   es := EchoSrv{ lock: sync.mutex(), listener: el }
   sync.lock(&es.lock)
   no_t: *posix.Thread = nil
-  eth := posix.spawn<EchoSrv>(arena, 256 * mem.KiB, echo_srv_once, &es) catch no_t
+  eth := posix.spawn<EchoSrv>(arena, echo_srv_once, &es, thread.SpawnOptions{ stack_size: 256 * mem.KiB }) catch no_t
   sync.unlock(&es.lock)
   testing.expect(eth != nil, "echo thread spawned")
 
@@ -198,11 +198,11 @@ struct EchoSrvN {
 }
 
 // Echoes one read on each of `count` connections, one connection at a time.
-fn echo_srv_n(e: *EchoSrvN) isize {
+fn echo_srv_n(e: *EchoSrvN) {
   sync.lock(&e.lock)
   sync.unlock(&e.lock)
   for _ in 0..e.count {
-    c := net.listener_accept(&e.listener) catch { return 0 }
+    c := net.listener_accept(&e.listener) catch { return }
     buf: [256]u8
     n := net.connection_read(&c, buf[..]) catch 0
     if n > 0 {
@@ -213,7 +213,6 @@ fn echo_srv_n(e: *EchoSrvN) isize {
   }
   sync.lock(&e.lock)
   sync.unlock(&e.lock)
-  return 0
 }
 
 fn add_test_session(arena: *mem.Arena, store: *DoorStore, id: str, grant: str) {
@@ -256,7 +255,7 @@ fn test_local_tunnels_run_concurrently_one_session_each() {
   es := EchoSrvN{ lock: sync.mutex(), listener: el, count: 2 }
   sync.lock(&es.lock)
   no_t: *posix.Thread = nil
-  eth := posix.spawn<EchoSrvN>(arena, 256 * mem.KiB, echo_srv_n, &es) catch no_t
+  eth := posix.spawn<EchoSrvN>(arena, echo_srv_n, &es, thread.SpawnOptions{ stack_size: 256 * mem.KiB }) catch no_t
   sync.unlock(&es.lock)
   testing.expect(eth != nil, "echo thread spawned")
 

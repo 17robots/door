@@ -21,6 +21,7 @@ use "std/net"
 use "std/net/dns"
 use "std/net/socket"
 use "std/sync"
+use "std/thread"
 use "std/thread/posix"
 use "std/time"
 
@@ -90,9 +91,9 @@ fn hex_digit(v: u8) u8 {
 
 // Uncompressed lower-case text of an IPv6 address (for logs).
 pub fn ipv6_text(arena: *mem.Arena, ip: [16]u8) str {
-  b := strings.Builder{}
+  b := strings.Builder{ arena: arena }
   for g in 0..8 {
-    if g > 0 { strings.append(arena, &b, ":") }
+    if g > 0 { strings.push(&b, ":") }
     v := (#cast(u32, ip[g * 2]) << 8) | #cast(u32, ip[g * 2 + 1])
     started := false
     shift: u32 = 12
@@ -101,7 +102,7 @@ pub fn ipv6_text(arena: *mem.Arena, ip: [16]u8) str {
       if d != 0 || started || shift == 0 {
         one: [1]u8
         one[0] = hex_digit(d)
-        strings.append(arena, &b, one[..])
+        strings.push(&b, one[..])
         started = true
       }
       if shift == 0 { break }
@@ -173,7 +174,7 @@ fn parse_port_spec(spec: str, lo: *u16, hi: *u16) bool {
 // Each entry is [udp: | tcp:]<CIDR | IPv4 | [IPv6 or IPv6 CIDR] | host name>:<port | lo-hi | *>.
 // Without a prefix (or with "tcp:") an entry allows TCP only; with "udp:" it allows UDP only.
 pub fn parse_allowlist(arena: *mem.Arena, text: str) Allowlist {
-  rules := array.make<AllowRule>(arena)
+  rules := array.make_borrowing<AllowRule>(arena)
   pos: usize = 0
   for pos < text.len {
     e := pos
@@ -435,7 +436,7 @@ fn open_refuse(ctx: *OpenCtx, reason: str) {
   stream_write_all(&ctx.link.stream, strings.format(ctx.arena, "REFUSED {} {} {}\n", ctx.sid, ctx.nonce, reason)) catch {}
 }
 
-fn agent_open_thread(ctx: *OpenCtx) isize {
+fn agent_open_thread(ctx: *OpenCtx) {
   sync.lock(&ctx.ready_lock)
   sync.unlock(&ctx.ready_lock)
   arena := ctx.arena
@@ -454,12 +455,12 @@ fn agent_open_thread(ctx: *OpenCtx) isize {
   port := split_target_address(taddr, &host)
   if host.len == 0 || port == 0 {
     open_refuse(ctx, "malformed target address")
-    return 0
+    return
   }
   // An IPv6 literal is never looked up as IPv4, and IPv6 lookups only happen when an IPv6
   // rule could match or the name has no IPv4 address.
   is_v6_literal := find_byte(host, ':') < host.len
-  ips := array.make<u32>(arena)
+  ips := array.make_in<u32>(arena)
   if !is_v6_literal {
     empty_ips: []dns.Ipv4
     resolved := dns.lookup_ipv4(arena, host, 5 * time.Second) catch empty_ips
@@ -479,11 +480,11 @@ fn agent_open_thread(ctx: *OpenCtx) isize {
     } else {
       open_refuse(ctx, d.reason)
     }
-    return 0
+    return
   }
   if want_udp {
     agent_open_udp(ctx, &d, port, &link_held)
-    return 0
+    return
   }
   empty_c := net.Connection{}
   tconn := empty_c
@@ -506,7 +507,7 @@ fn agent_open_thread(ctx: *OpenCtx) isize {
   }
   if !dial_ok {
     open_refuse(ctx, "target unreachable from the connector")
-    return 0
+    return
   }
   target := DoorStream{}
   stream_init_plain(&target, tconn)
@@ -516,12 +517,12 @@ fn agent_open_thread(ctx: *OpenCtx) isize {
   derr := agent_dial_gateway(arena, agent, &data)
   if derr.len > 0 {
     open_refuse(ctx, strings.format(arena, "data connection failed: {}", derr))
-    return 0
+    return
   }
   defer stream_close(&data)
   stream_write_all(&data, strings.format(arena, "DOOR-CONN-DATA {} {}\n", ctx.sid, ctx.nonce)) catch {
     open_refuse(ctx, "data connection failed")
-    return 0
+    return
   }
   // Done with the control link; the session runs on its own data connection.
   _ = atomic.fetch_sub_u32(&ctx.link.users, 1, atomic.SeqCst)
@@ -530,7 +531,6 @@ fn agent_open_thread(ctx: *OpenCtx) isize {
   agent_log(agent, strings.format(arena, "open sid={} target={} ({})", ctx.sid, ctx.target, dialed))
   splice_streams(arena, &data, &target)
   agent_log(agent, strings.format(arena, "closed sid={}", ctx.sid))
-  return 0
 }
 
 // A UDP session: a UDP socket connected to the allowed address, relayed over a new data
@@ -584,7 +584,7 @@ fn agent_spawn_open(agent: *ConnectorAgent, link: *AgentLink, sid: str, nonce: s
   sync.lock(&ctx.ready_lock)
   _ = atomic.fetch_add_u32(&link.users, 1, atomic.SeqCst)
   no_t: *posix.Thread = nil
-  t := posix.spawn<OpenCtx>(a, 256 * mem.KiB, agent_open_thread, ctx) catch no_t
+  t := posix.spawn<OpenCtx>(a, agent_open_thread, ctx, thread.SpawnOptions{ stack_size: 256 * mem.KiB }) catch no_t
   sync.unlock(&ctx.ready_lock)
   if t == nil {
     _ = atomic.fetch_sub_u32(&link.users, 1, atomic.SeqCst)
@@ -599,7 +599,7 @@ struct LinkResult {
 }
 
 fn split_fields(arena: *mem.Arena, line: str) []str {
-  out := array.make<str>(arena)
+  out := array.make_in<str>(arena)
   pos: usize = 0
   for pos < line.len {
     for pos < line.len && line[pos] == ' ' { pos += 1 }
@@ -662,13 +662,13 @@ fn agent_link_serve(arena: *mem.Arena, agent: *ConnectorAgent, link: *AgentLink)
   atomic.store_u32(&agent.connected, 1, atomic.SeqCst)
   agent_log(agent, strings.format(arena, "connected to gateway {} (heartbeat {}s)", agent.cfg.gateway, hb))
 
-  last_rx := time.monotonic()
+  last_rx := time.monotonic_ns()
   next_ping := last_rx + hb_ns
   for !agent_stopped(agent) {
-    wait := next_ping - time.monotonic()
+    wait := next_ping - time.monotonic_ns()
     if wait < 0 { wait = 0 }
     r := line_buf_read(s, lb, wait)
-    now := time.monotonic()
+    now := time.monotonic_ns()
     if r.ok {
       last_rx = now
       line := trim_ascii(r.line)

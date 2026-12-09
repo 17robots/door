@@ -129,7 +129,7 @@ pub fn tls_stream_accept(arena: *mem.Arena, s: *DoorStream, ctx: rawptr, timeout
   fd := s.conn.descriptor
   ssl := tls.server_connection_alloc(ctx, #cast(i32, fd)) catch { return "TLS setup failed" }
   socket.nonblocking(fd, true) catch {}
-  start := time.monotonic()
+  start := time.monotonic_ns()
   for {
     w := tls.server_handshake(ssl) catch {
       msg := openssl_error(arena)
@@ -138,7 +138,7 @@ pub fn tls_stream_accept(arena: *mem.Arena, s: *DoorStream, ctx: rawptr, timeout
       return strings.format(arena, "TLS handshake failed: {}", msg)
     }
     if w == .Nothing { break }
-    left := timeout_ns - (time.monotonic() - start)
+    left := timeout_ns - (time.monotonic_ns() - start)
     if left <= 0 {
       tls.connection_release(&ssl)
       return "TLS handshake timed out"
@@ -255,7 +255,7 @@ pub fn tls_stream_connect(arena: *mem.Arena, s: *DoorStream, opts: *const Client
   cs := client_ssl_new(arena, opts, fd, host)
   if cs.error.len > 0 { return cs.error }
   socket.nonblocking(fd, true) catch {}
-  start := time.monotonic()
+  start := time.monotonic_ns()
   for {
     c_err_clear_error()
     r := c_ssl_connect(cs.ssl)
@@ -266,7 +266,7 @@ pub fn tls_stream_connect(arena: *mem.Arena, s: *DoorStream, opts: *const Client
       client_ssl_release(&cs)
       return msg
     }
-    left := timeout_ns - (time.monotonic() - start)
+    left := timeout_ns - (time.monotonic_ns() - start)
     if left <= 0 {
       client_ssl_release(&cs)
       return "TLS handshake timed out (is the server speaking TLS?)"
@@ -290,7 +290,7 @@ pub fn tls_stream_connect(arena: *mem.Arena, s: *DoorStream, opts: *const Client
 // --- Stream I/O (nonblocking socket, TLS calls serialized by io_lock) ---
 
 pub fn tls_stream_read(s: *DoorStream, dst: []u8, timeout_ns: i64) StreamRead!io.IoErr {
-  start := time.monotonic()
+  start := time.monotonic_ns()
   for {
     failed := false
     err_v: io.IoErr = .System(0)
@@ -307,7 +307,7 @@ pub fn tls_stream_read(s: *DoorStream, dst: []u8, timeout_ns: i64) StreamRead!io
     if att.want == .Write { ev = socket.PollWritable }
     wait_ns := TlsWaitSlice
     if timeout_ns >= 0 {
-      left := timeout_ns - (time.monotonic() - start)
+      left := timeout_ns - (time.monotonic_ns() - start)
       if left <= 0 { return StreamRead{ timed_out: true } }
       if left < wait_ns { wait_ns = left }
     }

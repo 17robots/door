@@ -29,6 +29,7 @@ use "std/console"
 use "std/net"
 use "std/net/socket"
 use "std/sync"
+use "std/thread"
 use "std/thread/posix"
 use "std/time"
 
@@ -126,7 +127,7 @@ fn link_name(l: *const ConnectorLink) []const u8 {
 
 // The comma-separated `via` list as names.
 pub fn split_via(arena: *mem.Arena, via_csv: str) []str {
-  out := array.make<str>(arena)
+  out := array.make_in<str>(arena)
   pos: usize = 0
   for pos < via_csv.len {
     e := pos
@@ -142,7 +143,7 @@ pub fn split_via(arena: *mem.Arena, via_csv: str) []str {
 // so two connectors (HA pair) share the load and either one alone serves everything.
 pub fn connector_candidates(arena: *mem.Arena, hub: *ConnectorHub, via_csv: str) []str {
   names := split_via(arena, via_csv)
-  live := array.make<str>(arena)
+  live := array.make_in<str>(arena)
   sync.lock(&hub.lock)
   for n in names {
     for i in 0..hub.links.len {
@@ -159,7 +160,7 @@ pub fn connector_candidates(arena: *mem.Arena, hub: *ConnectorHub, via_csv: str)
     hub.rr += 1
   }
   sync.unlock(&hub.lock)
-  out := array.make<str>(arena)
+  out := array.make_in<str>(arena)
   for k in 0..live.items.len {
     array.push(&out, live.items[(start + k) % live.items.len])
   }
@@ -277,10 +278,10 @@ pub fn connector_open(hub: *ConnectorHub, arena: *mem.Arena, subject: str, targe
       last_err = strings.format(arena, "connector '{}' disconnected", name)
       continue
     }
-    start := time.monotonic()
+    start := time.monotonic_ns()
     sync.lock(&hub.lock)
     for p.state == PendingWaiting {
-      left := ConnectorOpenTimeout - (time.monotonic() - start)
+      left := ConnectorOpenTimeout - (time.monotonic_ns() - start)
       if left <= 0 { break }
       _ = sync.condition_wait_timeout(&hub.cond, &hub.lock, left) catch .TimedOut
     }
@@ -337,7 +338,7 @@ fn peer_text(arena: *mem.Arena, fd: isize) str {
   return strings.format(arena, "{}:{}", t, ip.port)
 }
 
-fn hub_handle_conn(ctx: *HubConnCtx) isize {
+fn hub_handle_conn(ctx: *HubConnCtx) {
   sync.lock(&ctx.ready_lock)
   sync.unlock(&ctx.ready_lock)
   arena := ctx.arena
@@ -354,23 +355,22 @@ fn hub_handle_conn(ctx: *HubConnCtx) isize {
     terr := tls_stream_accept(arena, s, hub.tls_ctx, ConnectorHandshakeTimeout)
     if terr.len > 0 {
       console.eprintln("door: connector port: {} from {}", terr, remote)
-      return 0
+      return
     }
   }
   lbuf: [512]u8
   lr := stream_read_line(s, lbuf[..], ConnectorHandshakeTimeout)
-  if !lr.ok { return 0 }
+  if !lr.ok { return }
   line := trim_ascii(lr.line)
   if bytes.starts_with(line, "DOOR-CONN-V1 ") {
     hub_control(hub, arena, s, line[13..], remote)
-    return 0
+    return
   }
   if bytes.starts_with(line, "DOOR-CONN-DATA ") {
     hub_data(hub, s, line[15..])
-    return 0
+    return
   }
   stream_write_all(s, "ERR invalid handshake\n") catch {}
-  return 0
 }
 
 fn next_field(rest: []const u8) struct_field {
@@ -548,7 +548,7 @@ fn hub_data(hub: *ConnectorHub, s: *DoorStream, args: []const u8) {
   sync.unlock(&hub.lock)
 }
 
-fn hub_accept_loop(hub: *ConnectorHub) isize {
+fn hub_accept_loop(hub: *ConnectorHub) {
   sync.lock(&hub.lock)
   sync.unlock(&hub.lock)
   for atomic.load_u32(&hub.running, atomic.SeqCst) != 0 {
@@ -569,7 +569,7 @@ fn hub_accept_loop(hub: *ConnectorHub) isize {
     sync.lock(&ctx.ready_lock)
     _ = atomic.fetch_add_u32(&hub.active_conns, 1, atomic.SeqCst)
     no_t: *posix.Thread = nil
-    t := posix.spawn<HubConnCtx>(c_arena, 256 * mem.KiB, hub_handle_conn, ctx) catch no_t
+    t := posix.spawn<HubConnCtx>(c_arena, hub_handle_conn, ctx, thread.SpawnOptions{ stack_size: 256 * mem.KiB }) catch no_t
     if t != nil {
       sync.unlock(&ctx.ready_lock)
     } else {
@@ -579,7 +579,6 @@ fn hub_accept_loop(hub: *ConnectorHub) isize {
       thread_arena_release(c_arena)
     }
   }
-  return 0
 }
 
 // Listens on the connector port. `tls_ctx` nil serves plain TCP (development only).
@@ -611,7 +610,7 @@ pub fn start_connector_hub(
   atomic.store_u32(&hub.active_conns, 0, atomic.SeqCst)
   sync.lock(&hub.lock)
   no_t: *posix.Thread = nil
-  hub.thread = posix.spawn<ConnectorHub>(own, 256 * mem.KiB, hub_accept_loop, hub) catch no_t
+  hub.thread = posix.spawn<ConnectorHub>(own, hub_accept_loop, hub, thread.SpawnOptions{ stack_size: 256 * mem.KiB }) catch no_t
   sync.unlock(&hub.lock)
   if hub.thread == nil {
     net.listener_close(&listener)

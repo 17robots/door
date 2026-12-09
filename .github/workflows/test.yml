@@ -8,7 +8,7 @@ jobs:
   test:
     runs-on: ubuntu-24.04
     env:
-      DYN_VERSION: 0.1.0-preview.68
+      DYN_VERSION: 0.1.0-preview.71
     steps:
       - uses: actions/checkout@v7
 
@@ -32,9 +32,9 @@ jobs:
         run: |
           dyn vet .
           dyn check . --target aarch64-macos
-          dyn test core --check-lifetimes --check-overflow
+          dyn test core --check-memory
           dyn test core --race
-          dyn fuzz core --iterations 2000 --check-lifetimes
+          dyn fuzz core --iterations 2000 --check-memory
           mkdir -p build
           dyn build . --release --output build/door
 
@@ -48,7 +48,7 @@ jobs:
     # Release builds for macOS are otherwise only compiled; run them for real.
     runs-on: macos-15
     env:
-      DYN_VERSION: 0.1.0-preview.68
+      DYN_VERSION: 0.1.0-preview.71
     steps:
       - uses: actions/checkout@v7
 

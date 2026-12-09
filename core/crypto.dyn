@@ -119,7 +119,7 @@ pub fn verify_dial_access_cert(arena: *mem.Arena, cert_json: []const u8, ca_pub_
   }
   subj := json.get<str>(pp, "subject") catch ""
   princ := json.get<str>(pp, "principal") catch subj
-  tlist := array.make<str>(arena)
+  tlist := array.make_in<str>(arena)
   tarr := json.object_get(pp, "targets")
   if json.is_array(tarr) {
     ti := tarr.first
@@ -200,7 +200,7 @@ pub fn native_http_do_tls(
     for i in 0..body.len { b[i] = body[i] }
     body_copy = b
   }
-  hdrs := array.make<http.Header>(req_arena)
+  hdrs := array.make_borrowing<http.Header>(req_arena)
   for h in headers {
     array.push(&hdrs, http.Header{
       name: strings.clone(req_arena, h.name),
@@ -227,7 +227,7 @@ pub fn door_api_request(arena: *mem.Arena, server_url: str, token: str, cert_b64
   base := trim_ascii(server_url)
   for base.len > 0 && base[base.len - 1] == '/' { base = base[..base.len - 1] }
   url := strings.format(arena, "{}{}", base, path)
-  hdrs := array.make<http.Header>(arena)
+  hdrs := array.make_borrowing<http.Header>(arena)
   if token.len > 0 {
     array.push(&hdrs, http.Header{ name: "Authorization", value: strings.format(arena, "Bearer {}", token) })
   }

@@ -610,7 +610,7 @@ fn serve_connect_udp(
     if once && served && core.udp_peers_live(t) == 0 { return 0 }
     from := socket.Address{}
     r := core.udp_local_recv(fd, buf, &from, 200 * time.Millisecond)
-    now := time.monotonic()
+    now := time.monotonic_ns()
     _ = core.udp_peer_expire(t, now)
     if !r.ok {
       if r.timed_out { continue }
@@ -1023,8 +1023,8 @@ fn register_dcf_prefix(arena: *mem.Arena, prefix_name: str, schema_dir: str) {
   }
   _ = fs.make_directory_all(reg_dir) catch {}
   reg := strings.format(arena, "{}/prefixes.dcf", reg_dir)
-  b := strings.Builder{}
-  strings.append(arena, &b, "// Schema prefixes for dcf check & dcf lsp (usage: //@schema $<name>/<schema>)\n")
+  b := strings.Builder{ arena: arena }
+  strings.push(&b, "// Schema prefixes for dcf check & dcf lsp (usage: //@schema $<name>/<schema>)\n")
   wrote := false
   if fs.exists(reg) {
     src := fs.read_all(arena, reg, 256 * mem.KiB) catch empty_e
@@ -1037,10 +1037,10 @@ fn register_dcf_prefix(arena: *mem.Arena, prefix_name: str, schema_dir: str) {
         for m != nil {
           if dcf.kind(m) == .String && m.key.len > 0 {
             if bytes.equal(m.key, prefix_name) {
-              strings.append(arena, &b, strings.format(arena, "{} = \"{}\"\n", prefix_name, schema_dir))
+              strings.push(&b, strings.format(arena, "{} = \"{}\"\n", prefix_name, schema_dir))
               wrote = true
             } else {
-              strings.append(arena, &b, strings.format(arena, "{} = \"{}\"\n", m.key, m.text))
+              strings.push(&b, strings.format(arena, "{} = \"{}\"\n", m.key, m.text))
             }
           }
           m = m.next
@@ -1049,7 +1049,7 @@ fn register_dcf_prefix(arena: *mem.Arena, prefix_name: str, schema_dir: str) {
     }
   }
   if !wrote {
-    strings.append(arena, &b, strings.format(arena, "{} = \"{}\"\n", prefix_name, schema_dir))
+    strings.push(&b, strings.format(arena, "{} = \"{}\"\n", prefix_name, schema_dir))
   }
   _ = fs.write_all(reg, strings.bytes(&b)) catch {}
 }

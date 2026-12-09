@@ -300,7 +300,7 @@ pub fn get_target(arena: *mem.Arena, store: *const DoorStore, name: str) TargetR
 pub fn list_targets(arena: *mem.Arena, store: *const DoorStore) []TargetRecord!io.IoErr {
   q := try sq.prepare(store.db, strings.format(arena, "SELECT {} FROM targets ORDER BY name", TargetCols))
   defer sq.finalize(&q.statement)
-  rows := array.make<TargetRecord>(arena)
+  rows := array.make_borrowing<TargetRecord>(arena)
   for try sq.next(&q.statement) {
     array.push(&rows, read_target_row(arena, &q.statement))
   }
@@ -383,7 +383,7 @@ pub fn list_sessions_scoped(arena: *mem.Arena, store: *const DoorStore, limit: i
     try sq.bind_text(&q.statement, 1, subject)
     try sq.bind_i64(&q.statement, 2, limit)
   }
-  rows := array.make<SessionRecord>(arena)
+  rows := array.make_borrowing<SessionRecord>(arena)
   for try sq.next(&q.statement) {
     array.push(&rows, read_session_row(arena, &q.statement))
   }
@@ -491,7 +491,7 @@ pub fn list_access_requests_scoped(arena: *mem.Arena, store: *const DoorStore, s
   q := try sq.prepare(store.db, strings.format(arena, "SELECT {} FROM access_requests {} ORDER BY created_at DESC LIMIT 100", RequestCols, where))
   defer sq.finalize(&q.statement)
   if !all { try sq.bind_text(&q.statement, 1, subject) }
-  rows := array.make<AccessRequestRecord>(arena)
+  rows := array.make_borrowing<AccessRequestRecord>(arena)
   for try sq.next(&q.statement) {
     array.push(&rows, read_request_row(arena, &q.statement))
   }
@@ -606,7 +606,7 @@ pub fn get_usable_door_token(arena: *mem.Arena, store: *const DoorStore, id: str
 pub fn list_door_tokens(arena: *mem.Arena, store: *const DoorStore) []DoorTokenRecord!io.IoErr {
   q := try sq.prepare(store.db, strings.format(arena, "SELECT {} FROM tokens ORDER BY created_at DESC", TokenCols))
   defer sq.finalize(&q.statement)
-  rows := array.make<DoorTokenRecord>(arena)
+  rows := array.make_borrowing<DoorTokenRecord>(arena)
   for try sq.next(&q.statement) {
     array.push(&rows, read_token_row(arena, &q.statement))
   }
@@ -682,7 +682,7 @@ pub fn get_connector(arena: *mem.Arena, store: *const DoorStore, name: str) Conn
 pub fn list_connectors(arena: *mem.Arena, store: *const DoorStore) []ConnectorRecord!io.IoErr {
   q := try sq.prepare(store.db, strings.format(arena, "SELECT {} FROM connectors ORDER BY name", ConnectorCols))
   defer sq.finalize(&q.statement)
-  rows := array.make<ConnectorRecord>(arena)
+  rows := array.make_borrowing<ConnectorRecord>(arena)
   for try sq.next(&q.statement) {
     array.push(&rows, read_connector_row(arena, &q.statement))
   }
@@ -765,14 +765,14 @@ pub fn audit_preimage_v1(arena: *mem.Arena, prev_hash: str, ts: i64, subject: st
 }
 
 fn lp_field(arena: *mem.Arena, b: *strings.Builder, field: []const u8) {
-  strings.append(arena, b, strings.format(arena, "{}:", field.len))
-  strings.append(arena, b, field)
-  strings.append(arena, b, ";")
+  strings.push(b, strings.format(arena, "{}:", field.len))
+  strings.push(b, field)
+  strings.push(b, ";")
 }
 
 pub fn audit_preimage_v2(arena: *mem.Arena, id: i64, prev_hash: str, ts: i64, subject: str, action: str, target: str, outcome: str, detail: str) str {
-  b := strings.Builder{}
-  strings.append(arena, &b, "door-audit-v2;")
+  b := strings.Builder{ arena: arena }
+  strings.push(&b, "door-audit-v2;")
   lp_field(arena, &b, strings.format(arena, "{}", id))
   lp_field(arena, &b, prev_hash)
   lp_field(arena, &b, strings.format(arena, "{}", ts))
@@ -931,7 +931,7 @@ pub fn list_door_audit_scoped(arena: *mem.Arena, store: *const DoorStore, limit:
     try sq.bind_text(&q.statement, 1, subject)
     try sq.bind_i64(&q.statement, 2, limit)
   }
-  rows := array.make<AuditRecord>(arena)
+  rows := array.make_borrowing<AuditRecord>(arena)
   for try sq.next(&q.statement) {
     array.push(&rows, AuditRecord{
       id: sq.integer(&q.statement, 0),

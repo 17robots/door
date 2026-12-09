@@ -13,6 +13,7 @@ use "std/net"
 use "std/net/socket"
 use "std/sync"
 use "std/testing"
+use "std/thread"
 use "std/thread/posix"
 use "std/time"
 
@@ -30,7 +31,7 @@ struct TlsEchoSrv {
 }
 
 // Accepts TLS connections and echoes one line back.
-fn tls_echo_loop(e: *TlsEchoSrv) isize {
+fn tls_echo_loop(e: *TlsEchoSrv) {
   sync.lock(&e.lock)
   sync.unlock(&e.lock)
   arena := thread_arena_alloc()
@@ -47,7 +48,6 @@ fn tls_echo_loop(e: *TlsEchoSrv) isize {
     }
     stream_close(&s)
   }
-  return 0
 }
 
 fn temp_pem_paths(arena: *mem.Arena) [2]str {
@@ -107,7 +107,7 @@ fn test_tls_trust_ca_and_pins() {
   srv := TlsEchoSrv{ lock: sync.mutex(), listener: l, ctx: ctx }
   sync.lock(&srv.lock)
   no_t: *posix.Thread = nil
-  th := posix.spawn<TlsEchoSrv>(arena, 256 * mem.KiB, tls_echo_loop, &srv) catch no_t
+  th := posix.spawn<TlsEchoSrv>(arena, tls_echo_loop, &srv, thread.SpawnOptions{ stack_size: 256 * mem.KiB }) catch no_t
   sync.unlock(&srv.lock)
 
   ca := ClientTlsOpts{ ca_file: paths[0] }
@@ -153,7 +153,7 @@ struct PlainGw {
   seen_len: usize,
 }
 
-fn plain_gw_loop(g: *PlainGw) isize {
+fn plain_gw_loop(g: *PlainGw) {
   sync.lock(&g.lock)
   sync.unlock(&g.lock)
   for atomic.load_u32(&g.stop, atomic.SeqCst) == 0 {
@@ -171,7 +171,6 @@ fn plain_gw_loop(g: *PlainGw) isize {
     sync.unlock(&g.lock)
     net.connection_close(&c)
   }
-  return 0
 }
 
 struct TlsAgentRunner {
@@ -180,13 +179,12 @@ struct TlsAgentRunner {
   rc: i32,
 }
 
-fn tls_agent_loop(r: *TlsAgentRunner) isize {
+fn tls_agent_loop(r: *TlsAgentRunner) {
   sync.lock(&r.lock)
   sync.unlock(&r.lock)
   a := thread_arena_alloc()
   r.rc = run_connector(a, &r.agent)
   thread_arena_release(a)
-  return 0
 }
 
 fn spawn_tls_agent(arena: *mem.Arena, r: *TlsAgentRunner, gw_port: u16, token: str, opts: ClientTlsOpts) *posix.Thread {
@@ -201,7 +199,7 @@ fn spawn_tls_agent(arena: *mem.Arena, r: *TlsAgentRunner, gw_port: u16, token: s
   })
   sync.lock(&r.lock)
   no_t: *posix.Thread = nil
-  t := posix.spawn<TlsAgentRunner>(arena, 256 * mem.KiB, tls_agent_loop, r) catch no_t
+  t := posix.spawn<TlsAgentRunner>(arena, tls_agent_loop, r, thread.SpawnOptions{ stack_size: 256 * mem.KiB }) catch no_t
   sync.unlock(&r.lock)
   return t
 }
@@ -228,7 +226,7 @@ fn test_connector_tls_link_and_plain_gateway_refusal() {
   gw.listener = gl
   sync.lock(&gw.lock)
   no_t: *posix.Thread = nil
-  gth := posix.spawn<PlainGw>(arena, 256 * mem.KiB, plain_gw_loop, gw) catch no_t
+  gth := posix.spawn<PlainGw>(arena, plain_gw_loop, gw, thread.SpawnOptions{ stack_size: 256 * mem.KiB }) catch no_t
   sync.unlock(&gw.lock)
   r0 := mem.push<TlsAgentRunner>(arena)
   ath := spawn_tls_agent(arena, r0, 19481, "dcn_secret_never_in_clear", ClientTlsOpts{ ca_file: paths[0] })

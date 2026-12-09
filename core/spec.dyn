@@ -99,7 +99,7 @@ struct StrList {
 }
 
 fn fr_str_list(r: *FieldReader, node: *const dcf.Value, key: str) StrList {
-  out := array.make<str>(r.arena)
+  out := array.make_in<str>(r.arena)
   v := dcf.get(node, key)
   if dcf.is_missing(v) { return StrList{ items: out.items, present: false } }
   if dcf.kind(v) == .String {
@@ -137,7 +137,7 @@ pub fn parse_door_config_source(arena: *mem.Arena, src: []const u8) DoorLoadResu
   if rr.error.len > 0 { return DoorLoadResult{ ok: false, error: rr.error } }
 
   // Connectors first: targets refer to them by name in `via`.
-  clist := array.make<ConnectorSpec>(arena)
+  clist := array.make_borrowing<ConnectorSpec>(arena)
   cnode := dcf.get(root, "connectors")
   if !dcf.is_missing(cnode) && dcf.kind(cnode) != .Table {
     return DoorLoadResult{ ok: false, error: "'connectors' must be a table" }
@@ -160,7 +160,7 @@ pub fn parse_door_config_source(arena: *mem.Arena, src: []const u8) DoorLoadResu
   }
   cfg.connectors = clist.items
 
-  tlist := array.make<TargetSpec>(arena)
+  tlist := array.make_borrowing<TargetSpec>(arena)
   tnode := dcf.get(root, "targets")
   if !dcf.is_missing(tnode) && dcf.kind(tnode) != .Table {
     return DoorLoadResult{ ok: false, error: "'targets' must be a table" }
@@ -180,7 +180,7 @@ pub fn parse_door_config_source(arena: *mem.Arena, src: []const u8) DoorLoadResu
       allowed := roles.items
       if !roles.present {
         // Match the API: a target without allowed_roles is admin-only, never open to all.
-        dflt := array.make<str>(arena)
+        dflt := array.make_in<str>(arena)
         array.push(&dflt, "admin")
         allowed = dflt.items
       }
@@ -213,7 +213,7 @@ pub fn parse_door_config_source(arena: *mem.Arena, src: []const u8) DoorLoadResu
   }
   cfg.targets = tlist.items
 
-  rlist := array.make<RoleSpec>(arena)
+  rlist := array.make_borrowing<RoleSpec>(arena)
   rnode := dcf.get(root, "roles")
   if !dcf.is_missing(rnode) && dcf.kind(rnode) != .Table {
     return DoorLoadResult{ ok: false, error: "'roles' must be a table" }
@@ -294,10 +294,10 @@ pub fn load_door_config_file(arena: *mem.Arena, path: str) DoorLoadResult {
 }
 
 pub fn join_csv(arena: *mem.Arena, items: []const str) str {
-  b := strings.Builder{}
+  b := strings.Builder{ arena: arena }
   for i in 0..items.len {
-    if i > 0 { strings.append(arena, &b, ",") }
-    strings.append(arena, &b, items[i])
+    if i > 0 { strings.push(&b, ",") }
+    strings.push(&b, items[i])
   }
   return strings.bytes(&b)
 }
@@ -305,7 +305,7 @@ pub fn join_csv(arena: *mem.Arena, items: []const str) str {
 // Roles bound to `subject` by the config's `roles { <role> { subjects = [...] } }` block,
 // as a comma-separated list ("" when none). Applied to dial-cert-authenticated subjects.
 pub fn roles_for_subject(arena: *mem.Arena, roles: []const RoleSpec, subject: str) str {
-  out := array.make<str>(arena)
+  out := array.make_in<str>(arena)
   for r in roles {
     for s in r.subjects {
       if bytes.equal(s, subject) {
@@ -381,7 +381,7 @@ pub fn sync_config_targets(arena: *mem.Arena, store: *const DoorStore, specs: []
 // Tokens of declared connectors are kept; an undeclared config connector is deleted.
 // Returns the names of deleted connectors so a running gateway can drop their links.
 pub fn sync_config_connectors(arena: *mem.Arena, store: *const DoorStore, specs: []const ConnectorSpec, cfg_file: str) []str!io.IoErr {
-  removed := array.make<str>(arena)
+  removed := array.make_in<str>(arena)
   for c in specs {
     empty_c := ConnectorRecord{}
     prev := get_connector(arena, store, c.name) catch empty_c
