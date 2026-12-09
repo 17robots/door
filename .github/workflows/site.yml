@@ -6,6 +6,7 @@ on:
     branches: [main]
     paths:
       - 'site/**'
+      - 'core/VERSION'
       - 'docs/**'
       - 'SECURITY.md'
       - 'cli/cli.dyn'
