@@ -7,7 +7,8 @@
 3. **Just-in-Time (JIT) Break-Glass Approvals**: Sensitive targets (`require_approval = true`) block immediate session creation, creating a pending approval request that an authorized reviewer must approve (with time-bounded grant TTL) before the session can be authorized.
 4. **Live Kill-Switch & Bounded Transcript Recording**: Active TCP tunnels are tracked in real time so administrators can immediately sever both client and backend sockets (`door sessions kill <id>` or Web UI). Session recording (`record_session = true`) stores printable transcripts for forensic audit.
 5. **Tamper-Evident Audit Chain**: Every target change, authorization, deny, JIT approval, session connect/close, and kill-switch event is written to a SHA-256 hash-chained `audit_log` verifiable via `door audit verify`.
-6. **Zero-`curl` Pure-Dyn Native Binary**: Compiled directly with Dyn (`--check-lifetimes`, `--check-overflow`, `--race`, `dyn fuzz`), using native `std/net/http` with zero external shell dependencies (`PATH=/nonexistent` safe).
+6. **Zero Inbound Ports with Outbound Connectors, TLS on Every Port**: Connectors inside private networks dial out to the gateway over TLS (verified against system roots, a CA file, or an SPKI pin; plain TCP refused) and authenticate with a revocable token stored as a SHA-256 hash. Each session gets its own outbound data connection bound to a one-time nonce, and every connector enforces its own refuse-by-default allowlist. `--tls-cert` / `--tls-key` put the API, tunnel and connector ports behind TLS 1.2+.
+7. **Zero-`curl` Pure-Dyn Native Binary**: Compiled directly with Dyn (`--check-lifetimes`, `--check-overflow`, `--race`, `dyn fuzz`), using native `std/net/http` with zero external shell dependencies (`PATH=/nonexistent` safe).
 
 ## Reporting a Vulnerability
 

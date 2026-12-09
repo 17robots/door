@@ -1,0 +1,648 @@
+// Gateway side of door connectors: the connector port, live connector links, and opening a
+// session's upstream through a connector.
+//
+// A connector runs inside a private network and only ever dials OUT to this port (TLS when
+// the gateway has --tls-cert). Wire protocol, one '\n'-terminated line per message:
+//
+//   control connection (one per connector, long-lived):
+//     connector -> gateway  "DOOR-CONN-V1 <token> <version>"
+//     gateway  -> connector "OK <name> <heartbeat_secs>"            (or "ERR <reason>")
+//     connector -> gateway  "PING"            every heartbeat_secs; gateway answers "PONG"
+//     gateway  -> connector "OPEN <session_id> <nonce> <host:port>"
+//     connector -> gateway  "REFUSED <session_id> <nonce> <reason>" (allowlist / unreachable)
+//
+//   data connection (one per session, opened by the connector after it dialed the target):
+//     connector -> gateway  "DOOR-CONN-DATA <session_id> <nonce>"
+//     then raw bytes of the target, spliced to the client by the tunnel server.
+//
+// The nonce is a single-use 128-bit secret sent only over the authenticated control
+// connection, so only the connector that was asked can attach the data connection. A link
+// that sends nothing for 3 heartbeats is dropped and the connector counts as disconnected.
+
+use "core/bytes"
+use "core/io"
+use "core/sync/atomic"
+use "heap/container/array"
+use "heap/mem"
+use "heap/strings"
+use "std/console"
+use "std/net"
+use "std/net/socket"
+use "std/sync"
+use "std/thread/posix"
+use "std/time"
+
+pub const MaxConnectorLinks: usize = 64
+pub const MaxPendingOpens: usize = 256
+pub const DefaultConnectorHeartbeatSecs: i64 = 10
+// How long the gateway waits for an asked connector to attach the data connection (or
+// refuse) before it tries the next connector.
+pub const ConnectorOpenTimeout: i64 = 10 * time.Second
+// First-line and TLS handshake budget for a new connection on the connector port.
+const ConnectorHandshakeTimeout: i64 = 10 * time.Second
+
+const PendingWaiting: u8 = 0
+const PendingDelivered: u8 = 1
+const PendingRefused: u8 = 2
+
+struct ConnectorLink {
+  in_use: bool,
+  closing: bool,
+  name: [64]u8,
+  name_len: usize,
+  link_id: u64,
+  stream: *DoorStream,
+  // Tunnel handlers currently writing an OPEN line to `stream`.
+  users: u32,
+  connected_at: i64,
+  last_seen: i64,
+  version: [32]u8,
+  version_len: usize,
+  remote: [64]u8,
+  remote_len: usize,
+}
+
+struct PendingOpen {
+  in_use: bool,
+  sid: [64]u8,
+  sid_len: usize,
+  nonce: [32]u8,
+  connector: [64]u8,
+  connector_len: usize,
+  state: u8,
+  reason: [128]u8,
+  reason_len: usize,
+  data: *DoorStream,
+  // Set by the tunnel handler when it no longer uses `data`; the data handler then closes it.
+  done: bool,
+}
+
+pub struct ConnectorHub {
+  own_arena: *mem.Arena,
+  store: *DoorStore,
+  store_lock: *sync.Mutex,
+  lock: sync.Mutex,
+  cond: sync.Condition,
+  rr: usize,
+  next_link_id: u64,
+  heartbeat_secs: i64,
+  tls_ctx: rawptr,
+  bind_addr: str,
+  port: u16,
+  listener: net.Listener,
+  running: atomic.AtomicU32,
+  active_conns: atomic.AtomicU32,
+  thread: *posix.Thread,
+  links: [64]ConnectorLink,
+  pending: [256]PendingOpen,
+}
+
+pub struct ConnectorLinkStatus {
+  connected: bool,
+  connected_at: i64,
+  last_seen: i64,
+  version: str,
+  remote: str,
+}
+
+pub struct ConnectorUpstream {
+  ok: bool,
+  stream: *DoorStream,
+  pending: isize,
+  connector: str,
+  error: str,
+}
+
+fn copy_into(dst: []u8, src: []const u8) usize {
+  n := src.len
+  if n > dst.len { n = dst.len }
+  for i in 0..n { dst[i] = src[i] }
+  return n
+}
+
+fn link_name(l: *const ConnectorLink) []const u8 {
+  return l.name[..l.name_len]
+}
+
+// The comma-separated `via` list as names.
+pub fn split_via(arena: *mem.Arena, via_csv: str) []str {
+  out := array.make<str>(arena)
+  pos: usize = 0
+  for pos < via_csv.len {
+    e := pos
+    for e < via_csv.len && via_csv[e] != ',' { e += 1 }
+    v := trim_ascii(via_csv[pos..e])
+    if v.len > 0 { array.push(&out, v) }
+    pos = e + 1
+  }
+  return out.items
+}
+
+// Connected connectors from `via_csv`, in the order to try them: round-robin across opens,
+// so two connectors (HA pair) share the load and either one alone serves everything.
+pub fn connector_candidates(arena: *mem.Arena, hub: *ConnectorHub, via_csv: str) []str {
+  names := split_via(arena, via_csv)
+  live := array.make<str>(arena)
+  sync.lock(&hub.lock)
+  for n in names {
+    for i in 0..hub.links.len {
+      l := &hub.links[i]
+      if l.in_use && !l.closing && bytes.equal(link_name(l), n) {
+        array.push(&live, n)
+        break
+      }
+    }
+  }
+  start: usize = 0
+  if live.items.len > 0 {
+    start = hub.rr % live.items.len
+    hub.rr += 1
+  }
+  sync.unlock(&hub.lock)
+  out := array.make<str>(arena)
+  for k in 0..live.items.len {
+    array.push(&out, live.items[(start + k) % live.items.len])
+  }
+  return out.items
+}
+
+pub fn hub_link_status(arena: *mem.Arena, hub: *ConnectorHub, name: str) ConnectorLinkStatus {
+  st := ConnectorLinkStatus{}
+  if hub == nil { return st }
+  sync.lock(&hub.lock)
+  for i in 0..hub.links.len {
+    l := &hub.links[i]
+    if l.in_use && !l.closing && bytes.equal(link_name(l), name) {
+      st.connected = true
+      st.connected_at = l.connected_at
+      st.last_seen = l.last_seen
+      st.version = strings.clone(arena, l.version[..l.version_len])
+      st.remote = strings.clone(arena, l.remote[..l.remote_len])
+      break
+    }
+  }
+  sync.unlock(&hub.lock)
+  return st
+}
+
+// Cuts a connector's live link (revocation, removal from door.dcf). Returns whether one was live.
+pub fn hub_drop_connector(hub: *ConnectorHub, name: str) bool {
+  if hub == nil { return false }
+  dropped := false
+  sync.lock(&hub.lock)
+  for i in 0..hub.links.len {
+    l := &hub.links[i]
+    if l.in_use && bytes.equal(link_name(l), name) {
+      l.closing = true
+      if l.stream != nil { stream_shutdown(l.stream) }
+      dropped = true
+    }
+  }
+  sync.unlock(&hub.lock)
+  return dropped
+}
+
+// Writes one line to a connector's control stream without holding the hub lock during the
+// write; the link's stream stays alive while `users` > 0.
+fn link_send(hub: *ConnectorHub, name: str, line: str) bool {
+  sync.lock(&hub.lock)
+  idx: isize = -1
+  for i in 0..hub.links.len {
+    l := &hub.links[i]
+    if l.in_use && !l.closing && bytes.equal(link_name(l), name) {
+      idx = #cast(isize, i)
+      break
+    }
+  }
+  if idx < 0 {
+    sync.unlock(&hub.lock)
+    return false
+  }
+  l := &hub.links[#cast(usize, idx)]
+  l.users += 1
+  s := l.stream
+  sync.unlock(&hub.lock)
+  ok := true
+  stream_write_all(s, line) catch { ok = false }
+  sync.lock(&hub.lock)
+  l.users -= 1
+  sync.condition_broadcast(&hub.cond)
+  sync.unlock(&hub.lock)
+  return ok
+}
+
+fn pending_alloc(hub: *ConnectorHub, sid: str, nonce: str, connector: str) isize {
+  if sid.len > 64 || nonce.len != 32 { return -1 }
+  sync.lock(&hub.lock)
+  defer sync.unlock(&hub.lock)
+  for i in 0..hub.pending.len {
+    p := &hub.pending[i]
+    if !p.in_use {
+      p.* = PendingOpen{}
+      p.in_use = true
+      p.sid_len = copy_into(p.sid[..], sid)
+      _ = copy_into(p.nonce[..], nonce)
+      p.connector_len = copy_into(p.connector[..], connector)
+      p.state = PendingWaiting
+      return #cast(isize, i)
+    }
+  }
+  return -1
+}
+
+// Opens the upstream of session `sid` through one of the connectors in `via_csv`: asks a
+// connected connector to dial `address`, and waits for its data connection. A connector that
+// refuses, times out or drops is skipped in favour of the next one. Every attempt is audited.
+pub fn connector_open(hub: *ConnectorHub, arena: *mem.Arena, subject: str, target: str, sid: str, via_csv: str, address: str) ConnectorUpstream {
+  if hub == nil {
+    return ConnectorUpstream{ pending: -1, error: "connectors are disabled on this gateway (--connector-port 0)" }
+  }
+  cands := connector_candidates(arena, hub, via_csv)
+  if cands.len == 0 {
+    audit_open(hub, arena, subject, target, "denied", strings.format(arena, "sid={} via={} no connector connected", sid, via_csv))
+    return ConnectorUpstream{ pending: -1, error: "no connector for this target is connected" }
+  }
+  last_err: str = ""
+  for name in cands {
+    nonce := random_hex(arena, 16)
+    idx := pending_alloc(hub, sid, nonce, name)
+    if idx < 0 {
+      return ConnectorUpstream{ pending: -1, error: "gateway at capacity (pending connector opens)" }
+    }
+    p := &hub.pending[#cast(usize, idx)]
+    if !link_send(hub, name, strings.format(arena, "OPEN {} {} {}\n", sid, nonce, address)) {
+      sync.lock(&hub.lock)
+      p.in_use = false
+      sync.unlock(&hub.lock)
+      last_err = strings.format(arena, "connector '{}' disconnected", name)
+      continue
+    }
+    start := time.monotonic()
+    sync.lock(&hub.lock)
+    for p.state == PendingWaiting {
+      left := ConnectorOpenTimeout - (time.monotonic() - start)
+      if left <= 0 { break }
+      _ = sync.condition_wait_timeout(&hub.cond, &hub.lock, left) catch .TimedOut
+    }
+    if p.state == PendingDelivered {
+      s := p.data
+      sync.unlock(&hub.lock)
+      audit_open(hub, arena, subject, target, "ok", strings.format(arena, "sid={} connector={}", sid, name))
+      return ConnectorUpstream{ ok: true, stream: s, pending: idx, connector: name }
+    }
+    why: str = "timed out"
+    if p.state == PendingRefused {
+      why = strings.clone(arena, p.reason[..p.reason_len])
+    }
+    // Released while waiting: a late data connection for this nonce finds nothing.
+    p.in_use = false
+    sync.unlock(&hub.lock)
+    audit_open(hub, arena, subject, target, "failed", strings.format(arena, "sid={} connector={} reason={}", sid, name, why))
+    last_err = strings.format(arena, "connector '{}' {}", name, why)
+  }
+  return ConnectorUpstream{ pending: -1, error: last_err }
+}
+
+// The tunnel no longer uses the data stream of pending open `idx`.
+pub fn connector_open_done(hub: *ConnectorHub, idx: isize) {
+  if hub == nil || idx < 0 { return }
+  sync.lock(&hub.lock)
+  hub.pending[#cast(usize, idx)].done = true
+  sync.condition_broadcast(&hub.cond)
+  sync.unlock(&hub.lock)
+}
+
+fn audit_open(hub: *ConnectorHub, _arena: *mem.Arena, subject: str, target: str, outcome: str, detail: str) {
+  sync.lock(hub.store_lock)
+  record_door_audit(hub.store, subject, "connector_open", target, outcome, detail) catch {}
+  sync.unlock(hub.store_lock)
+}
+
+// --- Connector port ---
+
+struct HubConnCtx {
+  arena: *mem.Arena,
+  hub: *ConnectorHub,
+  stream: DoorStream,
+  ready_lock: sync.Mutex,
+}
+
+fn peer_text(arena: *mem.Arena, fd: isize) str {
+  addr := socket.Address{}
+  socket.peer_address(fd, &addr) catch { return "" }
+  ip := socket.address_ip(&addr)
+  buf := mem.push_bytes(arena, 64)
+  t := socket.ip_text(buf, ip)
+  if t.len == 0 { return "" }
+  return strings.format(arena, "{}:{}", t, ip.port)
+}
+
+fn hub_handle_conn(ctx: *HubConnCtx) isize {
+  sync.lock(&ctx.ready_lock)
+  sync.unlock(&ctx.ready_lock)
+  arena := ctx.arena
+  hub := ctx.hub
+  s := &ctx.stream
+  mem.arena_transfer(arena)
+  defer {
+    stream_close(s)
+    thread_arena_release(arena)
+    _ = atomic.fetch_sub_u32(&hub.active_conns, 1, atomic.SeqCst)
+  }
+  remote := peer_text(arena, s.conn.descriptor)
+  if hub.tls_ctx != nil {
+    terr := tls_stream_accept(arena, s, hub.tls_ctx, ConnectorHandshakeTimeout)
+    if terr.len > 0 {
+      console.eprintln("door: connector port: {} from {}", terr, remote)
+      return 0
+    }
+  }
+  lbuf: [512]u8
+  lr := stream_read_line(s, lbuf[..], ConnectorHandshakeTimeout)
+  if !lr.ok { return 0 }
+  line := trim_ascii(lr.line)
+  if bytes.starts_with(line, "DOOR-CONN-V1 ") {
+    hub_control(hub, arena, s, line[13..], remote)
+    return 0
+  }
+  if bytes.starts_with(line, "DOOR-CONN-DATA ") {
+    hub_data(hub, s, line[15..])
+    return 0
+  }
+  stream_write_all(s, "ERR invalid handshake\n") catch {}
+  return 0
+}
+
+fn next_field(rest: []const u8) struct_field {
+  r := trim_ascii(rest)
+  sp := find_byte(r, ' ')
+  if sp >= r.len { return struct_field{ value: r, rest: "" } }
+  return struct_field{ value: r[..sp], rest: trim_ascii(r[sp + 1..]) }
+}
+
+struct struct_field {
+  value: []const u8,
+  rest: []const u8,
+}
+
+fn hub_control(hub: *ConnectorHub, arena: *mem.Arena, s: *DoorStream, args: []const u8, remote: str) {
+  f1 := next_field(args)
+  token := f1.value
+  version := next_field(f1.rest).value
+  if version.len > 32 { version = version[..32] }
+  sync.lock(hub.store_lock)
+  empty_c := ConnectorRecord{}
+  rec := lookup_connector_by_token(arena, hub.store, token) catch empty_c
+  if rec.name.len == 0 {
+    record_door_audit(hub.store, "connector", "connector_auth", "", "denied", strings.format(arena, "remote={}", remote)) catch {}
+    sync.unlock(hub.store_lock)
+    stream_write_all(s, "ERR unauthorized connector\n") catch {}
+    console.eprintln("door: refused a connector with an unknown or revoked token from {}", remote)
+    return
+  }
+  now := now_unix_secs()
+  touch_connector(hub.store, rec.name, now, version, remote) catch {}
+  record_door_audit(hub.store, strings.format(arena, "connector:{}", rec.name), "connector_connect", rec.name, "ok", strings.format(arena, "remote={} version={}", remote, version)) catch {}
+  sync.unlock(hub.store_lock)
+
+  // Register the link. A connector that connects again replaces its previous link.
+  sync.lock(&hub.lock)
+  for i in 0..hub.links.len {
+    old := &hub.links[i]
+    if old.in_use && !old.closing && bytes.equal(link_name(old), rec.name) {
+      old.closing = true
+      if old.stream != nil { stream_shutdown(old.stream) }
+    }
+  }
+  idx: isize = -1
+  for i in 0..hub.links.len {
+    if !hub.links[i].in_use {
+      idx = #cast(isize, i)
+      break
+    }
+  }
+  if idx < 0 {
+    sync.unlock(&hub.lock)
+    stream_write_all(s, "ERR gateway at capacity (connector links)\n") catch {}
+    return
+  }
+  l := &hub.links[#cast(usize, idx)]
+  l.* = ConnectorLink{}
+  l.in_use = true
+  l.name_len = copy_into(l.name[..], rec.name)
+  hub.next_link_id += 1
+  l.link_id = hub.next_link_id
+  l.stream = s
+  l.connected_at = now
+  l.last_seen = now
+  l.version_len = copy_into(l.version[..], version)
+  l.remote_len = copy_into(l.remote[..], remote)
+  sync.unlock(&hub.lock)
+  console.println("door: connector '{}' connected from {} (version {})", rec.name, remote, version)
+
+  why: str = "closed"
+  ok_line := strings.format(arena, "OK {} {}\n", rec.name, hub.heartbeat_secs)
+  wrote := true
+  stream_write_all(s, ok_line) catch { wrote = false }
+  if !wrote {
+    why = "write failed"
+  } else {
+    hb_ns := hub.heartbeat_secs * 3 * time.Second
+    lb := mem.push<LineBuf>(arena)
+    for atomic.load_u32(&hub.running, atomic.SeqCst) != 0 {
+      lr := line_buf_read(s, lb, hb_ns)
+      if lr.timed_out {
+        why = "missed heartbeats"
+        break
+      }
+      if !lr.ok {
+        why = "closed"
+        break
+      }
+      line := trim_ascii(lr.line)
+      t := now_unix_secs()
+      sync.lock(&hub.lock)
+      l.last_seen = t
+      sync.unlock(&hub.lock)
+      if bytes.equal(line, "PING") {
+        sync.lock(hub.store_lock)
+        touch_connector(hub.store, rec.name, t, "", "") catch {}
+        sync.unlock(hub.store_lock)
+        stream_write_all(s, "PONG\n") catch {
+          why = "write failed"
+          break
+        }
+      } else if bytes.starts_with(line, "REFUSED ") {
+        hub_refused(hub, rec.name, line[8..])
+      }
+    }
+  }
+
+  // Unregister: wait until no tunnel handler is writing to this stream.
+  sync.lock(&hub.lock)
+  revoked_or_replaced := l.closing
+  l.closing = true
+  for l.users > 0 {
+    _ = sync.condition_wait_timeout(&hub.cond, &hub.lock, 100 * time.Millisecond) catch .TimedOut
+  }
+  l.in_use = false
+  l.stream = nil
+  sync.unlock(&hub.lock)
+  if revoked_or_replaced { why = "dropped by the gateway" }
+  sync.lock(hub.store_lock)
+  touch_connector(hub.store, rec.name, now_unix_secs(), "", "") catch {}
+  record_door_audit(hub.store, strings.format(arena, "connector:{}", rec.name), "connector_disconnect", rec.name, "ok", strings.format(arena, "remote={} reason={}", remote, why)) catch {}
+  sync.unlock(hub.store_lock)
+  console.println("door: connector '{}' disconnected ({})", rec.name, why)
+}
+
+fn hub_refused(hub: *ConnectorHub, connector: str, args: []const u8) {
+  f1 := next_field(args)
+  f2 := next_field(f1.rest)
+  sid := f1.value
+  nonce := f2.value
+  reason := f2.rest
+  sync.lock(&hub.lock)
+  for i in 0..hub.pending.len {
+    p := &hub.pending[i]
+    if !p.in_use || p.state != PendingWaiting { continue }
+    if !bytes.equal(p.sid[..p.sid_len], sid) || !bytes.equal(p.connector[..p.connector_len], connector) { continue }
+    if !equal_constant_time(p.nonce[..], nonce) { continue }
+    p.state = PendingRefused
+    p.reason_len = copy_into(p.reason[..], reason)
+    sync.condition_broadcast(&hub.cond)
+    break
+  }
+  sync.unlock(&hub.lock)
+}
+
+fn hub_data(hub: *ConnectorHub, s: *DoorStream, args: []const u8) {
+  f1 := next_field(args)
+  sid := f1.value
+  nonce := next_field(f1.rest).value
+  sync.lock(&hub.lock)
+  idx: isize = -1
+  for i in 0..hub.pending.len {
+    p := &hub.pending[i]
+    if !p.in_use || p.state != PendingWaiting { continue }
+    if !bytes.equal(p.sid[..p.sid_len], sid) { continue }
+    if !equal_constant_time(p.nonce[..], nonce) { continue }
+    idx = #cast(isize, i)
+    break
+  }
+  if idx < 0 {
+    sync.unlock(&hub.lock)
+    stream_write_all(s, "ERR unknown or expired session open\n") catch {}
+    return
+  }
+  p := &hub.pending[#cast(usize, idx)]
+  p.data = s
+  p.state = PendingDelivered
+  sync.condition_broadcast(&hub.cond)
+  // The tunnel handler splices this stream; keep it open until it is done with it.
+  for !p.done {
+    _ = sync.condition_wait_timeout(&hub.cond, &hub.lock, time.Second) catch .TimedOut
+  }
+  p.in_use = false
+  p.data = nil
+  sync.unlock(&hub.lock)
+}
+
+fn hub_accept_loop(hub: *ConnectorHub) isize {
+  sync.lock(&hub.lock)
+  sync.unlock(&hub.lock)
+  for atomic.load_u32(&hub.running, atomic.SeqCst) != 0 {
+    conn := net.listener_accept(&hub.listener) catch {
+      if atomic.load_u32(&hub.running, atomic.SeqCst) == 0 { break }
+      continue
+    }
+    if atomic.load_u32(&hub.running, atomic.SeqCst) == 0 {
+      net.connection_close(&conn)
+      break
+    }
+    c_arena := thread_arena_alloc()
+    ctx := mem.push<HubConnCtx>(c_arena)
+    ctx.arena = c_arena
+    ctx.hub = hub
+    stream_init_plain(&ctx.stream, conn)
+    ctx.ready_lock = sync.mutex()
+    sync.lock(&ctx.ready_lock)
+    _ = atomic.fetch_add_u32(&hub.active_conns, 1, atomic.SeqCst)
+    no_t: *posix.Thread = nil
+    t := posix.spawn<HubConnCtx>(c_arena, 256 * mem.KiB, hub_handle_conn, ctx) catch no_t
+    if t != nil {
+      sync.unlock(&ctx.ready_lock)
+    } else {
+      _ = atomic.fetch_sub_u32(&hub.active_conns, 1, atomic.SeqCst)
+      sync.unlock(&ctx.ready_lock)
+      net.connection_close(&conn)
+      thread_arena_release(c_arena)
+    }
+  }
+  return 0
+}
+
+// Listens on the connector port. `tls_ctx` nil serves plain TCP (development only).
+pub fn start_connector_hub(
+  store: *DoorStore,
+  store_lock: *sync.Mutex,
+  bind_addr: str,
+  port: u16,
+  tls_ctx: rawptr,
+  heartbeat_secs: i64,
+) *ConnectorHub!io.IoErr {
+  addr := socket.ipv4(127, 0, 0, 1, port)
+  if bytes.equal(bind_addr, "0.0.0.0") { addr = socket.ipv4(0, 0, 0, 0, port) }
+  listener := try net.listen_tcp_ipv4(&addr, 64)
+  own := mem.arena_alloc(0)
+  hub := mem.push<ConnectorHub>(own)
+  hub.own_arena = own
+  hub.store = store
+  hub.store_lock = store_lock
+  hub.lock = sync.mutex()
+  hub.cond = sync.condition()
+  hub.heartbeat_secs = heartbeat_secs
+  if hub.heartbeat_secs <= 0 { hub.heartbeat_secs = DefaultConnectorHeartbeatSecs }
+  hub.tls_ctx = tls_ctx
+  hub.bind_addr = strings.clone(own, bind_addr)
+  hub.port = port
+  hub.listener = listener
+  atomic.store_u32(&hub.running, 1, atomic.SeqCst)
+  atomic.store_u32(&hub.active_conns, 0, atomic.SeqCst)
+  sync.lock(&hub.lock)
+  no_t: *posix.Thread = nil
+  hub.thread = posix.spawn<ConnectorHub>(own, 256 * mem.KiB, hub_accept_loop, hub) catch no_t
+  sync.unlock(&hub.lock)
+  if hub.thread == nil {
+    net.listener_close(&listener)
+    mem.arena_release(own)
+    fail .InvalidInput
+  }
+  return hub
+}
+
+pub fn stop_connector_hub(hub: *ConnectorHub) {
+  if hub == nil { return }
+  atomic.store_u32(&hub.running, 0, atomic.SeqCst)
+  sync.lock(&hub.lock)
+  for i in 0..hub.links.len {
+    if hub.links[i].in_use && hub.links[i].stream != nil { stream_shutdown(hub.links[i].stream) }
+  }
+  for i in 0..hub.pending.len {
+    if hub.pending[i].in_use { hub.pending[i].done = true }
+  }
+  sync.condition_broadcast(&hub.cond)
+  sync.unlock(&hub.lock)
+  waddr := socket.ipv4(127, 0, 0, 1, hub.port)
+  empty_c := net.Connection{}
+  w := net.connect_tcp_ipv4(&waddr) catch empty_c
+  if w.descriptor > 0 { net.connection_close(&w) }
+  if hub.thread != nil { posix.join(hub.thread) catch {} }
+  for _ in 0..300 {
+    if atomic.load_u32(&hub.active_conns, atomic.SeqCst) == 0 { break }
+    time.sleep(10 * time.Millisecond)
+  }
+  net.listener_close(&hub.listener)
+  own := hub.own_arena
+  if own != nil { mem.arena_release(own) }
+}

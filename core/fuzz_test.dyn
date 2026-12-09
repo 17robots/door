@@ -1,6 +1,8 @@
-// Mutation fuzz targets for door's untrusted-input parsers (DCF config, dial access certs, RBAC CSV).
+// Mutation fuzz targets for door's untrusted-input parsers (DCF config, dial access certs, RBAC CSV,
+// connector allowlists (IPv4 and IPv6), target addresses, TLS pins and `via` lists).
 
 use "heap/mem"
+use "std/net/dns"
 
 fn fuzz_door_parsers(data: []const u8) {
   arena := mem.arena_alloc(0)
@@ -8,4 +10,17 @@ fn fuzz_door_parsers(data: []const u8) {
   _ = parse_door_config_source(arena, data)
   _ = verify_dial_access_cert(arena, data, "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=", 1700000000)
   _ = roles_csv_allows(data, "dba,sre")
+  al := parse_allowlist(arena, data)
+  ips: [2]u32 = [0x0a000001, 0xc0a80001]
+  _ = allow_decide(&al, data, 22, ips[..])
+  ip6: [1]dns.Ipv6 = [dns.Ipv6{}]
+  ip6[0].bytes[0] = 0x20
+  ip6[0].bytes[1] = 0x01
+  _ = allow_decide_ips(&al, data, 22, ips[..], ip6[..])
+  host: str = ""
+  _ = split_target_address(data, &host)
+  _ = valid_dial_address(data)
+  opts := ClientTlsOpts{}
+  _ = parse_tls_pin(&opts, data)
+  _ = split_via(arena, data)
 }

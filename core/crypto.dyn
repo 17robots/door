@@ -10,6 +10,7 @@ use "heap/encoding/base64"
 use json "heap/encoding/json"
 use "heap/mem"
 use "heap/strings"
+use "std/console"
 use "std/crypto/random"
 use "std/net/http"
 use "std/time"
@@ -162,6 +163,32 @@ pub fn native_http_do(
   tls_verify: bool,
   timeout_secs: i64,
 ) NativeHttpResp!io.IoErr {
+  return try native_http_do_tls(arena, method, url, headers, body, tls_verify, timeout_secs, nil)
+}
+
+// Client TLS options for calls to the door API (`--ca` / `--pin`, DOOR_CA / DOOR_PIN),
+// set once by the CLI. Calls to other services (dial) keep the default system roots.
+client_tls_opts: ClientTlsOpts = ClientTlsOpts{}
+
+pub fn set_client_tls_options(opts: ClientTlsOpts) {
+  client_tls_opts = opts
+}
+
+pub fn get_client_tls_options() *const ClientTlsOpts {
+  return &client_tls_opts
+}
+
+// `tls_opts` non-nil: HTTPS is verified per those options (see ClientTlsOpts).
+pub fn native_http_do_tls(
+  arena: *mem.Arena,
+  method: str,
+  url: str,
+  headers: []const http.Header,
+  body: []const u8,
+  tls_verify: bool,
+  timeout_secs: i64,
+  tls_opts: *const ClientTlsOpts,
+) NativeHttpResp!io.IoErr {
   req_arena := mem.arena_alloc(0)
   defer mem.arena_release(req_arena)
 
@@ -184,6 +211,13 @@ pub fn native_http_do(
   if t_ns <= 0 { t_ns = 30 * time.Second }
   pool := http.ClientPool{ tls_insecure_skip_verify: !tls_verify, timeout_ns: t_ns }
   defer http.pool_close(&pool)
+  if tls_opts != nil && bytes.starts_with(url, "https://") {
+    terr := client_pool_apply_tls(&pool, tls_opts)
+    if terr.len > 0 {
+      console.eprintln("door: {}", terr)
+      fail .Unsupported
+    }
+  }
 
   resp := try http.client_fetch(arena, &pool, url_copy, method_copy, hdrs.items, body_copy, 5)
   return NativeHttpResp{ status: resp.status, raw: resp.raw, body: resp.body, ok: resp.status >= 200 && resp.status < 300 }
@@ -203,7 +237,7 @@ pub fn door_api_request(arena: *mem.Arena, server_url: str, token: str, cert_b64
   if body.len > 0 {
     array.push(&hdrs, http.Header{ name: "Content-Type", value: "application/json" })
   }
-  return try native_http_do(arena, method, url, hdrs.items, body, true, 30)
+  return try native_http_do_tls(arena, method, url, hdrs.items, body, true, 30, &client_tls_opts)
 }
 
 // Auto-fetches the Root CA Ed25519 public key from a live `dial` server (`GET /v1/pki/ca`).

@@ -1,0 +1,422 @@
+#target(kernel: linux)
+// Linux TLS for door through OpenSSL 3 (std/net/tls): the HTTPS API (evented transport),
+// TLS on the tunnel and connector ports, and client TLS (system roots, --ca, --pin) for
+// `door connect`, `door connector run` and CLI API calls.
+
+use "core/io"
+use "heap/mem"
+use "heap/strings"
+use "std/console"
+use "std/net"
+use "std/net/http"
+use "std/net/http/evented"
+use evented_tls "std/net/http/evented/tls"
+use "std/net/socket"
+use "std/net/tls"
+use "std/sync"
+use "std/time"
+
+extern fn c_tls_client_method "TLS_client_method"() rawptr
+extern fn c_ssl_ctx_new "SSL_CTX_new"(method: rawptr) rawptr
+extern fn c_ssl_ctx_free "SSL_CTX_free"(ctx: rawptr)
+extern fn c_ssl_ctx_ctrl "SSL_CTX_ctrl"(ctx: rawptr, cmd: i32, larg: i64, parg: rawptr) i64
+extern fn c_ssl_ctx_default_verify_paths "SSL_CTX_set_default_verify_paths"(ctx: rawptr) i32
+extern fn c_ssl_ctx_load_verify_locations "SSL_CTX_load_verify_locations"(ctx: rawptr, ca_file: *const u8, ca_path: *const u8) i32
+extern fn c_ssl_ctx_set_verify "SSL_CTX_set_verify"(ctx: rawptr, mode: i32, cb: rawptr)
+extern fn c_ssl_ctx_get0_certificate "SSL_CTX_get0_certificate"(ctx: rawptr) rawptr
+extern fn c_ssl_new "SSL_new"(ctx: rawptr) rawptr
+extern fn c_ssl_free "SSL_free"(ssl: rawptr)
+extern fn c_ssl_set_fd "SSL_set_fd"(ssl: rawptr, fd: i32) i32
+extern fn c_ssl_ctrl "SSL_ctrl"(ssl: rawptr, cmd: i32, larg: i64, parg: rawptr) i64
+extern fn c_ssl_get0_param "SSL_get0_param"(ssl: rawptr) rawptr
+extern fn c_x509_vpm_set1_host "X509_VERIFY_PARAM_set1_host"(param: rawptr, name: *const u8, namelen: usize) i32
+extern fn c_x509_vpm_set1_ip_asc "X509_VERIFY_PARAM_set1_ip_asc"(param: rawptr, ipasc: *const u8) i32
+extern fn c_ssl_connect "SSL_connect"(ssl: rawptr) i32
+extern fn c_ssl_shutdown "SSL_shutdown"(ssl: rawptr) i32
+extern fn c_ssl_get_error "SSL_get_error"(ssl: rawptr, ret: i32) i32
+extern fn c_ssl_get_verify_result "SSL_get_verify_result"(ssl: rawptr) i64
+extern fn c_ssl_get1_peer_certificate "SSL_get1_peer_certificate"(ssl: rawptr) rawptr
+extern fn c_x509_free "X509_free"(x: rawptr)
+extern fn c_x509_get_x509_pubkey "X509_get_X509_PUBKEY"(x: rawptr) rawptr
+extern fn c_i2d_x509_pubkey "i2d_X509_PUBKEY"(pk: rawptr, out: *rawptr) i32
+extern fn c_x509_verify_cert_error_string "X509_verify_cert_error_string"(code: i64) *const u8
+extern fn c_err_get_error "ERR_get_error"() u64
+extern fn c_err_clear_error "ERR_clear_error"()
+
+const SslCtrlSetMinProtoVersion: i32 = 123
+const Tls12Version: i64 = 0x0303
+const SslCtrlSetTlsextHostname: i32 = 55
+const SslVerifyNone: i32 = 0
+const SslVerifyPeer: i32 = 1
+const SslErrorWantRead: i32 = 2
+const SslErrorWantWrite: i32 = 3
+
+// Upper bound for one wait on a TLS socket before the TLS call is retried. Bytes the other
+// half of a splice pulled into the TLS buffer are picked up within this slice.
+const TlsWaitSlice: i64 = 200 * time.Millisecond
+
+pub fn tls_server_supported() bool {
+  return true
+}
+
+fn c_z(arena: *mem.Arena, s: str) *const u8 {
+  buf := mem.push_bytes(arena, s.len + 1)
+  for i in 0..s.len { buf[i] = s[i] }
+  buf[s.len] = 0
+  return #cast(*const u8, &buf[0])
+}
+
+fn c_text(arena: *mem.Arena, p: *const u8) str {
+  if p == nil { return "" }
+  raw := #slice(p, 512)
+  n: usize = 0
+  for n < 512 && raw[n] != 0 { n += 1 }
+  return strings.clone(arena, raw[..n])
+}
+
+fn is_ipv4_literal(s: str) bool {
+  if s.len == 0 { return false }
+  dots: usize = 0
+  for c in s {
+    if c == '.' {
+      dots += 1
+    } else if c < '0' || c > '9' { return false }
+  }
+  return dots == 3
+}
+
+fn openssl_error(arena: *mem.Arena) str {
+  code := c_err_get_error()
+  if code == 0 { return "" }
+  return tls.error_string(arena, code)
+}
+
+// --- Server side ---
+
+// Loads a PEM certificate chain and private key. TLS 1.2 is the minimum version.
+pub fn tls_server_ctx_load(arena: *mem.Arena, cert: str, key: str) rawptr!io.IoErr {
+  ctx := try tls.server_config_alloc(arena, cert, key)
+  _ = c_ssl_ctx_ctrl(ctx, SslCtrlSetMinProtoVersion, Tls12Version, nil)
+  return ctx
+}
+
+pub fn tls_server_ctx_release(ctx: *rawptr) {
+  tls.config_release(ctx)
+}
+
+fn spki_sha256_hex(arena: *mem.Arena, x509: rawptr) str {
+  if x509 == nil { return "" }
+  pk := c_x509_get_x509_pubkey(x509)
+  if pk == nil { return "" }
+  n := c_i2d_x509_pubkey(pk, nil)
+  if n <= 0 { return "" }
+  buf := mem.push_bytes(arena, #cast(usize, n))
+  p: rawptr = #cast(rawptr, &buf[0])
+  if c_i2d_x509_pubkey(pk, &p) != n { return "" }
+  return sha256_hex(arena, buf)
+}
+
+// "sha256:<hex>" of the loaded certificate's public key: what clients pass as --pin.
+pub fn tls_server_ctx_pin(arena: *mem.Arena, ctx: rawptr) str {
+  h := spki_sha256_hex(arena, c_ssl_ctx_get0_certificate(ctx))
+  if h.len == 0 { return "" }
+  return strings.format(arena, "sha256:{}", h)
+}
+
+// Runs the server handshake (bounded by timeout_ns) and leaves the socket nonblocking.
+// Returns "" on success, else why it failed.
+pub fn tls_stream_accept(arena: *mem.Arena, s: *DoorStream, ctx: rawptr, timeout_ns: i64) str {
+  fd := s.conn.descriptor
+  ssl := tls.server_connection_alloc(ctx, #cast(i32, fd)) catch { return "TLS setup failed" }
+  socket.nonblocking(fd, true) catch {}
+  start := time.monotonic()
+  for {
+    w := tls.server_handshake(ssl) catch {
+      msg := openssl_error(arena)
+      tls.connection_release(&ssl)
+      if msg.len == 0 { msg = "connection closed" }
+      return strings.format(arena, "TLS handshake failed: {}", msg)
+    }
+    if w == .Nothing { break }
+    left := timeout_ns - (time.monotonic() - start)
+    if left <= 0 {
+      tls.connection_release(&ssl)
+      return "TLS handshake timed out"
+    }
+    ev := socket.PollReadable
+    if w == .Write { ev = socket.PollWritable }
+    _ = socket.wait(fd, ev, left) catch 0
+  }
+  s.tls = ssl
+  return ""
+}
+
+// --- Client side ---
+
+struct ClientSsl {
+  ctx: rawptr,
+  ssl: rawptr,
+  verify_chain: bool,
+  error: str,
+}
+
+fn client_ssl_release(cs: *ClientSsl) {
+  if cs.ssl != nil { c_ssl_free(cs.ssl) }
+  if cs.ctx != nil { c_ssl_ctx_free(cs.ctx) }
+  cs.ssl = nil
+  cs.ctx = nil
+}
+
+fn client_ssl_new(arena: *mem.Arena, opts: *const ClientTlsOpts, fd: isize, host: str) ClientSsl {
+  c_err_clear_error()
+  cs := ClientSsl{}
+  cs.ctx = c_ssl_ctx_new(c_tls_client_method())
+  if cs.ctx == nil {
+    cs.error = "TLS client setup failed"
+    return cs
+  }
+  _ = c_ssl_ctx_ctrl(cs.ctx, SslCtrlSetMinProtoVersion, Tls12Version, nil)
+  // A pin alone pins the key (like an SSH host key); --ca or no pin checks the chain.
+  cs.verify_chain = opts.ca_file.len > 0 || !opts.has_pin
+  if opts.ca_file.len > 0 {
+    if c_ssl_ctx_load_verify_locations(cs.ctx, c_z(arena, opts.ca_file), nil) != 1 {
+      cs.error = strings.format(arena, "cannot load CA file '{}'", opts.ca_file)
+      client_ssl_release(&cs)
+      return cs
+    }
+  } else if cs.verify_chain {
+    _ = c_ssl_ctx_default_verify_paths(cs.ctx)
+  }
+  if cs.verify_chain {
+    c_ssl_ctx_set_verify(cs.ctx, SslVerifyPeer, nil)
+  } else {
+    c_ssl_ctx_set_verify(cs.ctx, SslVerifyNone, nil)
+  }
+  cs.ssl = c_ssl_new(cs.ctx)
+  if cs.ssl == nil || c_ssl_set_fd(cs.ssl, #cast(i32, fd)) != 1 {
+    cs.error = "TLS client setup failed"
+    client_ssl_release(&cs)
+    return cs
+  }
+  hz := c_z(arena, host)
+  if cs.verify_chain {
+    vpm := c_ssl_get0_param(cs.ssl)
+    ok := vpm != nil
+    if ok && is_ipv4_literal(host) {
+      ok = c_x509_vpm_set1_ip_asc(vpm, hz) == 1
+    } else if ok {
+      ok = c_x509_vpm_set1_host(vpm, hz, host.len) == 1
+    }
+    if !ok {
+      cs.error = strings.format(arena, "cannot verify server name '{}'", host)
+      client_ssl_release(&cs)
+      return cs
+    }
+  }
+  if !is_ipv4_literal(host) && host.len > 0 {
+    _ = c_ssl_ctrl(cs.ssl, SslCtrlSetTlsextHostname, 0, #cast(rawptr, hz))
+  }
+  return cs
+}
+
+// After the handshake: the chain verdict (when checked) and the pin (when set).
+fn client_ssl_check(arena: *mem.Arena, cs: *const ClientSsl, opts: *const ClientTlsOpts) str {
+  if cs.verify_chain {
+    vr := c_ssl_get_verify_result(cs.ssl)
+    if vr != 0 {
+      return strings.format(arena, "server certificate not trusted: {}", c_text(arena, c_x509_verify_cert_error_string(vr)))
+    }
+  }
+  if opts.has_pin {
+    peer := c_ssl_get1_peer_certificate(cs.ssl)
+    got := spki_sha256_hex(arena, peer)
+    if peer != nil { c_x509_free(peer) }
+    want := hex_encode(arena, opts.pin[..])
+    if got.len == 0 || !equal_constant_time(got, want) {
+      return strings.format(arena, "server certificate pin mismatch: server presented sha256:{}, expected sha256:{}", got, want)
+    }
+  }
+  return ""
+}
+
+fn client_handshake_error(arena: *mem.Arena, cs: *const ClientSsl, opts: *const ClientTlsOpts) str {
+  // A rejected chain aborts the handshake; report the verdict rather than "handshake failed".
+  chk := client_ssl_check(arena, cs, opts)
+  if chk.len > 0 { return chk }
+  msg := openssl_error(arena)
+  if msg.len == 0 { msg = "connection closed (is the server speaking TLS?)" }
+  return strings.format(arena, "TLS handshake failed: {}", msg)
+}
+
+// Client handshake on s.conn (bounded by timeout_ns), then verification per `opts`.
+// Leaves the socket nonblocking. "" on success, else why it failed.
+pub fn tls_stream_connect(arena: *mem.Arena, s: *DoorStream, opts: *const ClientTlsOpts, host: str, timeout_ns: i64) str {
+  fd := s.conn.descriptor
+  cs := client_ssl_new(arena, opts, fd, host)
+  if cs.error.len > 0 { return cs.error }
+  socket.nonblocking(fd, true) catch {}
+  start := time.monotonic()
+  for {
+    c_err_clear_error()
+    r := c_ssl_connect(cs.ssl)
+    if r == 1 { break }
+    e := c_ssl_get_error(cs.ssl, r)
+    if e != SslErrorWantRead && e != SslErrorWantWrite {
+      msg := client_handshake_error(arena, &cs, opts)
+      client_ssl_release(&cs)
+      return msg
+    }
+    left := timeout_ns - (time.monotonic() - start)
+    if left <= 0 {
+      client_ssl_release(&cs)
+      return "TLS handshake timed out (is the server speaking TLS?)"
+    }
+    ev := socket.PollReadable
+    if e == SslErrorWantWrite { ev = socket.PollWritable }
+    _ = socket.wait(fd, ev, left) catch 0
+  }
+  chk := client_ssl_check(arena, &cs, opts)
+  if chk.len > 0 {
+    client_ssl_release(&cs)
+    return chk
+  }
+  // The stream owns the session; the context is reference-counted by OpenSSL, so it lives
+  // on with the session after this release of our reference.
+  c_ssl_ctx_free(cs.ctx)
+  s.tls = cs.ssl
+  return ""
+}
+
+// --- Stream I/O (nonblocking socket, TLS calls serialized by io_lock) ---
+
+pub fn tls_stream_read(s: *DoorStream, dst: []u8, timeout_ns: i64) StreamRead!io.IoErr {
+  start := time.monotonic()
+  for {
+    failed := false
+    err_v: io.IoErr = .System(0)
+    sync.lock(&s.io_lock)
+    att := tls.read(s.tls, dst) catch err {
+      failed = true
+      err_v = err
+      break tls.Attempt{}
+    }
+    sync.unlock(&s.io_lock)
+    if failed { fail err_v }
+    if att.want == .Nothing { return StreamRead{ count: att.count } }
+    ev := socket.PollReadable
+    if att.want == .Write { ev = socket.PollWritable }
+    wait_ns := TlsWaitSlice
+    if timeout_ns >= 0 {
+      left := timeout_ns - (time.monotonic() - start)
+      if left <= 0 { return StreamRead{ timed_out: true } }
+      if left < wait_ns { wait_ns = left }
+    }
+    _ = try socket.wait(s.conn.descriptor, ev, wait_ns)
+  }
+  return StreamRead{}
+}
+
+pub fn tls_stream_write_all(s: *DoorStream, data: []const u8) !io.IoErr {
+  sent: usize = 0
+  for sent < data.len {
+    failed := false
+    err_v: io.IoErr = .System(0)
+    sync.lock(&s.io_lock)
+    att := tls.write(s.tls, data[sent..]) catch err {
+      failed = true
+      err_v = err
+      break tls.Attempt{}
+    }
+    sync.unlock(&s.io_lock)
+    if failed { fail err_v }
+    if att.want == .Nothing {
+      if att.count == 0 { fail .System(0) }
+      sent += att.count
+      continue
+    }
+    ev := socket.PollWritable
+    if att.want == .Read { ev = socket.PollReadable }
+    _ = try socket.wait(s.conn.descriptor, ev, TlsWaitSlice)
+  }
+}
+
+pub fn tls_stream_close_notify(s: *DoorStream) {
+  sync.lock(&s.io_lock)
+  if s.tls != nil { _ = c_ssl_shutdown(s.tls) }
+  sync.unlock(&s.io_lock)
+}
+
+pub fn tls_stream_free(s: *DoorStream) {
+  sync.lock(&s.io_lock)
+  tls.connection_release(&s.tls)
+  sync.unlock(&s.io_lock)
+}
+
+// --- HTTPS API ---
+
+pub struct ApiTls {
+  ctx: rawptr,
+  transport: evented.Transport,
+}
+
+// Serves the evented API over TLS. `holder` must outlive the server.
+pub fn api_tls_attach(arena: *mem.Arena, cfg: *evented.Config, holder: *ApiTls, cert: str, key: str) !io.IoErr {
+  holder.ctx = try tls_server_ctx_load(arena, cert, key)
+  holder.transport = evented_tls.transport(holder.ctx)
+  cfg.transport = &holder.transport
+}
+
+pub fn api_tls_release(holder: *ApiTls) {
+  if holder.ctx != nil { tls.config_release(&holder.ctx) }
+}
+
+// CLI API calls: an OpenSSL dialer for the HTTP client pool, so --ca and --pin apply.
+struct ApiTlsConn {
+  ssl: rawptr,
+}
+
+fn api_tls_close(handle: rawptr) {
+  c := #cast(*ApiTlsConn, handle)
+  if c.ssl != nil {
+    _ = c_ssl_shutdown(c.ssl)
+    tls.connection_release(&c.ssl)
+  }
+}
+
+fn api_tls_dial(arena: *mem.Arena, user: rawptr, conn: *net.Connection, host: []const u8) http.TlsTransport!io.IoErr {
+  opts := #cast(*const ClientTlsOpts, user)
+  cs := client_ssl_new(arena, opts, conn.descriptor, host)
+  if cs.error.len > 0 {
+    console.eprintln("door: {}", cs.error)
+    fail .InvalidInput
+  }
+  c_err_clear_error()
+  r := c_ssl_connect(cs.ssl)
+  if r != 1 {
+    console.eprintln("door: {}", client_handshake_error(arena, &cs, opts))
+    client_ssl_release(&cs)
+    fail .PermissionDenied
+  }
+  chk := client_ssl_check(arena, &cs, opts)
+  if chk.len > 0 {
+    console.eprintln("door: {}", chk)
+    client_ssl_release(&cs)
+    fail .PermissionDenied
+  }
+  c_ssl_ctx_free(cs.ctx)
+  holder := mem.push<ApiTlsConn>(arena)
+  holder.ssl = cs.ssl
+  return http.TlsTransport{
+    handle: #cast(rawptr, holder),
+    reader: tls.reader(&holder.ssl),
+    writer: tls.writer(&holder.ssl),
+    close: api_tls_close,
+  }
+}
+
+// Points the pool's HTTPS at OpenSSL with `opts`. "" on success, else why not.
+pub fn client_pool_apply_tls(pool: *http.ClientPool, opts: *const ClientTlsOpts) str {
+  pool.tls_dial = api_tls_dial
+  pool.tls_dial_user = #cast(rawptr, opts)
+  return ""
+}

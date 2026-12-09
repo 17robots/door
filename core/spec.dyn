@@ -6,6 +6,7 @@ use "heap/container/array"
 use "heap/mem"
 use "heap/strings"
 use "std/fs"
+use "std/net/dns"
 use dcf "../deps/dcf"
 
 pub struct TargetSpec {
@@ -17,6 +18,13 @@ pub struct TargetSpec {
   require_approval: bool,
   record_session: bool,
   allowed_roles: []str,
+  // Connectors that carry this target's sessions; empty = the gateway dials it directly.
+  via: []str,
+}
+
+pub struct ConnectorSpec {
+  name: str,
+  description: str,
 }
 
 pub struct RoleSpec {
@@ -28,6 +36,7 @@ pub struct DoorConfigSpec {
   name: str,
   targets: []TargetSpec,
   roles: []RoleSpec,
+  connectors: []ConnectorSpec,
 }
 
 pub struct DoorLoadResult {
@@ -127,6 +136,30 @@ pub fn parse_door_config_source(arena: *mem.Arena, src: []const u8) DoorLoadResu
   }
   if rr.error.len > 0 { return DoorLoadResult{ ok: false, error: rr.error } }
 
+  // Connectors first: targets refer to them by name in `via`.
+  clist := array.make<ConnectorSpec>(arena)
+  cnode := dcf.get(root, "connectors")
+  if !dcf.is_missing(cnode) && dcf.kind(cnode) != .Table {
+    return DoorLoadResult{ ok: false, error: "'connectors' must be a table" }
+  }
+  if !dcf.is_missing(cnode) {
+    it := cnode.first
+    for it != nil {
+      if dcf.kind(it) != .Table || it.key.len == 0 {
+        return DoorLoadResult{ ok: false, error: strings.format(arena, "connector '{}' must be a table", it.key) }
+      }
+      if !valid_connector_name(it.key) {
+        return DoorLoadResult{ ok: false, error: strings.format(arena, "connector '{}': {}", it.key, ConnectorNameRule) }
+      }
+      r := FieldReader{ arena: arena, scope: strings.format(arena, "connector '{}'", it.key) }
+      desc := fr_str(&r, it, "description", "")
+      if r.error.len > 0 { return DoorLoadResult{ ok: false, error: r.error } }
+      array.push(&clist, ConnectorSpec{ name: it.key, description: desc })
+      it = it.next
+    }
+  }
+  cfg.connectors = clist.items
+
   tlist := array.make<TargetSpec>(arena)
   tnode := dcf.get(root, "targets")
   if !dcf.is_missing(tnode) && dcf.kind(tnode) != .Table {
@@ -151,6 +184,17 @@ pub fn parse_door_config_source(arena: *mem.Arena, src: []const u8) DoorLoadResu
         array.push(&dflt, "admin")
         allowed = dflt.items
       }
+      via := fr_str_list(&r, it, "via")
+      if r.error.len == 0 {
+        for v in via.items {
+          if !connector_declared(cfg.connectors, v) {
+            return DoorLoadResult{ ok: false, error: strings.format(arena, "target '{}': via connector '{}' is not declared in 'connectors'", it.key, v) }
+          }
+        }
+        if via.items.len > 0 && !valid_dial_address(addr) {
+          return DoorLoadResult{ ok: false, error: strings.format(arena, "target '{}': address '{}' must be host:port", it.key, addr) }
+        }
+      }
       spec := TargetSpec{
         name: it.key,
         protocol: fr_str(&r, it, "protocol", "tcp"),
@@ -160,6 +204,7 @@ pub fn parse_door_config_source(arena: *mem.Arena, src: []const u8) DoorLoadResu
         require_approval: fr_bool(&r, it, "require_approval", false),
         record_session: fr_bool(&r, it, "record_session", true),
         allowed_roles: allowed,
+        via: via.items,
       }
       if r.error.len > 0 { return DoorLoadResult{ ok: false, error: r.error } }
       array.push(&tlist, spec)
@@ -188,6 +233,57 @@ pub fn parse_door_config_source(arena: *mem.Arena, src: []const u8) DoorLoadResu
   }
   cfg.roles = rlist.items
   return DoorLoadResult{ config: cfg, ok: true }
+}
+
+pub const ConnectorNameRule: str = "connector names are 1-64 characters of letters, digits, '.', '_' and '-'"
+
+pub fn valid_connector_name(name: str) bool {
+  if name.len == 0 || name.len > 64 { return false }
+  for c in name {
+    ok := (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '.' || c == '_' || c == '-'
+    if !ok { return false }
+  }
+  return true
+}
+
+fn connector_declared(specs: []const ConnectorSpec, name: str) bool {
+  for c in specs {
+    if bytes.equal(c.name, name) { return true }
+  }
+  return false
+}
+
+// "host:port" with a non-empty host of [A-Za-z0-9.-], or "[IPv6]:port", and a port 1-65535.
+pub fn valid_dial_address(addr: str) bool {
+  col := addr.len
+  i := addr.len
+  for i > 0 {
+    i -= 1
+    if addr[i] == ':' {
+      col = i
+      break
+    }
+  }
+  if col == 0 || col >= addr.len - 1 { return false }
+  h := addr[..col]
+  if h.len >= 2 && h[0] == '[' && h[h.len - 1] == ']' {
+    _ = dns.parse_ipv6_literal(h[1..h.len - 1]) catch { return false }
+    for c in h[1..h.len - 1] {
+      if c == '%' { return false }
+    }
+  } else {
+    for c in h {
+      ok := (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '.' || c == '-'
+      if !ok { return false }
+    }
+  }
+  port: u32 = 0
+  for c in addr[col + 1..] {
+    if c < '0' || c > '9' { return false }
+    port = port * 10 + (c - '0')
+    if port > 65535 { return false }
+  }
+  return port > 0
 }
 
 pub fn load_door_config_file(arena: *mem.Arena, path: str) DoorLoadResult {
@@ -238,11 +334,12 @@ fn target_spec_record(arena: *mem.Arena, t: *const TargetSpec) TargetRecord {
     record_session: t.record_session,
     allowed_roles: join_csv(arena, t.allowed_roles),
     source: "config",
+    via: join_csv(arena, t.via),
   }
 }
 
 fn target_same(a: *const TargetRecord, b: *const TargetRecord) bool {
-  return bytes.equal(a.protocol, b.protocol) && bytes.equal(a.address, b.address) && bytes.equal(a.description, b.description) && a.max_session_secs == b.max_session_secs && a.require_approval == b.require_approval && a.record_session == b.record_session && bytes.equal(a.allowed_roles, b.allowed_roles) && bytes.equal(a.source, b.source)
+  return bytes.equal(a.protocol, b.protocol) && bytes.equal(a.address, b.address) && bytes.equal(a.description, b.description) && a.max_session_secs == b.max_session_secs && a.require_approval == b.require_approval && a.record_session == b.record_session && bytes.equal(a.allowed_roles, b.allowed_roles) && bytes.equal(a.source, b.source) && bytes.equal(a.via, b.via)
 }
 
 // Makes the store's config-sourced targets match `specs`: upserts every declared target
@@ -278,6 +375,28 @@ pub fn sync_config_targets(arena: *mem.Arena, store: *const DoorStore, specs: []
     res.deleted += 1
   }
   return res
+}
+
+// Makes the store's config-sourced connectors match `specs` (like sync_config_targets).
+// Tokens of declared connectors are kept; an undeclared config connector is deleted.
+// Returns the names of deleted connectors so a running gateway can drop their links.
+pub fn sync_config_connectors(arena: *mem.Arena, store: *const DoorStore, specs: []const ConnectorSpec, cfg_file: str) []str!io.IoErr {
+  removed := array.make<str>(arena)
+  for c in specs {
+    empty_c := ConnectorRecord{}
+    prev := get_connector(arena, store, c.name) catch empty_c
+    if prev.name.len > 0 && bytes.equal(prev.source, "config") && bytes.equal(prev.description, c.description) { continue }
+    try upsert_config_connector(store, c.name, c.description)
+    try record_door_audit(store, "config", "connector_upsert", c.name, "ok", strings.format(arena, "source=config file={}", cfg_file))
+  }
+  existing := try list_connectors(arena, store)
+  for e in existing {
+    if !bytes.equal(e.source, "config") || connector_declared(specs, e.name) { continue }
+    _ = try delete_connector(store, e.name)
+    try record_door_audit(store, "config", "connector_delete", e.name, "ok", strings.format(arena, "removed from config file={}", cfg_file))
+    array.push(&removed, e.name)
+  }
+  return removed.items
 }
 
 // True when any of the user's roles is admin/"*", or appears in the target's allow-list.

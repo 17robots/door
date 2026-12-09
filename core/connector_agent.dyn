@@ -1,0 +1,679 @@
+// `door connector run`: the connector process. It runs inside a private network, never
+// listens on any port, and keeps one OUTBOUND control connection to the gateway's connector
+// port (TLS unless --insecure-dev). For each session the gateway asks for, it checks the
+// target against its own allowlist, dials the target locally, and opens a new outbound data
+// connection to the gateway carrying that session. See connector.dyn for the wire protocol.
+//
+// The allowlist is the connector's own defence: a compromised gateway can only reach the
+// host:port pairs the connector operator allowed. The default (empty) allowlist refuses all.
+
+use "core/bytes"
+use "core/io"
+use "core/parse"
+use "core/sync/atomic"
+use "heap/container/array"
+use "heap/mem"
+use "heap/strings"
+use "std/console"
+use "std/crypto/random"
+use "std/net"
+use "std/net/dns"
+use "std/net/socket"
+use "std/sync"
+use "std/thread/posix"
+use "std/time"
+
+// --- Allowlist ---
+
+pub struct AllowRule {
+  // CIDR rule (net/mask) when is_cidr, an IPv6 CIDR rule (net6/bits6) when is_v6, else a host
+  // name compared case-insensitively.
+  is_cidr: bool,
+  net: u32,
+  mask: u32,
+  is_v6: bool,
+  net6: [16]u8,
+  bits6: u8,
+  host: str,
+  port_lo: u16,
+  port_hi: u16,
+}
+
+pub struct Allowlist {
+  rules: []AllowRule,
+  error: str,
+}
+
+pub struct AllowDecision {
+  ok: bool,
+  // The address to dial (one that the matching rule allowed): `ip6` when is_v6, else `ip`.
+  ip: u32,
+  is_v6: bool,
+  ip6: [16]u8,
+  reason: str,
+}
+
+// Whether the first `bits` bits of `a` and `b` agree.
+fn prefix6_match(a: [16]u8, b: [16]u8, bits: u8) bool {
+  full := #cast(usize, bits / 8)
+  for i in 0..full {
+    if a[i] != b[i] { return false }
+  }
+  rem := bits % 8
+  if rem == 0 { return true }
+  m: u8 = (#cast(u32, 0xFF) << #cast(u32, 8 - rem)) & 0xFF
+  return (a[full] & m) == (b[full] & m)
+}
+
+fn mask6(a: [16]u8, bits: u8) [16]u8 {
+  out: [16]u8
+  for i in 0..16 {
+    lo := #cast(u32, i) * 8
+    if lo + 8 <= bits {
+      out[i] = a[i]
+    } else if lo < bits {
+      rem := bits - lo
+      m: u8 = (#cast(u32, 0xFF) << (8 - rem)) & 0xFF
+      out[i] = a[i] & m
+    }
+  }
+  return out
+}
+
+fn hex_digit(v: u8) u8 {
+  if v < 10 { return '0' + v }
+  return 'a' + (v - 10)
+}
+
+// Uncompressed lower-case text of an IPv6 address (for logs).
+pub fn ipv6_text(arena: *mem.Arena, ip: [16]u8) str {
+  b := strings.Builder{}
+  for g in 0..8 {
+    if g > 0 { strings.append(arena, &b, ":") }
+    v := (#cast(u32, ip[g * 2]) << 8) | #cast(u32, ip[g * 2 + 1])
+    started := false
+    shift: u32 = 12
+    for {
+      d := #cast(u8, (v >> shift) & 15)
+      if d != 0 || started || shift == 0 {
+        one: [1]u8
+        one[0] = hex_digit(d)
+        strings.append(arena, &b, one[..])
+        started = true
+      }
+      if shift == 0 { break }
+      shift -= 4
+    }
+  }
+  return strings.bytes(&b)
+}
+
+fn parse_ipv4_u32(s: str) u32! {
+  parts: usize = 0
+  acc: u32 = 0
+  cur: u32 = 0
+  digits: usize = 0
+  for c in s {
+    if c == '.' {
+      if digits == 0 || parts >= 3 { fail }
+      acc = (acc << 8) | cur
+      parts += 1
+      cur = 0
+      digits = 0
+      continue
+    }
+    if c < '0' || c > '9' { fail }
+    cur = cur * 10 + (c - '0')
+    digits += 1
+    if cur > 255 || digits > 3 { fail }
+  }
+  if digits == 0 || parts != 3 { fail }
+  return (acc << 8) | cur
+}
+
+pub fn ipv4_text(arena: *mem.Arena, ip: u32) str {
+  return strings.format(arena, "{}.{}.{}.{}", (ip >> 24) & 255, (ip >> 16) & 255, (ip >> 8) & 255, ip & 255)
+}
+
+fn valid_host_name(h: str) bool {
+  if h.len == 0 || h.len > 253 { return false }
+  for c in h {
+    ok := (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '.' || c == '-'
+    if !ok { return false }
+  }
+  return true
+}
+
+fn parse_port_spec(spec: str, lo: *u16, hi: *u16) bool {
+  if bytes.equal(spec, "*") {
+    lo.* = 1
+    hi.* = 65535
+    return true
+  }
+  dash := find_byte(spec, '-')
+  if dash < spec.len {
+    a := parse.value<u16>(spec[..dash]) catch 0
+    b := parse.value<u16>(spec[dash + 1..]) catch 0
+    if a == 0 || b == 0 || a > b { return false }
+    lo.* = a
+    hi.* = b
+    return true
+  }
+  p := parse.value<u16>(spec) catch 0
+  if p == 0 { return false }
+  lo.* = p
+  hi.* = p
+  return true
+}
+
+// Parses "10.0.0.0/8:22,10.20.0.5:5432,db.internal:5432-5433,10.1.0.0/16:*,[2001:db8::/32]:22".
+// Each entry is <CIDR | IPv4 | [IPv6 or IPv6 CIDR] | host name>:<port | lo-hi | *>.
+pub fn parse_allowlist(arena: *mem.Arena, text: str) Allowlist {
+  rules := array.make<AllowRule>(arena)
+  pos: usize = 0
+  for pos < text.len {
+    e := pos
+    for e < text.len && text[e] != ',' { e += 1 }
+    entry := trim_ascii(text[pos..e])
+    pos = e + 1
+    if entry.len == 0 { continue }
+    col := entry.len
+    i := entry.len
+    for i > 0 {
+      i -= 1
+      if entry[i] == ':' {
+        col = i
+        break
+      }
+    }
+    if col == 0 || col >= entry.len - 1 {
+      return Allowlist{ error: strings.format(arena, "allow entry '{}' needs <address>:<port|lo-hi|*>", entry) }
+    }
+    addr := entry[..col]
+    r := AllowRule{}
+    if !parse_port_spec(entry[col + 1..], &r.port_lo, &r.port_hi) {
+      return Allowlist{ error: strings.format(arena, "allow entry '{}': bad port '{}'", entry, entry[col + 1..]) }
+    }
+    slash := find_byte(addr, '/')
+    if addr.len >= 2 && addr[0] == '[' && addr[addr.len - 1] == ']' {
+      inner := addr[1..addr.len - 1]
+      s6 := find_byte(inner, '/')
+      bits: u8 = 128
+      if s6 < inner.len {
+        bits = parse.value<u8>(inner[s6 + 1..]) catch 255
+        if bits > 128 {
+          return Allowlist{ error: strings.format(arena, "allow entry '{}': IPv6 prefix must be 0-128", entry) }
+        }
+      }
+      if find_byte(inner[..s6], '%') < s6 {
+        return Allowlist{ error: strings.format(arena, "allow entry '{}': IPv6 zone ids are not supported", entry) }
+      }
+      v6 := dns.parse_ipv6_literal(inner[..s6]) catch {
+        return Allowlist{ error: strings.format(arena, "allow entry '{}': bad IPv6 address", entry) }
+      }
+      r.is_v6 = true
+      r.bits6 = bits
+      r.net6 = mask6(v6.bytes, bits)
+    } else if find_byte(addr, ':') < addr.len {
+      return Allowlist{ error: strings.format(arena, "allow entry '{}': write IPv6 in brackets, e.g. [2001:db8::/32]:22", entry) }
+    } else if slash < addr.len {
+      ip := parse_ipv4_u32(addr[..slash]) catch {
+        return Allowlist{ error: strings.format(arena, "allow entry '{}': bad CIDR address", entry) }
+      }
+      bits := parse.value<u8>(addr[slash + 1..]) catch 255
+      if bits > 32 {
+        return Allowlist{ error: strings.format(arena, "allow entry '{}': prefix must be 0-32", entry) }
+      }
+      // Computed in 64 bits so the shift never drops set bits (overflow-checked builds trap on that).
+      wide: u64 = (#cast(u64, 0xFFFFFFFF) << #cast(u64, 32 - bits)) & 0xFFFFFFFF
+      mask := #cast(u32, wide)
+      r.is_cidr = true
+      r.mask = mask
+      r.net = ip & mask
+    } else {
+      ip_ok := true
+      ip := parse_ipv4_u32(addr) catch {
+        ip_ok = false
+        break 0
+      }
+      if ip_ok {
+        r.is_cidr = true
+        r.mask = ~(#cast(u32, 0))
+        r.net = ip
+      } else if valid_host_name(addr) {
+        r.host = strings.clone(arena, addr)
+      } else {
+        return Allowlist{ error: strings.format(arena, "allow entry '{}': '{}' is not an IPv4 address, CIDR, [IPv6] or host name", entry, addr) }
+      }
+    }
+    array.push(&rules, r)
+  }
+  return Allowlist{ rules: rules.items }
+}
+
+fn ascii_lower(c: u8) u8 {
+  if c >= 'A' && c <= 'Z' { return c + 32 }
+  return c
+}
+
+fn host_equal_fold(a: str, b: str) bool {
+  if a.len != b.len { return false }
+  for i in 0..a.len {
+    if ascii_lower(a[i]) != ascii_lower(b[i]) { return false }
+  }
+  return true
+}
+
+// Whether the connector may dial `host:port`, given the IPv4 addresses `host` resolved to.
+pub fn allow_decide(al: *const Allowlist, host: str, port: u16, ips: []const u32) AllowDecision {
+  no6: []dns.Ipv6
+  return allow_decide_ips(al, host, port, ips, no6)
+}
+
+// Like allow_decide, with the IPv6 addresses `host` resolved to as well.
+// A host-name rule matches the requested name (and dials its first IPv4 address, else its
+// first IPv6 one); a CIDR/IP rule matches a resolved address of its family, and that address
+// is the one dialed (no second lookup, so DNS cannot swap it afterwards).
+pub fn allow_decide_ips(al: *const Allowlist, host: str, port: u16, ips: []const u32, ips6: []const dns.Ipv6) AllowDecision {
+  if al.rules.len == 0 { return AllowDecision{ reason: "connector allowlist is empty (refuses everything)" } }
+  for r in al.rules {
+    if port < r.port_lo || port > r.port_hi { continue }
+    if r.is_v6 {
+      for ip6 in ips6 {
+        if prefix6_match(ip6.bytes, r.net6, r.bits6) { return AllowDecision{ ok: true, is_v6: true, ip6: ip6.bytes } }
+      }
+    } else if r.is_cidr {
+      for ip in ips {
+        if (ip & r.mask) == r.net { return AllowDecision{ ok: true, ip: ip } }
+      }
+    } else if host_equal_fold(r.host, host) {
+      if ips.len > 0 { return AllowDecision{ ok: true, ip: ips[0] } }
+      if ips6.len > 0 { return AllowDecision{ ok: true, is_v6: true, ip6: ips6[0].bytes } }
+    }
+  }
+  return AllowDecision{ reason: "not in connector allowlist" }
+}
+
+fn allow_has_v6(al: *const Allowlist) bool {
+  for r in al.rules {
+    if r.is_v6 { return true }
+  }
+  return false
+}
+
+// Splits "host:port" or "[v6]:port" into the host (brackets removed) and the port (0: bad).
+pub fn split_target_address(addr: str, host: *str) u16 {
+  col := addr.len
+  i := addr.len
+  for i > 0 {
+    i -= 1
+    if addr[i] == ':' {
+      col = i
+      break
+    }
+  }
+  if col == 0 || col >= addr.len { return 0 }
+  h := addr[..col]
+  if h.len >= 2 && h[0] == '[' && h[h.len - 1] == ']' {
+    h = h[1..h.len - 1]
+  } else if find_byte(h, ':') < h.len {
+    return 0
+  }
+  host.* = h
+  return parse.value<u16>(addr[col + 1..]) catch 0
+}
+
+// --- Connector process ---
+
+pub struct ConnectorAgentConfig {
+  // Gateway connector port, "host:port".
+  gateway: str,
+  token: str,
+  allow: Allowlist,
+  // false only with --insecure-dev (plain TCP to a gateway without TLS).
+  use_tls: bool,
+  tls_opts: ClientTlsOpts,
+  max_backoff_secs: i64,
+}
+
+// Shared by the running connector and whoever stops it (tests, signal handling).
+pub struct ConnectorAgent {
+  cfg: ConnectorAgentConfig,
+  stop: atomic.AtomicU32,
+  lock: sync.Mutex,
+  // The live control stream, so stop can cut it.
+  link: *DoorStream,
+  name: [64]u8,
+  name_len: usize,
+  connected: atomic.AtomicU32,
+  opened: atomic.AtomicU32,
+  refused: atomic.AtomicU32,
+}
+
+pub fn connector_agent_init(agent: *ConnectorAgent, cfg: ConnectorAgentConfig) {
+  agent.cfg = cfg
+  agent.lock = sync.mutex()
+  atomic.store_u32(&agent.stop, 0, atomic.SeqCst)
+  atomic.store_u32(&agent.connected, 0, atomic.SeqCst)
+  atomic.store_u32(&agent.opened, 0, atomic.SeqCst)
+  atomic.store_u32(&agent.refused, 0, atomic.SeqCst)
+}
+
+// Stops the connector: cuts the control link; run_connector returns soon after.
+pub fn connector_agent_stop(agent: *ConnectorAgent) {
+  atomic.store_u32(&agent.stop, 1, atomic.SeqCst)
+  sync.lock(&agent.lock)
+  if agent.link != nil { stream_shutdown(agent.link) }
+  sync.unlock(&agent.lock)
+}
+
+fn agent_stopped(agent: *ConnectorAgent) bool {
+  return atomic.load_u32(&agent.stop, atomic.SeqCst) != 0
+}
+
+fn agent_log(agent: *ConnectorAgent, msg: str) {
+  console.println("door connector[{}]: {}", agent.name[..agent.name_len], msg)
+}
+
+// Opens a stream to the gateway's connector port (TLS per config). "" on success.
+fn agent_dial_gateway(arena: *mem.Arena, agent: *ConnectorAgent, s: *DoorStream) str {
+  conn := dial_host_port(arena, agent.cfg.gateway) catch {
+    return strings.format(arena, "cannot reach gateway {}", agent.cfg.gateway)
+  }
+  stream_init_plain(s, conn)
+  if agent.cfg.use_tls {
+    terr := tls_stream_connect(arena, s, &agent.cfg.tls_opts, host_of(agent.cfg.gateway), 15 * time.Second)
+    if terr.len > 0 {
+      stream_close(s)
+      if bytes.contains(terr, "handshake") {
+        return strings.format(arena, "{} (is the gateway serving TLS? connectors refuse plain-TCP gateways unless --insecure-dev)", terr)
+      }
+      return terr
+    }
+  }
+  return ""
+}
+
+struct AgentLink {
+  stream: DoorStream,
+  // Session threads still using the control stream (to send REFUSED).
+  users: atomic.AtomicU32,
+}
+
+struct OpenCtx {
+  arena: *mem.Arena,
+  agent: *ConnectorAgent,
+  link: *AgentLink,
+  sid: str,
+  nonce: str,
+  target: str,
+  ready_lock: sync.Mutex,
+}
+
+fn open_refuse(ctx: *OpenCtx, reason: str) {
+  _ = atomic.fetch_add_u32(&ctx.agent.refused, 1, atomic.SeqCst)
+  agent_log(ctx.agent, strings.format(ctx.arena, "refused sid={} target={}: {}", ctx.sid, ctx.target, reason))
+  stream_write_all(&ctx.link.stream, strings.format(ctx.arena, "REFUSED {} {} {}\n", ctx.sid, ctx.nonce, reason)) catch {}
+}
+
+fn agent_open_thread(ctx: *OpenCtx) isize {
+  sync.lock(&ctx.ready_lock)
+  sync.unlock(&ctx.ready_lock)
+  arena := ctx.arena
+  agent := ctx.agent
+  mem.arena_transfer(arena)
+  link_held := true
+  defer {
+    if link_held { _ = atomic.fetch_sub_u32(&ctx.link.users, 1, atomic.SeqCst) }
+    thread_arena_release(arena)
+  }
+  host: str = ""
+  port := split_target_address(ctx.target, &host)
+  if host.len == 0 || port == 0 {
+    open_refuse(ctx, "malformed target address")
+    return 0
+  }
+  // An IPv6 literal is never looked up as IPv4, and IPv6 lookups only happen when an IPv6
+  // rule could match or the name has no IPv4 address.
+  is_v6_literal := find_byte(host, ':') < host.len
+  ips := array.make<u32>(arena)
+  if !is_v6_literal {
+    empty_ips: []dns.Ipv4
+    resolved := dns.lookup_ipv4(arena, host, 5 * time.Second) catch empty_ips
+    for r in resolved {
+      array.push(&ips, (#cast(u32, r.a) << 24) | (#cast(u32, r.b) << 16) | (#cast(u32, r.c) << 8) | #cast(u32, r.d))
+    }
+  }
+  empty_ips6: []dns.Ipv6
+  ips6 := empty_ips6
+  if is_v6_literal || allow_has_v6(&agent.cfg.allow) || ips.items.len == 0 {
+    ips6 = dns.lookup_ipv6(arena, host, 5 * time.Second) catch empty_ips6
+  }
+  d := allow_decide_ips(&agent.cfg.allow, host, port, ips.items, ips6)
+  if !d.ok {
+    if ips.items.len == 0 && ips6.len == 0 && agent.cfg.allow.rules.len > 0 {
+      open_refuse(ctx, "cannot resolve target host")
+    } else {
+      open_refuse(ctx, d.reason)
+    }
+    return 0
+  }
+  empty_c := net.Connection{}
+  tconn := empty_c
+  dial_ok := true
+  dialed: str = ""
+  if d.is_v6 {
+    sa6 := socket.ipv6(d.ip6, port, 0)
+    tconn = net.connect_tcp_ipv6(&sa6) catch {
+      dial_ok = false
+      break empty_c
+    }
+    dialed = ipv6_text(arena, d.ip6)
+  } else {
+    sa := socket.ipv4((d.ip >> 24) & 255, (d.ip >> 16) & 255, (d.ip >> 8) & 255, d.ip & 255, port)
+    tconn = net.connect_tcp_ipv4(&sa) catch {
+      dial_ok = false
+      break empty_c
+    }
+    dialed = ipv4_text(arena, d.ip)
+  }
+  if !dial_ok {
+    open_refuse(ctx, "target unreachable from the connector")
+    return 0
+  }
+  target := DoorStream{}
+  stream_init_plain(&target, tconn)
+  defer stream_close(&target)
+
+  data := DoorStream{}
+  derr := agent_dial_gateway(arena, agent, &data)
+  if derr.len > 0 {
+    open_refuse(ctx, strings.format(arena, "data connection failed: {}", derr))
+    return 0
+  }
+  defer stream_close(&data)
+  stream_write_all(&data, strings.format(arena, "DOOR-CONN-DATA {} {}\n", ctx.sid, ctx.nonce)) catch {
+    open_refuse(ctx, "data connection failed")
+    return 0
+  }
+  // Done with the control link; the session runs on its own data connection.
+  _ = atomic.fetch_sub_u32(&ctx.link.users, 1, atomic.SeqCst)
+  link_held = false
+  _ = atomic.fetch_add_u32(&agent.opened, 1, atomic.SeqCst)
+  agent_log(agent, strings.format(arena, "open sid={} target={} ({})", ctx.sid, ctx.target, dialed))
+  splice_streams(arena, &data, &target)
+  agent_log(agent, strings.format(arena, "closed sid={}", ctx.sid))
+  return 0
+}
+
+fn agent_spawn_open(agent: *ConnectorAgent, link: *AgentLink, sid: str, nonce: str, target: str) {
+  a := thread_arena_alloc()
+  ctx := mem.push<OpenCtx>(a)
+  ctx.arena = a
+  ctx.agent = agent
+  ctx.link = link
+  ctx.sid = strings.clone(a, sid)
+  ctx.nonce = strings.clone(a, nonce)
+  ctx.target = strings.clone(a, target)
+  ctx.ready_lock = sync.mutex()
+  sync.lock(&ctx.ready_lock)
+  _ = atomic.fetch_add_u32(&link.users, 1, atomic.SeqCst)
+  no_t: *posix.Thread = nil
+  t := posix.spawn<OpenCtx>(a, 256 * mem.KiB, agent_open_thread, ctx) catch no_t
+  sync.unlock(&ctx.ready_lock)
+  if t == nil {
+    _ = atomic.fetch_sub_u32(&link.users, 1, atomic.SeqCst)
+    thread_arena_release(a)
+  }
+}
+
+struct LinkResult {
+  authed: bool,
+  rejected: bool,
+  error: str,
+}
+
+fn split_fields(arena: *mem.Arena, line: str) []str {
+  out := array.make<str>(arena)
+  pos: usize = 0
+  for pos < line.len {
+    for pos < line.len && line[pos] == ' ' { pos += 1 }
+    e := pos
+    for e < line.len && line[e] != ' ' { e += 1 }
+    if e > pos { array.push(&out, line[pos..e]) }
+    pos = e
+  }
+  return out.items
+}
+
+// One control-link lifetime: connect, authenticate, heartbeat and serve OPENs until it drops.
+fn agent_link_once(arena: *mem.Arena, agent: *ConnectorAgent) LinkResult {
+  link := mem.push<AgentLink>(arena)
+  derr := agent_dial_gateway(arena, agent, &link.stream)
+  if derr.len > 0 { return LinkResult{ error: derr } }
+  sync.lock(&agent.lock)
+  agent.link = &link.stream
+  sync.unlock(&agent.lock)
+  res := agent_link_serve(arena, agent, link)
+  sync.lock(&agent.lock)
+  agent.link = nil
+  sync.unlock(&agent.lock)
+  atomic.store_u32(&agent.connected, 0, atomic.SeqCst)
+  stream_shutdown(&link.stream)
+  // Session threads still in their open phase may write REFUSED (their writes now fail
+  // fast on the shut-down socket); wait for them before the stream and its arena are freed.
+  for atomic.load_u32(&link.users, atomic.SeqCst) != 0 {
+    time.sleep(10 * time.Millisecond)
+  }
+  stream_close(&link.stream)
+  return res
+}
+
+fn agent_link_serve(arena: *mem.Arena, agent: *ConnectorAgent, link: *AgentLink) LinkResult {
+  s := &link.stream
+  stream_write_all(s, strings.format(arena, "DOOR-CONN-V1 {} {}\n", agent.cfg.token, door_version())) catch {
+    return LinkResult{ error: "gateway closed the connection" }
+  }
+  lb := mem.push<LineBuf>(arena)
+  lr := line_buf_read(s, lb, 15 * time.Second)
+  if !lr.ok { return LinkResult{ error: "no answer from the gateway (is this its connector port?)" } }
+  first := trim_ascii(lr.line)
+  if bytes.starts_with(first, "ERR unauthorized") {
+    return LinkResult{ rejected: true, error: "gateway rejected the connector token (revoked or unknown)" }
+  }
+  f := split_fields(arena, first)
+  if f.len < 3 || !bytes.equal(f[0], "OK") {
+    return LinkResult{ error: strings.format(arena, "unexpected gateway answer: {}", first) }
+  }
+  sync.lock(&agent.lock)
+  n := f[1].len
+  if n > 64 { n = 64 }
+  for k in 0..n { agent.name[k] = f[1][k] }
+  agent.name_len = n
+  sync.unlock(&agent.lock)
+  hb := parse.value<i64>(f[2]) catch DefaultConnectorHeartbeatSecs
+  if hb <= 0 || hb > 3600 { hb = DefaultConnectorHeartbeatSecs }
+  hb_ns := hb * time.Second
+  atomic.store_u32(&agent.connected, 1, atomic.SeqCst)
+  agent_log(agent, strings.format(arena, "connected to gateway {} (heartbeat {}s)", agent.cfg.gateway, hb))
+
+  last_rx := time.monotonic()
+  next_ping := last_rx + hb_ns
+  for !agent_stopped(agent) {
+    wait := next_ping - time.monotonic()
+    if wait < 0 { wait = 0 }
+    r := line_buf_read(s, lb, wait)
+    now := time.monotonic()
+    if r.ok {
+      last_rx = now
+      line := trim_ascii(r.line)
+      if bytes.starts_with(line, "OPEN ") {
+        la := thread_arena_alloc()
+        of := split_fields(la, line)
+        if of.len == 4 {
+          agent_spawn_open(agent, link, of[1], of[2], of[3])
+        }
+        thread_arena_release(la)
+      }
+    } else if !r.timed_out {
+      return LinkResult{ authed: true, error: "gateway closed the link" }
+    }
+    if now >= next_ping {
+      if now - last_rx > 3 * hb_ns {
+        return LinkResult{ authed: true, error: "gateway missed heartbeats" }
+      }
+      stream_write_all(s, "PING\n") catch {
+        return LinkResult{ authed: true, error: "gateway closed the link" }
+      }
+      next_ping = now + hb_ns
+    }
+  }
+  return LinkResult{ authed: true, error: "stopped" }
+}
+
+fn jitter_ns(base_ns: i64) i64 {
+  // Uniform in [base/2, base]: reconnecting connectors do not stampede a restarted gateway.
+  r: [4]u8
+  random.fill(r[..]) catch {}
+  v := (#cast(i64, r[0]) << 8) | #cast(i64, r[1])
+  half := base_ns / 2
+  return half + (half * v) / 65536
+}
+
+// Next reconnect delay: doubles from 1s up to the cap.
+pub fn next_backoff_secs(cur: i64, cap: i64) i64 {
+  if cur <= 0 { return 1 }
+  n := cur * 2
+  if n > cap { return cap }
+  return n
+}
+
+// Runs until stopped (returns 0) or the gateway rejects the token (returns 3). Every
+// disconnect is followed by a reconnect after a capped, jittered exponential backoff.
+pub fn run_connector(arena: *mem.Arena, agent: *ConnectorAgent) i32 {
+  cap := agent.cfg.max_backoff_secs
+  if cap <= 0 { cap = 30 }
+  backoff: i64 = 1
+  for !agent_stopped(agent) {
+    la := thread_arena_alloc()
+    res := agent_link_once(la, agent)
+    msg := strings.clone(arena, res.error)
+    thread_arena_release(la)
+    if agent_stopped(agent) { break }
+    if res.rejected {
+      console.eprintln("door connector: {}; exiting", msg)
+      return 3
+    }
+    if res.authed { backoff = 1 }
+    delay := jitter_ns(backoff * time.Second)
+    console.eprintln("door connector: {}; reconnecting in {}ms", msg, delay / time.Millisecond)
+    waited: i64 = 0
+    for waited < delay && !agent_stopped(agent) {
+      step := 50 * time.Millisecond
+      time.sleep(step)
+      waited += step
+    }
+    backoff = next_backoff_secs(backoff, cap)
+  }
+  return 0
+}

@@ -1,0 +1,257 @@
+// Byte streams for door's data plane: a TCP connection, optionally wrapped in TLS.
+//
+// The tunnel port, the connector port, `door connect` and `door connector run` all move
+// bytes through a DoorStream, so the kill switch, deadlines, metering and recording work the
+// same whether a hop is plain TCP or TLS. The TLS half lives in tls_linux.dyn (OpenSSL 3,
+// std/net/tls) and tls_darwin.dyn.
+//
+// A stream is read by one thread and written by another at the same time (the two halves of
+// a splice). Plain sockets allow that natively. A TLS session does not, so every TLS library
+// call is serialized by `io_lock`, and TLS sockets are nonblocking so a reader waiting for
+// bytes never holds the lock: it waits on the socket, outside the lock, and retries.
+
+use "core/bytes"
+use "core/io"
+use "heap/mem"
+use "heap/strings"
+use "std/net"
+use "std/net/socket"
+use "std/sync"
+use "std/time"
+
+pub struct DoorStream {
+  conn: net.Connection,
+  // TLS session (platform handle), nil for plain TCP.
+  tls: rawptr,
+  // Memory the platform TLS session lives in (darwin), nil otherwise.
+  tls_arena: *mem.Arena,
+  io_lock: sync.Mutex,
+  // Whole writes are serialized so lines written by several threads never interleave.
+  write_lock: sync.Mutex,
+}
+
+pub struct StreamRead {
+  count: usize,
+  timed_out: bool,
+}
+
+// How a client checks the server certificate. Empty `ca_file` and no pin: system roots.
+// `ca_file`: trust only the CAs in that PEM file. A pin: the leaf certificate's public key
+// (SubjectPublicKeyInfo) must hash to it; with a pin alone the chain is not checked (like an
+// SSH host key), with both the chain AND the pin must match.
+pub struct ClientTlsOpts {
+  ca_file: str,
+  pin: [32]u8,
+  has_pin: bool,
+}
+
+pub fn stream_init_plain(s: *DoorStream, conn: net.Connection) {
+  s.conn = conn
+  s.tls = nil
+  s.tls_arena = nil
+  s.io_lock = sync.mutex()
+  s.write_lock = sync.mutex()
+}
+
+pub fn stream_is_tls(s: *const DoorStream) bool {
+  return s.tls != nil
+}
+
+pub fn stream_fd(s: *const DoorStream) socket.Descriptor {
+  return #cast(socket.Descriptor, s.conn.descriptor)
+}
+
+// Reads what is available, waiting at most `timeout_ns` (negative: forever).
+// count 0 without timed_out is the end of the stream.
+pub fn stream_read_timeout(s: *DoorStream, dst: []u8, timeout_ns: i64) StreamRead!io.IoErr {
+  if s.tls != nil { return try tls_stream_read(s, dst, timeout_ns) }
+  if timeout_ns >= 0 {
+    ev := try socket.wait(s.conn.descriptor, socket.PollReadable, timeout_ns)
+    if ev == 0 { return StreamRead{ timed_out: true } }
+  }
+  n := try net.connection_read(&s.conn, dst)
+  return StreamRead{ count: n }
+}
+
+pub fn stream_read(s: *DoorStream, dst: []u8) usize!io.IoErr {
+  r := try stream_read_timeout(s, dst, -1)
+  return r.count
+}
+
+pub fn stream_write_all(s: *DoorStream, data: []const u8) !io.IoErr {
+  if data.len == 0 { return }
+  sync.lock(&s.write_lock)
+  defer sync.unlock(&s.write_lock)
+  if s.tls != nil {
+    try tls_stream_write_all(s, data)
+    return
+  }
+  try net.connection_write(&s.conn, data)
+}
+
+// Ends our sending direction: TLS close_notify, then a TCP half-close. Reading still works.
+pub fn stream_close_write(s: *DoorStream) {
+  if s.tls != nil {
+    sync.lock(&s.write_lock)
+    tls_stream_close_notify(s)
+    sync.unlock(&s.write_lock)
+  }
+  socket.shutdown(s.conn.descriptor, socket.ShutdownWrite) catch {}
+}
+
+// Cuts both directions at the socket. Safe from any thread (the kill switch uses this).
+pub fn stream_shutdown(s: *DoorStream) {
+  socket.shutdown(s.conn.descriptor, socket.ShutdownBoth) catch {}
+}
+
+// Frees the TLS session and closes the socket. Only once no other thread uses the stream.
+pub fn stream_close(s: *DoorStream) {
+  if s.tls != nil { tls_stream_free(s) }
+  net.connection_close(&s.conn)
+}
+
+pub struct LineRead {
+  line: []u8,
+  ok: bool,
+  timed_out: bool,
+}
+
+// Reads one '\n'-terminated line (without "\r\n") into `buf`, waiting at most `timeout_ns`
+// overall (negative: forever). ok=false on EOF, error, timeout, or a line longer than buf.
+pub fn stream_read_line(s: *DoorStream, buf: []u8, timeout_ns: i64) LineRead {
+  n: usize = 0
+  one: [1]u8
+  start := time.monotonic()
+  for {
+    left: i64 = -1
+    if timeout_ns >= 0 {
+      left = timeout_ns - (time.monotonic() - start)
+      if left <= 0 { return LineRead{ timed_out: true } }
+    }
+    r := stream_read_timeout(s, one[..], left) catch { return LineRead{} }
+    if r.timed_out { return LineRead{ timed_out: true } }
+    if r.count == 0 { return LineRead{} }
+    if one[0] == '\n' { return LineRead{ line: buf[..n], ok: true } }
+    if one[0] == '\r' { continue }
+    if n >= buf.len { return LineRead{} }
+    buf[n] = one[0]
+    n += 1
+  }
+  return LineRead{}
+}
+
+// --- Certificate pins ---
+
+fn hex_nibble(c: u8) i32 {
+  if c >= '0' && c <= '9' { return c - '0' }
+  if c >= 'a' && c <= 'f' { return #cast(i32, c - 'a') + 10 }
+  if c >= 'A' && c <= 'F' { return #cast(i32, c - 'A') + 10 }
+  return -1
+}
+
+// Parses "sha256:<64 hex>" (the "sha256:" prefix may be omitted; ':' separators between
+// bytes are accepted, as printed by `openssl x509 -fingerprint`). Sets has_pin on success.
+pub fn parse_tls_pin(opts: *ClientTlsOpts, text: str) bool {
+  t := trim_ascii(text)
+  if bytes.starts_with(t, "sha256:") || bytes.starts_with(t, "SHA256:") { t = t[7..] }
+  out: [32]u8
+  n: usize = 0
+  hi: i32 = -1
+  for c in t {
+    if c == ':' {
+      if hi >= 0 { return false }
+      continue
+    }
+    v := hex_nibble(c)
+    if v < 0 { return false }
+    if hi < 0 {
+      hi = v
+    } else {
+      if n >= 32 { return false }
+      out[n] = #cast(u8, hi * 16 + v)
+      n += 1
+      hi = -1
+    }
+  }
+  if n != 32 || hi >= 0 { return false }
+  opts.pin = out
+  opts.has_pin = true
+  return true
+}
+
+pub fn format_tls_pin(arena: *mem.Arena, raw: []const u8) str {
+  return strings.format(arena, "sha256:{}", hex_encode(arena, raw))
+}
+
+// Constant-time comparison of two equal-length byte strings.
+pub fn equal_constant_time(a: []const u8, b: []const u8) bool {
+  if a.len != b.len { return false }
+  d: u8 = 0
+  for i in 0..a.len { d = d | (a[i] ^ b[i]) }
+  return d == 0
+}
+
+// Line reader for long-lived control connections: unlike stream_read_line, a timeout keeps
+// the bytes of a partial line, so a heartbeat timer can interrupt reading without ever
+// splitting a message.
+pub struct LineBuf {
+  data: [1024]u8,
+  len: usize,
+  ready: bool,
+}
+
+// One line (without "\r\n") from `s`, valid until the next call. ok=false with timed_out on
+// a timeout (partial bytes kept), ok=false otherwise on EOF, error or an over-long line.
+pub fn line_buf_read(s: *DoorStream, lb: *LineBuf, timeout_ns: i64) LineRead {
+  if lb.ready {
+    lb.len = 0
+    lb.ready = false
+  }
+  one: [1]u8
+  start := time.monotonic()
+  for {
+    left: i64 = -1
+    if timeout_ns >= 0 {
+      left = timeout_ns - (time.monotonic() - start)
+      if left < 0 { left = 0 }
+    }
+    r := stream_read_timeout(s, one[..], left) catch { return LineRead{} }
+    if r.timed_out { return LineRead{ timed_out: true } }
+    if r.count == 0 { return LineRead{} }
+    if one[0] == '\n' {
+      lb.ready = true
+      return LineRead{ line: lb.data[..lb.len], ok: true }
+    }
+    if one[0] == '\r' { continue }
+    if lb.len >= lb.data.len { return LineRead{} }
+    lb.data[lb.len] = one[0]
+    lb.len += 1
+  }
+  return LineRead{}
+}
+
+extern fn c_signal "signal"(sig: i32, handler: usize) usize
+
+// SIGPIPE (13 on Linux and macOS) ignored: writing to a vanished peer then fails with EPIPE.
+pub fn ignore_sigpipe() {
+  _ = c_signal(13, 1)
+}
+
+// Arenas handed between threads (connection handlers, connector sessions) are created and
+// released under one process-wide lock. Freed blocks are reused by whichever thread asks
+// next; the lock gives that reuse a happens-before edge the race checker can see, also
+// when the gateway and connectors share a process (tests).
+thread_arena_lock: sync.Mutex = sync.Mutex{}
+
+pub fn thread_arena_alloc() *mem.Arena {
+  sync.lock(&thread_arena_lock)
+  a := mem.arena_alloc(0)
+  sync.unlock(&thread_arena_lock)
+  return a
+}
+
+pub fn thread_arena_release(a: *mem.Arena) {
+  sync.lock(&thread_arena_lock)
+  mem.arena_release(a)
+  sync.unlock(&thread_arena_lock)
+}

@@ -9,7 +9,9 @@ SERVER_PID=""
 ECHO_PID=""
 HOLD_PID=""
 CONNECT_PID=""
+CONN_PIDS=""
 cleanup() {
+  for p in $CONN_PIDS; do kill "$p" 2>/dev/null || true; done
   if [ -n "$SERVER_PID" ]; then kill "$SERVER_PID" 2>/dev/null || true; fi
   if [ -n "$CONNECT_PID" ]; then kill "$CONNECT_PID" 2>/dev/null || true; fi
   if [ -n "$ECHO_PID" ]; then kill "$ECHO_PID" 2>/dev/null || true; fi
@@ -18,6 +20,40 @@ cleanup() {
   rm -rf "$TMP"
 }
 trap cleanup EXIT
+
+# 0. --help / -h on every subcommand prints its usage, exits 0 and has no side effects: it
+#    creates no state DB or schema files, and starts no listener (a server that started would
+#    not exit). Each runs in an empty directory that is also its HOME.
+HELPDIR="$TMP/help"
+mkdir -p "$HELPDIR"
+help_check() {
+  (cd "$HELPDIR" && HOME="$HELPDIR" XDG_CONFIG_HOME="$HELPDIR/xdg" PATH=/nonexistent \
+    DOOR_ADDR=http://127.0.0.1:1 exec "$BIN" "$@") >"$TMP/help.out" 2>&1 &
+  local hp=$!
+  for _ in $(seq 1 50); do
+    if ! kill -0 "$hp" 2>/dev/null; then break; fi
+    sleep 0.1
+  done
+  if kill -0 "$hp" 2>/dev/null; then
+    kill "$hp" 2>/dev/null || true
+    echo "door $* did not exit (started a server?)" >&2
+    exit 1
+  fi
+  local rc=0
+  wait "$hp" || rc=$?
+  if [ "$rc" != "0" ]; then echo "door $* exited $rc" >&2; cat "$TMP/help.out" >&2; exit 1; fi
+  if ! grep -i 'usage' "$TMP/help.out" >/dev/null; then echo "door $* printed no usage" >&2; exit 1; fi
+  if [ -n "$(ls -A "$HELPDIR")" ]; then echo "door $* created files: $(ls -A "$HELPDIR")" >&2; exit 1; fi
+}
+for c in server targets connect sessions requests token tokens connector connectors audit validate schemas version help; do
+  help_check "$c" --help
+  help_check "$c" -h
+done
+help_check server --port 19398 --tunnel-port 19399 --connector-port 0 --dev --help
+help_check connector run --gateway 127.0.0.1:1 --insecure-dev --help
+help_check targets add x 127.0.0.1:1 -h
+help_check connect echo-open --listen-port 19397 --help
+help_check help server
 
 PORT=19310
 TUNNEL_PORT=19311
@@ -42,21 +78,23 @@ PY
 ECHO_PID=$!
 
 python3 - "$HOLD_PORT" <<'PY' &
-import socket, sys, time
+import socket, sys, threading
 port = int(sys.argv[1])
 s = socket.socket()
 s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
 s.bind(("127.0.0.1", port))
 s.listen(8)
-while True:
-    c, _ = s.accept()
-    c.sendall(b"READY\n")
+def hold(c):
     try:
+        c.sendall(b"READY\n")
         while c.recv(1024):
             pass
     except Exception:
         pass
     c.close()
+while True:
+    c, _ = s.accept()
+    threading.Thread(target=hold, args=(c,), daemon=True).start()
 PY
 HOLD_PID=$!
 
@@ -125,7 +163,7 @@ http_code() {
 }
 
 # 3. Start door server
-"$BIN" server --dev --bind 127.0.0.1 --port "$PORT" --tunnel-port "$TUNNEL_PORT" \
+"$BIN" server --dev --bind 127.0.0.1 --port "$PORT" --tunnel-port "$TUNNEL_PORT" --connector-port 19321 \
   --config "$TMP/door.dcf" --state "$TMP/door.db" >"$TMP/server.log" 2>&1 &
 SERVER_PID=$!
 wait_health "$PORT"
@@ -272,6 +310,7 @@ assert resp == b"PRIVATE-ECHO:via-connect", f"unexpected connect resp: {resp!r}"
 PY
 wait "$CONNECT_PID"
 CONNECT_PID=""
+grep 'approval-gated sessions carry one connection' "$TMP/connect.log" >/dev/null
 
 # 7. Connect through live audited zero-trust TCP tunnel and verify payload + single-use replay rejection
 python3 - "$TUNNEL_PORT" "$SID" "$GRANT" <<'PY'
@@ -411,6 +450,99 @@ import json, sys
 s = {x["id"]: x for x in json.load(sys.stdin)["sessions"]}
 assert s[sys.argv[1]]["status"] == "expired", s[sys.argv[1]]' "$SSID"
 
+# 14b. `door connect` keeps listening: each local connection, sequential or concurrent, runs over
+#      its own new session; the kill switch cuts one tunnel without stopping the listener.
+KEEP_PORT=19324
+PATH=/nonexistent "$BIN" connect echo-open --listen-port "$KEEP_PORT" --reason keep >"$TMP/keep.log" 2>&1 &
+KEEP_PID=$!
+CONN_PIDS="$CONN_PIDS $KEEP_PID"
+for _ in $(seq 1 50); do
+  if grep 'door tunnel ready' "$TMP/keep.log" >/dev/null; then break; fi
+  sleep 0.1
+done
+grep 'door tunnel ready' "$TMP/keep.log" >/dev/null
+python3 - "$KEEP_PORT" <<'PY'
+import socket, sys, threading
+port = int(sys.argv[1])
+def echo(msg):
+    s = socket.create_connection(("127.0.0.1", port), timeout=10)
+    s.sendall(msg)
+    resp = b""
+    while True:
+        chunk = s.recv(4096)
+        if not chunk:
+            break
+        resp += chunk
+    s.close()
+    return resp
+for m in (b"seq-1", b"seq-2"):
+    r = echo(m)
+    assert r == b"PRIVATE-ECHO:" + m, f"sequential {m!r}: {r!r}"
+out = {}
+ts = [threading.Thread(target=lambda m=m: out.__setitem__(m, echo(m))) for m in (b"par-1", b"par-2")]
+for t in ts:
+    t.start()
+for t in ts:
+    t.join()
+for m in (b"par-1", b"par-2"):
+    assert out.get(m) == b"PRIVATE-ECHO:" + m, f"concurrent: {out!r}"
+PY
+kill -0 "$KEEP_PID"
+KEEP_SIDS="$(sed -n 's/^door: connection -> session \([^ ]*\) .*/\1/p' "$TMP/keep.log" | sort -u)"
+[ "$(echo "$KEEP_SIDS" | wc -l | tr -d ' ')" = "4" ]
+sleep 0.3
+curl -fsS "${DOOR_ADDR}/v1/sessions" -H "X-Door-Token: ${DOOR_TOKEN}" | python3 -c '
+import json, sys
+want = set(sys.argv[1].split())
+s = {x["id"]: x for x in json.load(sys.stdin)["sessions"]}
+for sid in want:
+    assert s[sid]["status"] == "closed" and s[sid]["target_name"] == "echo-open", s.get(sid)' "$KEEP_SIDS"
+
+PATH=/nonexistent "$BIN" connect hold-ssh --listen-port $((KEEP_PORT + 1)) --reason keep-kill >"$TMP/keep-kill.log" 2>&1 &
+KEEPK_PID=$!
+CONN_PIDS="$CONN_PIDS $KEEPK_PID"
+for _ in $(seq 1 50); do
+  if grep 'door tunnel ready' "$TMP/keep-kill.log" >/dev/null; then break; fi
+  sleep 0.1
+done
+python3 - $((KEEP_PORT + 1)) "$TMP/keep-kill.log" "$BIN" <<'PY'
+import os, re, socket, subprocess, sys, time
+port, log, bin_path = int(sys.argv[1]), sys.argv[2], sys.argv[3]
+def sids():
+    with open(log) as f:
+        return re.findall(r"^door: connection -> session (\S+) ", f.read(), re.M)
+def open_one(n):
+    s = socket.create_connection(("127.0.0.1", port), timeout=10)
+    assert b"READY" in s.recv(64)
+    for _ in range(50):
+        if len(sids()) >= n:
+            break
+        time.sleep(0.1)
+    return s, sids()[n - 1]
+a, sid_a = open_one(1)
+b, sid_b = open_one(2)
+assert sid_a != sid_b, (sid_a, sid_b)
+out = subprocess.check_output([bin_path, "sessions", "kill", sid_a], env=dict(os.environ, PATH="/nonexistent"), text=True)
+assert "terminated" in out, out
+a.settimeout(5)
+assert a.recv(64) == b"", "killed tunnel survived the kill switch"
+a.close()
+b.settimeout(1)
+try:
+    tail = b.recv(64)
+    raise AssertionError(f"the other tunnel was cut too: {tail!r}")
+except socket.timeout:
+    pass
+b.close()
+c, sid_c = open_one(3)
+assert sid_c not in (sid_a, sid_b)
+c.close()
+PY
+kill -0 "$KEEPK_PID"
+kill "$KEEP_PID" "$KEEPK_PID" 2>/dev/null || true
+wait "$KEEP_PID" 2>/dev/null || true
+wait "$KEEPK_PID" 2>/dev/null || true
+
 # 15. Token revocation through the CLI and API.
 BOB_ID="$(jget "$BOB_JSON" id)"
 PATH=/nonexistent "$BIN" token revoke "$BOB_ID" | grep '"revoked":true' >/dev/null
@@ -426,7 +558,7 @@ if PATH=/nonexistent "$BIN" token revoke dtok_missing >/dev/null 2>&1; then echo
 ADMIN2="$(jget "$(PATH=/nonexistent "$BIN" token create --subject ops --roles admin --ttl 3600)" token)"
 [ -n "$ADMIN2" ]
 stop_server
-"$BIN" server --admin-token door-dev-admin --state "$TMP/door.db" --port 19317 --tunnel-port 19320 >"$TMP/refuse.log" 2>&1 &
+"$BIN" server --admin-token door-dev-admin --state "$TMP/door.db" --port 19317 --tunnel-port 19320 --connector-port 0 >"$TMP/refuse.log" 2>&1 &
 REFUSE_PID=$!
 for _ in $(seq 1 50); do
   if ! kill -0 "$REFUSE_PID" 2>/dev/null; then break; fi
@@ -452,7 +584,7 @@ TUNNEL_PORT2=19319
 # The anchor lives in its own directory so a later check can make it unwritable.
 mkdir -p "$TMP/anchor"
 start_nondev() {
-  "$BIN" server --bind 127.0.0.1 --port "$PORT2" --tunnel-port "$TUNNEL_PORT2" \
+  "$BIN" server --bind 127.0.0.1 --port "$PORT2" --tunnel-port "$TUNNEL_PORT2" --connector-port 19322 \
     --config "$TMP/door.dcf" --state "$TMP/door.db" --audit-anchor "$TMP/anchor/audit.anchor" >>"$TMP/server2.log" 2>&1 &
   SERVER_PID=$!
   wait_health "$PORT2"
@@ -525,7 +657,7 @@ fi
 #     A pre-created empty anchor file is initialised on start instead of failing verify.
 stop_server
 start_admin() {
-  DOOR_ADMIN_TOKEN="$1" "$BIN" server --bind 127.0.0.1 --port "$PORT2" --tunnel-port "$TUNNEL_PORT2" \
+  DOOR_ADMIN_TOKEN="$1" "$BIN" server --bind 127.0.0.1 --port "$PORT2" --tunnel-port "$TUNNEL_PORT2" --connector-port 19322 \
     --state "$TMP/door.db" --audit-anchor "$TMP/anchor/fresh.anchor" >>"$TMP/server3.log" 2>&1 &
   SERVER_PID=$!
 }
@@ -553,5 +685,317 @@ start_admin smoke-admin-2
 wait_health "$PORT2"
 [ "$(http_code GET /v1/whoami smoke-admin-2)" = "200" ]
 [ "$(http_code GET /v1/whoami smoke-admin-1)" = "401" ]
+
+# 21. Outbound connectors and TLS: a gateway serving TLS on every port (Linux; macOS builds
+#     of door cannot serve TLS, so there the gateway is plain and connectors use
+#     --insecure-dev), connectors that dial out and listen on no port, `via` targets reached
+#     only through a connector, the kill switch, connector allowlists, failover, revocation,
+#     certificate pins, and connectors refusing a plain-TCP gateway.
+stop_server
+CPORT=19330
+CTUNNEL=19331
+CCONN=19332
+CECHO=19333
+CHOLD=19334
+CFAKE=19336
+CECHO6=19337
+GW_CA=""
+CONN_TLS="--insecure-dev"
+SCHEME="http"
+TLS_FLAGS=""
+if [ "$(uname)" != "Darwin" ]; then
+  openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:P-256 -nodes -days 2 -subj "/CN=localhost" \
+    -addext "subjectAltName=IP:127.0.0.1,DNS:localhost" -keyout "$TMP/gw.key" -out "$TMP/gw.crt" >/dev/null 2>&1
+  GW_CA="$TMP/gw.crt"
+  CONN_TLS="--ca $GW_CA"
+  SCHEME="https"
+  TLS_FLAGS="--tls-cert $TMP/gw.crt --tls-key $TMP/gw.key"
+fi
+ccurl() {
+  if [ -n "$GW_CA" ]; then curl --cacert "$GW_CA" "$@"; else curl "$@"; fi
+}
+python3 - "$CECHO" "$CHOLD" <<'PY' &
+import socket, sys, threading
+def serve(port, hold):
+    s = socket.socket()
+    s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+    s.bind(("127.0.0.1", port))
+    s.listen(16)
+    while True:
+        c, _ = s.accept()
+        def one(c=c):
+            try:
+                if hold:
+                    c.sendall(b"READY\n")
+                    while c.recv(1024):
+                        pass
+                else:
+                    data = c.recv(4096)
+                    if data:
+                        c.sendall(b"PRIVATE-ECHO:" + data)
+            except Exception:
+                pass
+            c.close()
+        threading.Thread(target=one, daemon=True).start()
+threading.Thread(target=serve, args=(int(sys.argv[2]), True), daemon=True).start()
+serve(int(sys.argv[1]), False)
+PY
+CONN_PIDS="$CONN_PIDS $!"
+# An IPv6-only echo target on [::1] (skipped where the host has no IPv6 loopback).
+HAVE_V6=0
+if python3 -c 'import socket; s = socket.socket(socket.AF_INET6); s.bind(("::1", 0))' 2>/dev/null; then
+  HAVE_V6=1
+  python3 - "$CECHO6" <<'PY' &
+import socket, sys
+s = socket.socket(socket.AF_INET6)
+s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+s.bind(("::1", int(sys.argv[1])))
+s.listen(16)
+while True:
+    c, _ = s.accept()
+    data = c.recv(4096)
+    if data:
+        c.sendall(b"V6-ECHO:" + data)
+    c.close()
+PY
+  CONN_PIDS="$CONN_PIDS $!"
+fi
+
+CADMIN="smoke-conn-admin"
+# shellcheck disable=SC2086
+DOOR_ADMIN_TOKEN="$CADMIN" "$BIN" server --bind 127.0.0.1 --port "$CPORT" --tunnel-port "$CTUNNEL" \
+  --connector-port "$CCONN" --connector-heartbeat 1 --state "$TMP/conn.db" $TLS_FLAGS >"$TMP/conn-server.log" 2>&1 &
+SERVER_PID=$!
+for _ in $(seq 1 50); do
+  if ccurl -fsS "${SCHEME}://127.0.0.1:${CPORT}/v1/health" >/dev/null 2>&1; then break; fi
+  sleep 0.1
+done
+ccurl -fsS "${SCHEME}://127.0.0.1:${CPORT}/v1/health" | grep "\"connector_port\":${CCONN}" >/dev/null
+export DOOR_ADDR="${SCHEME}://127.0.0.1:${CPORT}"
+export DOOR_TOKEN="$CADMIN"
+if [ -n "$GW_CA" ]; then
+  export DOOR_CA="$GW_CA"
+  # Without --ca / DOOR_CA the self-signed gateway is not trusted.
+  if DOOR_CA= PATH=/nonexistent "$BIN" connector list >"$TMP/untrusted.log" 2>&1; then echo "untrusted gateway certificate accepted" >&2; exit 1; fi
+  grep 'not trusted' "$TMP/untrusted.log" >/dev/null
+  # A pin alone is enough when it matches, and a wrong pin is refused even with a trusted CA.
+  GW_PIN="$(sed -n 's/.*DOOR_PIN): *\(sha256:[0-9a-f]*\).*/\1/p' "$TMP/conn-server.log" | head -n1)"
+  OSSL_PIN="sha256:$(openssl x509 -pubkey -noout -in "$GW_CA" | openssl pkey -pubin -outform der | openssl dgst -sha256 -hex | sed 's/^.*= *//')"
+  [ "$GW_PIN" = "$OSSL_PIN" ]
+  DOOR_CA= DOOR_PIN="$GW_PIN" PATH=/nonexistent "$BIN" connector list | grep '"connectors"' >/dev/null
+  BAD_PIN="sha256:0000000000000000000000000000000000000000000000000000000000000001"
+  if PATH=/nonexistent "$BIN" connector list --pin "$BAD_PIN" >"$TMP/badpin.log" 2>&1; then echo "wrong --pin accepted" >&2; exit 1; fi
+  grep 'pin mismatch' "$TMP/badpin.log" >/dev/null
+fi
+
+# Connectors: one-time tokens, never shown again, refused while active.
+TOK_A="$(jget "$(PATH=/nonexistent "$BIN" connector create c-a)" token)"
+TOK_B="$(jget "$(PATH=/nonexistent "$BIN" connector create c-b)" token)"
+case "$TOK_A" in dcn_*) ;; *) echo "bad connector token" >&2; exit 1 ;; esac
+if PATH=/nonexistent "$BIN" connector create c-a >/dev/null 2>&1; then echo "second create replaced an active token" >&2; exit 1; fi
+if PATH=/nonexistent "$BIN" connector list | grep "$TOK_A" >/dev/null; then echo "connector list shows a token" >&2; exit 1; fi
+PATH=/nonexistent "$BIN" targets add c-echo "127.0.0.1:${CECHO}" --via c-a,c-b >/dev/null
+PATH=/nonexistent "$BIN" targets add c-hold "127.0.0.1:${CHOLD}" --via c-a,c-b >/dev/null
+PATH=/nonexistent "$BIN" targets add c-out "127.0.0.1:${CFAKE}" --via c-a >/dev/null
+if PATH=/nonexistent "$BIN" targets add c-bad "127.0.0.1:${CECHO}" --via nope >/dev/null 2>&1; then echo "via an unknown connector accepted" >&2; exit 1; fi
+PATH=/nonexistent "$BIN" targets add c-echo6 "[::1]:${CECHO6}" --via c-a >/dev/null
+PATH=/nonexistent "$BIN" targets add c-out6 "[::1]:${CFAKE}" --via c-a >/dev/null
+if PATH=/nonexistent "$BIN" targets add c-bad6 "::1:${CECHO6}" --via c-a >/dev/null 2>&1; then echo "unbracketed IPv6 via address accepted" >&2; exit 1; fi
+
+# conn_echo TARGET LISTEN_PORT: `door connect` through the gateway; prints what came back.
+conn_echo() {
+  PATH=/nonexistent "$BIN" connect "$1" --listen-port "$2" --once --no-wait --reason smoke >"$TMP/cc-$2.log" 2>&1 &
+  local cpid=$!
+  for _ in $(seq 1 50); do
+    if grep 'door tunnel ready' "$TMP/cc-$2.log" >/dev/null; then break; fi
+    sleep 0.1
+  done
+  python3 - "$2" <<'PY' || true
+import socket, sys
+resp = b""
+try:
+    s = socket.create_connection(("127.0.0.1", int(sys.argv[1])), timeout=10)
+    s.sendall(b"via-connector")
+    while True:
+        chunk = s.recv(4096)
+        if not chunk:
+            break
+        resp += chunk
+    s.close()
+except OSError:
+    pass  # a refused tunnel may reset the local connection: that prints nothing
+print(resp.decode())
+PY
+  wait "$cpid" 2>/dev/null || true
+}
+
+# A via target is never dialed by the gateway itself: with no connector linked it is unreachable,
+# although the gateway could reach the address directly.
+[ -z "$(conn_echo c-echo 19340)" ]
+grep 'no connector for this target is connected' "$TMP/cc-19340.log" >/dev/null
+
+# The connector dials out (token from the environment, never argv) and listens on no port.
+# shellcheck disable=SC2086
+DOOR_CONNECTOR_TOKEN="$TOK_A" "$BIN" connector run --gateway "127.0.0.1:${CCONN}" \
+  --allow "127.0.0.1:${CECHO},127.0.0.0/8:${CHOLD},[::1/128]:${CECHO6}" $CONN_TLS >"$TMP/conn-a.log" 2>&1 &
+CONN_A=$!
+CONN_PIDS="$CONN_PIDS $CONN_A"
+wait_connector() {
+  for _ in $(seq 1 100); do
+    if PATH=/nonexistent "$BIN" connector list | python3 -c '
+import json, sys
+c = {x["name"]: x for x in json.load(sys.stdin)["connectors"]}
+sys.exit(0 if c.get(sys.argv[1], {}).get("status") == sys.argv[2] else 1)' "$1" "$2"; then return 0; fi
+    sleep 0.1
+  done
+  echo "connector $1 never became $2" >&2
+  return 1
+}
+wait_connector c-a connected
+if ps -o args= -p "$CONN_A" | grep "$TOK_A" >/dev/null; then echo "connector token visible in argv" >&2; exit 1; fi
+listening_of() {
+  if command -v ss >/dev/null 2>&1; then
+    ss -ltnp 2>/dev/null | grep "pid=$1," || true
+  else
+    lsof -nP -a -p "$1" -iTCP -sTCP:LISTEN 2>/dev/null | sed 1d || true
+  fi
+}
+if command -v ss >/dev/null 2>&1 || command -v lsof >/dev/null 2>&1; then
+  [ -n "$(listening_of "$SERVER_PID")" ]
+  [ -z "$(listening_of "$CONN_A")" ]
+else
+  echo "note: neither ss nor lsof found; skipped the no-listening-port check" >&2
+fi
+
+[ "$(conn_echo c-echo 19341)" = "PRIVATE-ECHO:via-connector" ]
+grep "open sid=" "$TMP/conn-a.log" >/dev/null
+ccurl -fsS "${DOOR_ADDR}/v1/sessions" -H "X-Door-Token: ${DOOR_TOKEN}" | python3 -c '
+import json, sys
+s = [x for x in json.load(sys.stdin)["sessions"] if x["target_name"] == "c-echo" and x["status"] == "closed"]
+assert s and s[0]["connector"] == "c-a", s'
+
+# The connector's allowlist refuses what it does not list, whatever the gateway asks for.
+[ -z "$(conn_echo c-out 19342)" ]
+grep "refused sid=.*not in connector allowlist" "$TMP/conn-a.log" >/dev/null
+grep "not in connector allowlist" "$TMP/cc-19342.log" >/dev/null
+
+# IPv6: a [::1] target is reached through the connector's IPv6 allowlist rule; another port is refused.
+if [ "$HAVE_V6" = "1" ]; then
+  [ "$(conn_echo c-echo6 19347)" = "V6-ECHO:via-connector" ]
+  grep "open sid=.*target=\[::1\]:${CECHO6} (0:0:0:0:0:0:0:1)" "$TMP/conn-a.log" >/dev/null
+  [ -z "$(conn_echo c-out6 19348)" ]
+  grep "not in connector allowlist" "$TMP/cc-19348.log" >/dev/null
+else
+  echo "note: no IPv6 loopback; skipped the IPv6 connector check" >&2
+fi
+
+# Kill switch on a session carried by a connector.
+PATH=/nonexistent "$BIN" connect c-hold --listen-port 19343 --once --no-wait --reason kill >"$TMP/cc-19343.log" 2>&1 &
+CONNECT_PID=$!
+for _ in $(seq 1 50); do
+  if grep 'door tunnel ready' "$TMP/cc-19343.log" >/dev/null; then break; fi
+  sleep 0.1
+done
+KSID="$(sed -n 's/.*session=\([^)]*\)).*/\1/p' "$TMP/cc-19343.log" | head -n1)"
+[ -n "$KSID" ]
+python3 - 19343 "$BIN" "$KSID" <<'PY'
+import os, socket, subprocess, sys, time
+port, bin_path, sid = int(sys.argv[1]), sys.argv[2], sys.argv[3]
+s = socket.create_connection(("127.0.0.1", port), timeout=10)
+assert b"READY" in s.recv(64)
+env = dict(os.environ, PATH="/nonexistent")
+out = subprocess.check_output([bin_path, "sessions", "kill", sid], env=env, text=True)
+assert "terminated" in out, out
+s.settimeout(5)
+assert s.recv(64) == b"", "connector tunnel survived the kill switch"
+s.close()
+PY
+wait "$CONNECT_PID" 2>/dev/null || true
+CONNECT_PID=""
+
+# Failover: a second connector serves the same targets; kill the first and sessions move.
+# shellcheck disable=SC2086
+DOOR_CONNECTOR_TOKEN="$TOK_B" "$BIN" connector run --gateway "127.0.0.1:${CCONN}" \
+  --allow "127.0.0.0/8:${CECHO}-${CHOLD}" $CONN_TLS >"$TMP/conn-b.log" 2>&1 &
+CONN_B=$!
+CONN_PIDS="$CONN_PIDS $CONN_B"
+wait_connector c-b connected
+kill -9 "$CONN_A"
+wait "$CONN_A" 2>/dev/null || true
+wait_connector c-a disconnected
+[ "$(conn_echo c-echo 19344)" = "PRIVATE-ECHO:via-connector" ]
+[ "$(conn_echo c-echo 19345)" = "PRIVATE-ECHO:via-connector" ]
+ccurl -fsS "${DOOR_ADDR}/v1/sessions" -H "X-Door-Token: ${DOOR_TOKEN}" | python3 -c '
+import json, sys
+s = [x for x in json.load(sys.stdin)["sessions"] if x["target_name"] == "c-echo" and x["status"] == "closed"]
+assert len(s) >= 3 and sum(1 for x in s if x["connector"] == "c-b") >= 2, s'
+
+# Revoking a connector drops its link; it stops (exit 3) instead of retrying forever.
+PATH=/nonexistent "$BIN" connector revoke c-b | grep '"revoked":true' >/dev/null
+for _ in $(seq 1 100); do
+  if ! kill -0 "$CONN_B" 2>/dev/null; then break; fi
+  sleep 0.1
+done
+B_RC=0
+wait "$CONN_B" || B_RC=$?
+[ "$B_RC" = "3" ]
+grep 'rejected the connector token' "$TMP/conn-b.log" >/dev/null
+wait_connector c-b revoked
+[ -z "$(conn_echo c-echo 19346)" ]
+
+# A connector never sends its token to a gateway that does not speak TLS.
+if [ -n "$GW_CA" ]; then
+  python3 - "$CFAKE" "$TMP/fake-gw.bin" <<'PY' &
+import socket, sys
+s = socket.socket()
+s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+s.bind(("127.0.0.1", int(sys.argv[1])))
+s.listen(4)
+with open(sys.argv[2], "ab") as f:
+    while True:
+        c, _ = s.accept()
+        c.sendall(b"OK fake 10\n")
+        c.settimeout(3)
+        try:
+            f.write(c.recv(4096))
+            f.flush()
+        except Exception:
+            pass
+        c.close()
+PY
+  FAKE_PID=$!
+  CONN_PIDS="$CONN_PIDS $FAKE_PID"
+  TOK_C="$(jget "$(PATH=/nonexistent "$BIN" connector create c-c)" token)"
+  DOOR_CONNECTOR_TOKEN="$TOK_C" "$BIN" connector run --gateway "127.0.0.1:${CFAKE}" --allow "127.0.0.1:1" \
+    >"$TMP/conn-plain.log" 2>&1 &
+  CONN_C=$!
+  CONN_PIDS="$CONN_PIDS $CONN_C"
+  for _ in $(seq 1 50); do
+    if grep 'is the gateway serving TLS' "$TMP/conn-plain.log" >/dev/null; then break; fi
+    sleep 0.1
+  done
+  kill "$CONN_C" 2>/dev/null || true
+  kill "$FAKE_PID" 2>/dev/null || true
+  grep 'is the gateway serving TLS' "$TMP/conn-plain.log" >/dev/null
+  if grep "$TOK_C" "$TMP/fake-gw.bin" >/dev/null; then echo "connector sent its token to a plain gateway" >&2; exit 1; fi
+  if grep 'DOOR-CONN' "$TMP/fake-gw.bin" >/dev/null; then echo "connector spoke its protocol in clear text" >&2; exit 1; fi
+  if grep 'connected to gateway' "$TMP/conn-plain.log" >/dev/null; then echo "connector linked to a plain gateway" >&2; exit 1; fi
+fi
+ccurl -fsS "${DOOR_ADDR}/v1/audit" -H "X-Door-Token: ${DOOR_TOKEN}" | python3 -c '
+import json, sys
+acts = {a["action"] for a in json.load(sys.stdin)["audit"]}
+for want in ("connector_create", "connector_connect", "connector_disconnect", "connector_open", "connector_revoke"):
+    assert want in acts, (want, sorted(acts))'
+PATH=/nonexistent "$BIN" audit --verify | grep '"ok":true' >/dev/null
+stop_server
+unset DOOR_CA
+
+# Without TLS, a gateway on a non-loopback address warns loudly.
+DOOR_ADMIN_TOKEN="$CADMIN" "$BIN" server --bind 0.0.0.0 --port "$CPORT" --tunnel-port "$CTUNNEL" --connector-port 0 \
+  --state "$TMP/conn-plain.db" >"$TMP/plain-warn.log" 2>&1 &
+SERVER_PID=$!
+wait_health "$CPORT"
+stop_server
+grep 'WARNING: door is serving the API, tunnel and connector ports WITHOUT TLS' "$TMP/plain-warn.log" >/dev/null
 
 echo "ALL SMOKE CHECKS PASSED ($("$BIN" version))"

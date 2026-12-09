@@ -1,0 +1,524 @@
+// Tests for outbound connectors: token lifecycle, allowlists, `via` parsing, gateway
+// selection with failover, and a live in-process gateway + two connectors (plain TCP;
+// tls_linux_test.dyn covers TLS).
+
+use "core/bytes"
+use "core/fmt"
+use "core/io"
+use "core/sync/atomic"
+use "heap/mem"
+use "heap/strings"
+use "std/net"
+use "std/net/dns"
+use "std/net/http"
+use "std/net/socket"
+use "std/sync"
+use "std/testing"
+use "std/thread/posix"
+use "std/time"
+
+fn test_connector_token_lifecycle() {
+  arena := mem.arena_alloc(0)
+  defer mem.arena_release(arena)
+  store := open_mem_store(arena)
+  defer close_door_store(&store)
+
+  first := issue_connector_token(arena, &store, "edge-a", "dcn_one") catch false
+  testing.expect(first, "a new connector gets a token")
+  empty_c := ConnectorRecord{}
+  c1 := lookup_connector_by_token(arena, &store, "dcn_one") catch empty_c
+  testing.expect(bytes.equal(c1.name, "edge-a") && bytes.equal(c1.source, "api"), "token authenticates its connector")
+  testing.expect(!bytes.equal(c1.token_hash, "dcn_one") && c1.token_hash.len == 64, "only the token's hash is stored")
+
+  again := issue_connector_token(arena, &store, "edge-a", "dcn_two") catch true
+  testing.expect(!again, "an active token is never replaced silently")
+  still := lookup_connector_by_token(arena, &store, "dcn_one") catch empty_c
+  testing.expect(still.name.len > 0, "refused re-issue leaves the old token working")
+  nope := lookup_connector_by_token(arena, &store, "dcn_two") catch empty_c
+  testing.expect(nope.name.len == 0, "refused re-issue stored nothing")
+
+  revoked := revoke_connector(&store, "edge-a") catch false
+  testing.expect(revoked, "revoke finds the connector")
+  gone := lookup_connector_by_token(arena, &store, "dcn_one") catch empty_c
+  testing.expect(gone.name.len == 0, "a revoked token no longer authenticates")
+  testing.expect(!(revoke_connector(&store, "missing") catch true), "revoking an unknown connector reports not found")
+
+  rotated := issue_connector_token(arena, &store, "edge-a", "dcn_three") catch false
+  testing.expect(rotated, "after revocation a new token can be issued")
+  c3 := lookup_connector_by_token(arena, &store, "dcn_three") catch empty_c
+  old := lookup_connector_by_token(arena, &store, "dcn_one") catch empty_c
+  testing.expect(c3.name.len > 0 && old.name.len == 0, "the new token works and the old one stays dead")
+
+  // door.dcf declares connectors; their tokens survive a config re-sync, and a connector
+  // removed from the file is deleted while API-created ones are kept.
+  specs: [2]ConnectorSpec = [ConnectorSpec{ name: "cfg-a" }, ConnectorSpec{ name: "cfg-b", description: "b" }]
+  _ = sync_config_connectors(arena, &store, specs[..], "door.dcf") catch []
+  _ = issue_connector_token(arena, &store, "cfg-a", "dcn_cfg") catch false
+  _ = sync_config_connectors(arena, &store, specs[..], "door.dcf") catch []
+  ca := lookup_connector_by_token(arena, &store, "dcn_cfg") catch empty_c
+  testing.expect(bytes.equal(ca.name, "cfg-a") && bytes.equal(ca.source, "config"), "config re-sync keeps a config connector's token")
+  removed := sync_config_connectors(arena, &store, specs[..1], "door.dcf") catch []
+  testing.expect(removed.len == 1 && bytes.equal(removed[0], "cfg-b"), "an undeclared config connector is removed")
+  api_kept := get_connector(arena, &store, "edge-a") catch empty_c
+  testing.expect(api_kept.name.len > 0, "API-created connectors are not touched by config sync")
+}
+
+fn api_named(arena: *mem.Arena, st: *DoorServerState, handler: fn(*http.Response, *const http.Request, *DoorServerState) !io.IoErr, method: str, path: str, auth: str, pname: str, pval: str, body: str) ApiCall {
+  raw := strings.format(arena, "{} {} HTTP/1.1\r\nHost: door\r\n{}Content-Length: {}\r\n\r\n{}", method, path, auth, body.len, body)
+  req := http.Request{ raw: raw, method: method, target: path, path: path, body: raw[raw.len - body.len..], header_length: raw.len - body.len }
+  if pname.len > 0 {
+    req.params[0] = http.Header{ name: pname, value: pval }
+    req.param_count = 1
+  }
+  storage := mem.push_bytes(arena, 64 * mem.KiB)
+  buf := fmt.buffer(storage)
+  res := http.Response{ output: io.buffer_writer(&buf) }
+  handler(&res, &req, st) catch { testing.expect(false, "handler failed") }
+  out := storage[..buf.length]
+  sep := bytes.find(out, "\r\n\r\n") catch out.len
+  resp_body: str = ""
+  if sep + 4 <= out.len { resp_body = strings.clone(arena, out[sep + 4..]) }
+  return ApiCall{ status: res.status, body: resp_body }
+}
+
+fn test_connector_api_and_target_via() {
+  arena := mem.arena_alloc(0)
+  defer mem.arena_release(arena)
+  store := open_mem_store(arena)
+  defer close_door_store(&store)
+  _ = upsert_door_token(arena, &store, "admin", "root", "admin", "raw-admin", 0) catch {}
+  _ = upsert_door_token(arena, &store, "dtok_b", "bob", "dba", "raw-bob", 600) catch {}
+  st := DoorServerState{ store: &store, lock: sync.mutex() }
+  adm := tok_auth(arena, "raw-admin")
+
+  denied := api_named(arena, &st, d_connector_create, "POST", "/v1/connectors", tok_auth(arena, "raw-bob"), "", "", "{\"name\":\"edge\"}")
+  testing.expect(denied.status == 403, "only admins create connectors")
+  bad := api_named(arena, &st, d_connector_create, "POST", "/v1/connectors", adm, "", "", "{\"name\":\"bad name\"}")
+  testing.expect(bad.status == 400, "connector names cannot contain spaces")
+  made := api_named(arena, &st, d_connector_create, "POST", "/v1/connectors", adm, "", "", "{\"name\":\"edge\"}")
+  testing.expect(made.status == 200 && bytes.starts_with(jstr(arena, made.body, "token"), "dcn_"), made.body)
+  dup := api_named(arena, &st, d_connector_create, "POST", "/v1/connectors", adm, "", "", "{\"name\":\"edge\"}")
+  testing.expect(dup.status == 409, "a second create while the token is active is a conflict")
+  lst := api_named(arena, &st, d_connectors_list, "GET", "/v1/connectors", adm, "", "", "")
+  testing.expect(lst.status == 200 && bytes.contains(lst.body, "\"status\":\"disconnected\"") && !bytes.contains(lst.body, jstr(arena, made.body, "token")), lst.body)
+
+  // `via` must name existing connectors, and such targets need host:port.
+  unknown := api(arena, &st, d_targets_upsert, "POST", "/v1/targets", adm, "", "{\"name\":\"db\",\"address\":\"db.internal:5432\",\"via\":\"nope\"}")
+  testing.expect(unknown.status == 400 && bytes.contains(unknown.body, "nope"), unknown.body)
+  noport := api(arena, &st, d_targets_upsert, "POST", "/v1/targets", adm, "", "{\"name\":\"db\",\"address\":\"db.internal\",\"via\":[\"edge\"]}")
+  testing.expect(noport.status == 400, noport.body)
+  okv := api(arena, &st, d_targets_upsert, "POST", "/v1/targets", adm, "", "{\"name\":\"db\",\"address\":\"db.internal:5432\",\"via\":[\"edge\"]}")
+  testing.expect(okv.status == 200, okv.body)
+  tl := api(arena, &st, d_targets_list, "GET", "/v1/targets", adm, "", "")
+  testing.expect(bytes.contains(tl.body, "\"via\":\"edge\""), tl.body)
+
+  rv := api_named(arena, &st, d_connector_revoke, "POST", "/v1/connectors/edge/revoke", adm, "name", "edge", "{}")
+  testing.expect(rv.status == 200, rv.body)
+  lst2 := api_named(arena, &st, d_connectors_list, "GET", "/v1/connectors", adm, "", "", "")
+  testing.expect(bytes.contains(lst2.body, "\"status\":\"revoked\""), lst2.body)
+  rv404 := api_named(arena, &st, d_connector_revoke, "POST", "/v1/connectors/x/revoke", adm, "name", "x", "{}")
+  testing.expect(rv404.status == 404, "revoking an unknown connector is a 404")
+  again := api_named(arena, &st, d_connector_create, "POST", "/v1/connectors", adm, "", "", "{\"name\":\"edge\"}")
+  testing.expect(again.status == 200, "a revoked connector can be given a new token")
+}
+
+fn test_target_via_config_parsing() {
+  arena := mem.arena_alloc(0)
+  defer mem.arena_release(arena)
+  src := "connectors {\n  \"edge-a\" { description = \"vpc a\" }\n  \"edge-b\" { }\n}\ntargets {\n  db {\n    address = \"db.internal:5432\"\n    via = [\"edge-a\", \"edge-b\"]\n  }\n  one { address = \"10.0.0.5:22\"\n via = \"edge-b\" }\n  direct { address = \"127.0.0.1:22\" }\n}\n"
+  res := parse_door_config_source(arena, src)
+  testing.expect(res.ok, res.error)
+  testing.expect(res.config.connectors.len == 2 && bytes.equal(res.config.connectors[0].description, "vpc a"), "connectors block parsed")
+  testing.expect(res.config.targets.len == 3, "three targets")
+  testing.expect(res.config.targets[0].via.len == 2 && bytes.equal(res.config.targets[0].via[1], "edge-b"), "via list parsed")
+  testing.expect(res.config.targets[1].via.len == 1, "via as a single string")
+  testing.expect(res.config.targets[2].via.len == 0, "no via: direct dial")
+
+  undeclared := parse_door_config_source(arena, "targets { db { address = \"db:5432\"\n via = [\"ghost\"] } }\n")
+  testing.expect(!undeclared.ok && bytes.contains(undeclared.error, "ghost"), undeclared.error)
+  badaddr := parse_door_config_source(arena, "connectors { e { } }\ntargets { db { address = \"db\"\n via = \"e\" } }\n")
+  testing.expect(!badaddr.ok && bytes.contains(badaddr.error, "host:port"), badaddr.error)
+  badtype := parse_door_config_source(arena, "connectors { e { } }\ntargets { db { address = \"db:1\"\n via = 3 } }\n")
+  testing.expect(!badtype.ok, "via must be a string or list")
+  badname := parse_door_config_source(arena, "connectors { \"a b\" { } }\n")
+  testing.expect(!badname.ok, "connector names are validated")
+
+  // Config sync stores `via`, and changing it counts as a change.
+  store := open_mem_store(arena)
+  defer close_door_store(&store)
+  empty_r := ConfigSyncResult{}
+  r1 := sync_config_targets(arena, &store, res.config.targets, "door.dcf") catch empty_r
+  testing.expect(r1.upserted == 3, "targets stored")
+  empty_t := TargetRecord{}
+  db := get_target(arena, &store, "db") catch empty_t
+  testing.expect(bytes.equal(db.via, "edge-a,edge-b"), db.via)
+  res2 := parse_door_config_source(arena, "connectors { \"edge-a\" { } }\ntargets {\n db { address = \"db.internal:5432\"\n via = [\"edge-a\"] }\n}\n")
+  r2 := sync_config_targets(arena, &store, res2.config.targets, "door.dcf") catch empty_r
+  testing.expect(r2.upserted == 1, "a changed via is re-applied")
+}
+
+fn test_allowlist_matching() {
+  arena := mem.arena_alloc(0)
+  defer mem.arena_release(arena)
+  ip_10_1_2_3: u32 = (10 << 24) | (1 << 16) | (2 << 8) | 3
+  ip_10_20_0_5: u32 = (10 << 24) | (20 << 16) | 5
+  ip_192: u32 = (192 << 24) | (168 << 16) | 9
+  one: [1]u32 = [ip_10_1_2_3]
+
+  empty := parse_allowlist(arena, "")
+  testing.expect(empty.error.len == 0 && empty.rules.len == 0, "empty allowlist parses")
+  testing.expect(!allow_decide(&empty, "10.1.2.3", 22, one[..]).ok, "refuse everything by default")
+
+  al := parse_allowlist(arena, "10.0.0.0/8:22, 10.20.0.5:5432-5433,db.internal:6379,192.168.0.0/16:*")
+  testing.expect(al.error.len == 0 && al.rules.len == 4, al.error)
+  testing.expect(allow_decide(&al, "10.1.2.3", 22, one[..]).ok, "CIDR + port")
+  testing.expect(!allow_decide(&al, "10.1.2.3", 23, one[..]).ok, "CIDR, wrong port")
+  five: [1]u32 = [ip_10_20_0_5]
+  testing.expect(allow_decide(&al, "10.20.0.5", 5433, five[..]).ok, "single IP + port range")
+  testing.expect(!allow_decide(&al, "10.20.0.5", 5434, five[..]).ok, "past the port range")
+  outside: [1]u32 = [(11 << 24) | 1]
+  testing.expect(!allow_decide(&al, "11.0.0.1", 22, outside[..]).ok, "outside every CIDR")
+  any: [1]u32 = [ip_192]
+  testing.expect(allow_decide(&al, "printer", 9100, any[..]).ok, "'*' allows every port in the CIDR")
+  // Host-name rules match the requested name (case-insensitively), not whatever it resolves to.
+  dbip: [1]u32 = [(172 << 24) | (16 << 16) | 4]
+  d := allow_decide(&al, "DB.internal", 6379, dbip[..])
+  testing.expect(d.ok && d.ip == dbip[0], "host rule matches the name and dials its address")
+  testing.expect(!allow_decide(&al, "evil.example", 6379, dbip[..]).ok, "another name resolving elsewhere is refused")
+  // A name is allowed through a CIDR rule only via an address inside it, and that address is dialed.
+  mixed: [2]u32 = [(8 << 24) | 8, ip_10_1_2_3]
+  m := allow_decide(&al, "svc.example", 22, mixed[..])
+  testing.expect(m.ok && m.ip == ip_10_1_2_3, "dials the resolved address the rule allowed")
+  none: [0]u32
+  testing.expect(!allow_decide(&al, "db.internal", 6379, none[..]).ok, "unresolvable host is refused")
+
+  testing.expect(parse_allowlist(arena, "10.0.0.0/33:22").error.len > 0, "prefix over 32 rejected")
+  testing.expect(parse_allowlist(arena, "10.0.0.1").error.len > 0, "port is required")
+  testing.expect(parse_allowlist(arena, "10.0.0.1:0").error.len > 0, "port 0 rejected")
+  testing.expect(parse_allowlist(arena, "10.0.0.1:30-20").error.len > 0, "reversed range rejected")
+  testing.expect(parse_allowlist(arena, "bad host!:22").error.len > 0, "junk host rejected")
+  testing.expect(parse_allowlist(arena, "0.0.0.0/0:443").rules.len == 1, "a /0 rule is expressible (operator's choice)")
+  ipt := ipv4_text(arena, ip_10_20_0_5)
+  testing.expect(bytes.equal(ipt, "10.20.0.5"), ipt)
+}
+
+fn v6(text: str) dns.Ipv6 {
+  z := dns.Ipv6{}
+  return dns.parse_ipv6_literal(text) catch z
+}
+
+fn test_allowlist_ipv6() {
+  arena := mem.arena_alloc(0)
+  defer mem.arena_release(arena)
+  al := parse_allowlist(arena, "[2001:db8::/32]:22,[fd00::5]:5432-5433,10.0.0.0/8:22,v6only.internal:80")
+  testing.expect(al.error.len == 0 && al.rules.len == 4, al.error)
+  no4: [0]u32
+  inside: [1]dns.Ipv6 = [v6("2001:db8:1::7")]
+  d := allow_decide_ips(&al, "2001:db8:1::7", 22, no4[..], inside[..])
+  testing.expect(d.ok && d.is_v6 && d.ip6[0] == 0x20 && d.ip6[15] == 7, "IPv6 CIDR + port")
+  testing.expect(!allow_decide_ips(&al, "2001:db8:1::7", 23, no4[..], inside[..]).ok, "IPv6 CIDR, wrong port")
+  outside: [1]dns.Ipv6 = [v6("2001:db9::7")]
+  testing.expect(!allow_decide_ips(&al, "2001:db9::7", 22, no4[..], outside[..]).ok, "outside the IPv6 prefix")
+  single: [1]dns.Ipv6 = [v6("fd00::5")]
+  testing.expect(allow_decide_ips(&al, "fd00::5", 5433, no4[..], single[..]).ok, "single IPv6 + port range")
+  near: [1]dns.Ipv6 = [v6("fd00::6")]
+  testing.expect(!allow_decide_ips(&al, "fd00::6", 5432, no4[..], near[..]).ok, "a single IPv6 rule is a /128")
+  // An IPv4 rule never matches an IPv6 address and vice versa.
+  mapped: [1]dns.Ipv6 = [v6("::ffff:10.1.2.3")]
+  testing.expect(!allow_decide_ips(&al, "x", 22, no4[..], mapped[..]).ok, "IPv4 CIDR does not match an IPv6 address")
+  four: [1]u32 = [(32 << 24) | (1 << 16) | (13 << 8) | 184]
+  testing.expect(!allow_decide_ips(&al, "x", 22, four[..], inside[..][..0]).ok, "IPv6 CIDR does not match an IPv4 address")
+  // A host-name rule with only IPv6 addresses dials IPv6.
+  h := allow_decide_ips(&al, "V6ONLY.internal", 80, no4[..], single[..])
+  testing.expect(h.ok && h.is_v6, "host rule dials its IPv6 address")
+  // Prefix edges: /0, /127 and a non-byte boundary.
+  odd := parse_allowlist(arena, "[2001:db8:8000::/33]:1,[::/0]:2,[2001:db8::/127]:3")
+  testing.expect(odd.error.len == 0 && odd.rules.len == 3, odd.error)
+  hi: [1]dns.Ipv6 = [v6("2001:db8:ffff::1")]
+  lo: [1]dns.Ipv6 = [v6("2001:db8:7fff::1")]
+  testing.expect(allow_decide_ips(&odd, "x", 1, no4[..], hi[..]).ok && !allow_decide_ips(&odd, "x", 1, no4[..], lo[..]).ok, "/33 splits a byte")
+  testing.expect(allow_decide_ips(&odd, "x", 2, no4[..], outside[..]).ok, "[::/0] allows every IPv6 address")
+  one: [1]dns.Ipv6 = [v6("2001:db8::1")]
+  two: [1]dns.Ipv6 = [v6("2001:db8::2")]
+  testing.expect(allow_decide_ips(&odd, "x", 3, no4[..], one[..]).ok && !allow_decide_ips(&odd, "x", 3, no4[..], two[..]).ok, "/127")
+
+  testing.expect(parse_allowlist(arena, "[2001:db8::/129]:22").error.len > 0, "IPv6 prefix over 128 rejected")
+  testing.expect(parse_allowlist(arena, "[2001:db8::zz]:22").error.len > 0, "bad IPv6 rejected")
+  testing.expect(parse_allowlist(arena, "[fe80::1%eth0]:22").error.len > 0, "zone ids rejected")
+  testing.expect(parse_allowlist(arena, "2001:db8::1:22").error.len > 0, "unbracketed IPv6 rejected")
+  testing.expect(parse_allowlist(arena, "[2001:db8::1]").error.len > 0, "IPv6 entry needs a port")
+  t6 := ipv6_text(arena, v6("2001:db8::a:1").bytes)
+  testing.expect(bytes.equal(t6, "2001:db8:0:0:0:0:a:1"), t6)
+
+  host: str = ""
+  testing.expect(split_target_address("[2001:db8::5]:22", &host) == 22 && bytes.equal(host, "2001:db8::5"), "bracketed target address")
+  testing.expect(split_target_address("db.internal:5432", &host) == 5432 && bytes.equal(host, "db.internal"), "named target address")
+  testing.expect(split_target_address("2001:db8::5:22", &host) == 0, "unbracketed IPv6 target refused")
+  testing.expect(valid_dial_address("[2001:db8::5]:22") && valid_dial_address("[::1]:9"), "via targets take [IPv6]:port")
+  testing.expect(!valid_dial_address("[2001:db8::zz]:22") && !valid_dial_address("2001:db8::5:22") && !valid_dial_address("[fe80::1%eth0]:22"), "malformed IPv6 via addresses rejected")
+}
+
+fn test_tls_pin_parsing_and_backoff() {
+  o := ClientTlsOpts{}
+  testing.expect(parse_tls_pin(&o, "sha256:d2a5dc0e636f3f1605dfd980e35cf7b71546993d9b6a0f055c645767661fe041") && o.has_pin && o.pin[0] == 0xd2 && o.pin[31] == 0x41, "sha256:<hex> pin")
+  o2 := ClientTlsOpts{}
+  testing.expect(parse_tls_pin(&o2, "D2:A5:DC:0E:63:6F:3F:16:05:DF:D9:80:E3:5C:F7:B7:15:46:99:3D:9B:6A:0F:05:5C:64:57:67:66:1F:E0:41") && o2.pin[1] == 0xa5, "colon-separated pin")
+  o3 := ClientTlsOpts{}
+  testing.expect(!parse_tls_pin(&o3, "sha256:abcd") && !o3.has_pin, "short pin rejected")
+  testing.expect(!parse_tls_pin(&o3, "sha256:zz a5dc0e636f3f1605dfd980e35cf7b71546993d9b6a0f055c645767661fe041"), "non-hex rejected")
+  testing.expect(equal_constant_time("abc", "abc") && !equal_constant_time("abc", "abd") && !equal_constant_time("ab", "abc"), "constant-time compare")
+  testing.expect(next_backoff_secs(0, 30) == 1 && next_backoff_secs(1, 30) == 2 && next_backoff_secs(16, 30) == 30 && next_backoff_secs(30, 30) == 30, "capped doubling backoff")
+}
+
+// Fake links (no streams) are enough to exercise candidate ordering.
+fn fake_link(hub: *ConnectorHub, i: usize, name: str) {
+  hub.links[i].in_use = true
+  hub.links[i].closing = false
+  for k in 0..name.len { hub.links[i].name[k] = name[k] }
+  hub.links[i].name_len = name.len
+}
+
+fn test_connector_selection_round_robin_and_failover() {
+  arena := mem.arena_alloc(0)
+  defer mem.arena_release(arena)
+  hub := mem.push<ConnectorHub>(arena)
+  hub.lock = sync.mutex()
+  none := connector_candidates(arena, hub, "a,b")
+  testing.expect(none.len == 0, "no connector connected: no candidates")
+  fake_link(hub, 0, "a")
+  fake_link(hub, 3, "b")
+  fake_link(hub, 5, "other")
+  c1 := connector_candidates(arena, hub, "a, b")
+  c2 := connector_candidates(arena, hub, "a,b")
+  testing.expect(c1.len == 2 && c2.len == 2, "both connected connectors are candidates; unrelated ones are not")
+  testing.expect(!bytes.equal(c1[0], c2[0]), "consecutive opens start at different connectors (round-robin)")
+  testing.expect(!bytes.equal(c1[0], c1[1]), "each connector is tried once")
+  // Connector a goes away (closing or unregistered): b alone serves everything.
+  hub.links[0].closing = true
+  for _ in 0..3 {
+    c := connector_candidates(arena, hub, "a,b")
+    testing.expect(c.len == 1 && bytes.equal(c[0], "b"), "failover to the remaining connector")
+  }
+  hub.links[3].in_use = false
+  testing.expect(connector_candidates(arena, hub, "a,b").len == 0, "none left")
+  testing.expect(split_via(arena, " a ,, b,").len == 2, "via list splitting ignores blanks")
+}
+
+// --- Live gateway + connectors (plain TCP) ---
+
+struct MultiEcho {
+  lock: sync.Mutex,
+  listener: net.Listener,
+  stop: atomic.AtomicU32,
+}
+
+fn multi_echo_loop(e: *MultiEcho) isize {
+  sync.lock(&e.lock)
+  sync.unlock(&e.lock)
+  for atomic.load_u32(&e.stop, atomic.SeqCst) == 0 {
+    c := net.listener_accept(&e.listener) catch { continue }
+    buf: [256]u8
+    out: [261]u8
+    n := net.connection_read(&c, buf[..]) catch 0
+    if n > 0 {
+      // One write, so the reply arrives in one read.
+      for k in 0..5 { out[k] = "ECHO:"[k] }
+      for k in 0..n { out[5 + k] = buf[k] }
+      _ = net.connection_write(&c, out[..5 + n]) catch {}
+    }
+    // Hold the line open until the peer closes, like a real service.
+    _ = net.connection_read(&c, buf[..]) catch 0
+    net.connection_close(&c)
+  }
+  return 0
+}
+
+struct AgentRunner {
+  lock: sync.Mutex,
+  arena: *mem.Arena,
+  agent: ConnectorAgent,
+  done: atomic.AtomicU32,
+  rc: i32,
+}
+
+fn agent_runner_loop(r: *AgentRunner) isize {
+  sync.lock(&r.lock)
+  sync.unlock(&r.lock)
+  // Like `door connector run`, the agent owns its arena on its own thread.
+  a := thread_arena_alloc()
+  r.rc = run_connector(a, &r.agent)
+  thread_arena_release(a)
+  atomic.store_u32(&r.done, 1, atomic.SeqCst)
+  return 0
+}
+
+fn start_agent(arena: *mem.Arena, r: *AgentRunner, token: str, allow: str, gw_port: u16) *posix.Thread {
+  r.lock = sync.mutex()
+  r.arena = arena
+  cfg := ConnectorAgentConfig{
+    gateway: strings.format(arena, "127.0.0.1:{}", gw_port),
+    token: token,
+    allow: parse_allowlist(arena, allow),
+    use_tls: false,
+    max_backoff_secs: 1,
+  }
+  connector_agent_init(&r.agent, cfg)
+  sync.lock(&r.lock)
+  no_t: *posix.Thread = nil
+  t := posix.spawn<AgentRunner>(arena, 256 * mem.KiB, agent_runner_loop, r) catch no_t
+  sync.unlock(&r.lock)
+  return t
+}
+
+fn wait_link(arena: *mem.Arena, hub: *ConnectorHub, name: str, want: bool) bool {
+  for _ in 0..500 {
+    if hub_link_status(arena, hub, name).connected == want { return true }
+    time.sleep(10 * time.Millisecond)
+  }
+  return false
+}
+
+fn session_connector(arena: *mem.Arena, store: *DoorStore, slock: *sync.Mutex, sid: str) str {
+  sync.lock(slock)
+  empty_s := SessionRecord{}
+  s := get_session(arena, store, sid) catch empty_s
+  sync.unlock(slock)
+  return s.connector
+}
+
+// Sessions are added while gateway threads use the store, so take its lock (as the API does).
+fn add_via_session(arena: *mem.Arena, store: *DoorStore, slock: *sync.Mutex, sid: str, grant: str, sql: str) {
+  sync.lock(slock)
+  add_session(arena, store, sid, grant, "authorized", 600)
+  exec_test_sql(arena, store, sql)
+  sync.unlock(slock)
+}
+
+fn echo_via(arena: *mem.Arena, port: u16, sid: str, grant: str) str {
+  c := handshake(arena, port, sid, grant)
+  defer net.connection_close(&c)
+  r := read_reply(arena, &c)
+  if !bytes.equal(r, "OK") { return r }
+  _ = net.connection_write(&c, "ping") catch {}
+  buf: [64]u8
+  n := net.connection_read(&c, buf[..]) catch 0
+  return strings.clone(arena, buf[..n])
+}
+
+fn test_live_connectors_route_failover_refuse_and_revoke() {
+  arena := mem.arena_alloc(0)
+  defer mem.arena_release(arena)
+
+  eaddr := socket.ipv4(127, 0, 0, 1, 19471)
+  el := net.listen_tcp_ipv4(&eaddr, 16) catch {
+    testing.expect(false, "echo listen failed")
+    return
+  }
+  defer net.listener_close(&el)
+  echo := MultiEcho{ lock: sync.mutex(), listener: el }
+  sync.lock(&echo.lock)
+  no_t: *posix.Thread = nil
+  eth := posix.spawn<MultiEcho>(arena, 256 * mem.KiB, multi_echo_loop, &echo) catch no_t
+  sync.unlock(&echo.lock)
+
+  store := open_mem_store(arena)
+  defer close_door_store(&store)
+  slock := sync.mutex()
+  _ = issue_connector_token(arena, &store, "ca", "tok-a") catch false
+  _ = issue_connector_token(arena, &store, "cb", "tok-b") catch false
+  _ = upsert_target(&store, &TargetRecord{ name: "priv", protocol: "tcp", address: "127.0.0.1:19471", max_session_secs: 600, allowed_roles: "admin", via: "ca,cb" }) catch {}
+  _ = upsert_target(&store, &TargetRecord{ name: "outside", protocol: "tcp", address: "127.0.0.1:19474", max_session_secs: 600, allowed_roles: "admin", via: "cb" }) catch {}
+
+  hub := start_connector_hub(&store, &slock, "127.0.0.1", 19472, nil, 1) catch {
+    testing.expect(false, "start_connector_hub failed")
+    return
+  }
+  ts := start_tunnel_server_with(arena, &store, &slock, "127.0.0.1", 19473, nil, hub) catch {
+    testing.expect(false, "start tunnel failed")
+    stop_connector_hub(hub)
+    return
+  }
+
+  // A via target with no connector connected is refused; the gateway never dials it itself.
+  add_via_session(arena, &store, &slock, "sess_v0", "g0", "UPDATE sessions SET target_name = 'priv', target_address = '127.0.0.1:19471' WHERE id = 'sess_v0';")
+  r0 := echo_via(arena, 19473, "sess_v0", "g0")
+  testing.expect(bytes.contains(r0, "no connector for this target is connected"), r0)
+
+  ra := mem.push<AgentRunner>(arena)
+  rb := mem.push<AgentRunner>(arena)
+  tha := start_agent(arena, ra, "tok-a", "127.0.0.1:19471", 19472)
+  thb := start_agent(arena, rb, "tok-b", "127.0.0.0/8:19471", 19472)
+  testing.expect(wait_link(arena, hub, "ca", true) && wait_link(arena, hub, "cb", true), "both connectors link up")
+
+  sids: [4]str = ["sess_v1", "sess_v2", "sess_v3", "sess_v4"]
+  used_a := false
+  used_b := false
+  for sid in sids {
+    add_via_session(arena, &store, &slock, sid, "g", strings.format(arena, "UPDATE sessions SET target_name = 'priv', target_address = '127.0.0.1:19471' WHERE id = '{}';", sid))
+    got := echo_via(arena, 19473, sid, "g")
+    testing.expect(bytes.equal(got, "ECHO:ping"), got)
+    testing.expect(wait_status(arena, &store, &slock, sid, "closed"), "via session closes cleanly")
+    via := session_connector(arena, &store, &slock, sid)
+    if bytes.equal(via, "ca") { used_a = true }
+    if bytes.equal(via, "cb") { used_b = true }
+  }
+  testing.expect(used_a && used_b, "sessions are spread across both connectors")
+
+  // Failover: connector a goes away; b carries every new session.
+  connector_agent_stop(&ra.agent)
+  testing.expect(wait_link(arena, hub, "ca", false), "stopped connector is seen as disconnected")
+  for i in 0..3 {
+    sid := strings.format(arena, "sess_f{}", i)
+    add_via_session(arena, &store, &slock, sid, "g", strings.format(arena, "UPDATE sessions SET target_name = 'priv', target_address = '127.0.0.1:19471' WHERE id = '{}';", sid))
+    got := echo_via(arena, 19473, sid, "g")
+    testing.expect(bytes.equal(got, "ECHO:ping"), got)
+    testing.expect(wait_status(arena, &store, &slock, sid, "closed"), "failover session closes")
+    testing.expect(bytes.equal(session_connector(arena, &store, &slock, sid), "cb"), "failover session went through cb")
+  }
+
+  // The connector's allowlist refuses a target outside it, whatever the gateway asks.
+  add_via_session(arena, &store, &slock, "sess_out", "g", "UPDATE sessions SET target_name = 'outside', target_address = '127.0.0.1:19474' WHERE id = 'sess_out';")
+  ro := echo_via(arena, 19473, "sess_out", "g")
+  testing.expect(bytes.starts_with(ro, "ERR") && bytes.contains(ro, "not in connector allowlist"), ro)
+  testing.expect(atomic.load_u32(&rb.agent.refused, atomic.SeqCst) >= 1, "the connector counted the refusal")
+
+  // Kill switch on a tunnel carried by a connector.
+  add_via_session(arena, &store, &slock, "sess_k", "g", "UPDATE sessions SET target_name = 'priv', target_address = '127.0.0.1:19471' WHERE id = 'sess_k';")
+  ck := handshake(arena, 19473, "sess_k", "g")
+  testing.expect(bytes.equal(read_reply(arena, &ck), "OK"), "via tunnel opens")
+  _ = net.connection_write(&ck, "hi") catch {}
+  kb: [32]u8
+  _ = net.connection_read(&ck, kb[..]) catch 0
+  testing.expect(tunnel_kill_session(ts, "sess_k"), "kill switch finds the via tunnel")
+  tail := net.connection_read(&ck, kb[..]) catch 0
+  testing.expect(tail == 0, "killed via tunnel is closed")
+  net.connection_close(&ck)
+
+  // Revoking the connector drops its link and cuts its tunnels; it then stops (exit 3).
+  add_via_session(arena, &store, &slock, "sess_r", "g", "UPDATE sessions SET target_name = 'priv', target_address = '127.0.0.1:19471' WHERE id = 'sess_r';")
+  cr := handshake(arena, 19473, "sess_r", "g")
+  testing.expect(bytes.equal(read_reply(arena, &cr), "OK"), "tunnel before revoke opens")
+  sync.lock(&slock)
+  _ = revoke_connector(&store, "cb") catch false
+  sync.unlock(&slock)
+  testing.expect(hub_drop_connector(hub, "cb"), "revoke drops the live link")
+  testing.expect(tunnel_kill_connector(ts, "cb") == 1, "revoke cuts the connector's tunnel")
+  rtail := net.connection_read(&cr, kb[..]) catch 0
+  testing.expect(rtail == 0, "tunnel of a revoked connector is closed")
+  net.connection_close(&cr)
+  for _ in 0..500 {
+    if atomic.load_u32(&rb.done, atomic.SeqCst) != 0 { break }
+    time.sleep(10 * time.Millisecond)
+  }
+  testing.expect(atomic.load_u32(&rb.done, atomic.SeqCst) != 0 && rb.rc == 3, "a revoked connector's token is rejected and it exits with 3")
+
+  connector_agent_stop(&rb.agent)
+  if tha != nil { _ = posix.join(tha) catch {} }
+  if thb != nil { _ = posix.join(thb) catch {} }
+  stop_tunnel_server(ts)
+  stop_connector_hub(hub)
+  atomic.store_u32(&echo.stop, 1, atomic.SeqCst)
+  w := net.connect_tcp_ipv4(&eaddr) catch net.Connection{}
+  if w.descriptor > 0 { net.connection_close(&w) }
+  if eth != nil { _ = posix.join(eth) catch {} }
+}

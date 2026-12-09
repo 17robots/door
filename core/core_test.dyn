@@ -190,3 +190,150 @@ fn test_live_audited_zero_trust_tunnel_and_audit_chain() {
 
   testing.expect(DoorWebUiHtml.len > 4000 && bytes.contains(DoorWebUiHtml, "/v1/sessions"), "embedded Door Web UI intact")
 }
+
+struct EchoSrvN {
+  lock: sync.Mutex,
+  listener: net.Listener,
+  count: usize,
+}
+
+// Echoes one read on each of `count` connections, one connection at a time.
+fn echo_srv_n(e: *EchoSrvN) isize {
+  sync.lock(&e.lock)
+  sync.unlock(&e.lock)
+  for _ in 0..e.count {
+    c := net.listener_accept(&e.listener) catch { return 0 }
+    buf: [256]u8
+    n := net.connection_read(&c, buf[..]) catch 0
+    if n > 0 {
+      _ = net.connection_write(&c, "ECHO:") catch {}
+      _ = net.connection_write(&c, buf[..n]) catch {}
+    }
+    net.connection_close(&c)
+  }
+  sync.lock(&e.lock)
+  sync.unlock(&e.lock)
+  return 0
+}
+
+fn add_test_session(arena: *mem.Arena, store: *DoorStore, id: str, grant: str) {
+  now := now_unix_secs()
+  _ = create_session(store, &SessionRecord{
+    id: id,
+    subject: "alice",
+    target_name: "multi-echo",
+    target_address: "127.0.0.1:19490",
+    protocol: "tcp",
+    grant_hash: sha256_hex(arena, grant),
+    status: "authorized",
+    expires_at: now + 600,
+    created_at: now,
+  }) catch {}
+}
+
+fn read_all_conn(c: *net.Connection, buf: []u8) usize {
+  n: usize = 0
+  for n < buf.len {
+    k := net.connection_read(c, buf[n..]) catch 0
+    if k == 0 { break }
+    n += k
+  }
+  return n
+}
+
+// `door connect` without --once: two local connections open at the same time each run over
+// their own session, and a used grant cannot carry a third.
+fn test_local_tunnels_run_concurrently_one_session_each() {
+  arena := mem.arena_alloc(0)
+  defer mem.arena_release(arena)
+
+  eaddr := socket.ipv4(127, 0, 0, 1, 19490)
+  el := net.listen_tcp_ipv4(&eaddr, 8) catch {
+    testing.expect(false, "echo listen failed")
+    return
+  }
+  defer net.listener_close(&el)
+  es := EchoSrvN{ lock: sync.mutex(), listener: el, count: 2 }
+  sync.lock(&es.lock)
+  no_t: *posix.Thread = nil
+  eth := posix.spawn<EchoSrvN>(arena, 256 * mem.KiB, echo_srv_n, &es) catch no_t
+  sync.unlock(&es.lock)
+  testing.expect(eth != nil, "echo thread spawned")
+
+  store := open_door_store(arena, ":memory:") catch {
+    testing.expect(false, "open_door_store failed")
+    return
+  }
+  defer close_door_store(&store)
+  slock := sync.mutex()
+  _ = upsert_target(&store, &TargetRecord{ name: "multi-echo", protocol: "tcp", address: "127.0.0.1:19490", max_session_secs: 600, allowed_roles: "admin" }) catch {}
+  add_test_session(arena, &store, "sess_m1", "gr_m1")
+  add_test_session(arena, &store, "sess_m2", "gr_m2")
+
+  ts := start_tunnel_server(arena, &store, &slock, "127.0.0.1", 19491) catch {
+    testing.expect(false, "start_tunnel_server failed")
+    return
+  }
+  defer stop_tunnel_server(ts)
+
+  lst := local_tunnel_listen(19492) catch {
+    testing.expect(false, "local listen failed")
+    return
+  }
+  defer net.listener_close(&lst)
+  laddr := socket.ipv4(127, 0, 0, 1, 19492)
+  lt := LocalTunnels{}
+  c1 := net.connect_tcp_ipv4(&laddr) catch {
+    testing.expect(false, "local connect 1 failed")
+    return
+  }
+  c2 := net.connect_tcp_ipv4(&laddr) catch {
+    testing.expect(false, "local connect 2 failed")
+    return
+  }
+  a1 := net.listener_accept(&lst) catch {
+    testing.expect(false, "accept 1 failed")
+    return
+  }
+  a2 := net.listener_accept(&lst) catch {
+    testing.expect(false, "accept 2 failed")
+    return
+  }
+  testing.expect(local_tunnel_spawn(&lt, a1, "127.0.0.1:19491", "sess_m1", "gr_m1", nil), "tunnel 1 spawned")
+  testing.expect(local_tunnel_spawn(&lt, a2, "127.0.0.1:19491", "sess_m2", "gr_m2", nil), "tunnel 2 spawned")
+  _ = net.connection_write(&c2, "two") catch {}
+  _ = net.connection_write(&c1, "one") catch {}
+  b1: [64]u8
+  b2: [64]u8
+  n1 := read_all_conn(&c1, b1[..])
+  n2 := read_all_conn(&c2, b2[..])
+  net.connection_close(&c1)
+  net.connection_close(&c2)
+  testing.expect(bytes.equal(b1[..n1], "ECHO:one") && bytes.equal(b2[..n2], "ECHO:two"), "both concurrent tunnels carried their own bytes")
+
+  // A third connection over an already-used grant is refused by the gateway: one tunnel per session.
+  c3 := net.connect_tcp_ipv4(&laddr) catch {
+    testing.expect(false, "local connect 3 failed")
+    return
+  }
+  a3 := net.listener_accept(&lst) catch {
+    testing.expect(false, "accept 3 failed")
+    return
+  }
+  testing.expect(local_tunnel_spawn(&lt, a3, "127.0.0.1:19491", "sess_m1", "gr_m1", nil), "tunnel 3 spawned")
+  b3: [64]u8
+  n3 := read_all_conn(&c3, b3[..])
+  net.connection_close(&c3)
+  testing.expect(n3 == 0, "a used grant carries no second tunnel")
+
+  for _ in 0..200 {
+    if local_tunnels_active(&lt) == 0 { break }
+    time.sleep(10 * time.Millisecond)
+  }
+  testing.expect(local_tunnels_active(&lt) == 0 && local_tunnels_served(&lt) == 2, "tunnel threads finished; two served")
+  if eth != nil {
+    _ = posix.join(eth) catch {}
+    sync.lock(&es.lock)
+    sync.unlock(&es.lock)
+  }
+}

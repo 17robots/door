@@ -1,0 +1,285 @@
+#target(kernel: linux)
+// TLS on the tunnel/connector ports (OpenSSL, Linux only): trust via --ca, SPKI pins,
+// refusal of untrusted or mis-pinned servers, connectors refusing a plain-TCP gateway,
+// and a connector linking to a TLS gateway.
+
+use "core/bytes"
+use "core/sync/atomic"
+use "heap/mem"
+use "heap/strings"
+use "std/crypto/random"
+use "std/fs"
+use "std/net"
+use "std/net/socket"
+use "std/sync"
+use "std/testing"
+use "std/thread/posix"
+use "std/time"
+
+// Self-signed EC P-256, CN/SAN localhost + IP 127.0.0.1, valid until 2126.
+const TestCertPem: str = "-----BEGIN CERTIFICATE-----\nMIIBeDCCAR+gAwIBAgITWJXYn9NWmw65694SqllUcIUspzAKBggqhkjOPQQDAjAU\nMRIwEAYDVQQDDAlsb2NhbGhvc3QwIBcNMjYxMjA5MDE0MDI5WhgPMjEyNjExMTUw\nMTQwMjlaMBQxEjAQBgNVBAMMCWxvY2FsaG9zdDBZMBMGByqGSM49AgEGCCqGSM49\nAwEHA0IABPBPWeuYPCnQwc23K1XJnrWUQCqDyrdWz+oJjg+ugXrhQrp4tnAwEna0\nko8xy//pAFWb9+1Z7M03qmaXbiMQrAqjTjBMMB0GA1UdDgQWBBRjenEmKR601Ofd\nveepVaKq1SC5HzAPBgNVHRMBAf8EBTADAQH/MBoGA1UdEQQTMBGCCWxvY2FsaG9z\ndIcEfwAAATAKBggqhkjOPQQDAgNHADBEAiAhmue5gjLTk6+tgG+5QmKAEU49pXK/\n+sAb9HQIbu7GoQIgQBz+miCS2nJIlcBmD3I75gSqQ2PEY0VAQ6CN+UpL7/A=\n-----END CERTIFICATE-----\n"
+const TestKeyPem: str = "-----BEGIN PRIVATE KEY-----\nMIGHAgEAMBMGByqGSM49AgEGCCqGSM49AwEHBG0wawIBAQQgZ4dO8CAusVgRxQz4\nwtBuDZqmMW1po5ulYRKRfTnxVIWhRANCAATwT1nrmDwp0MHNtytVyZ61lEAqg8q3\nVs/qCY4ProF64UK6eLZwMBJ2tJKPMcv/6QBVm/ftWezNN6pml24jEKwK\n-----END PRIVATE KEY-----\n"
+const TestCertPin: str = "sha256:d2a5dc0e636f3f1605dfd980e35cf7b71546993d9b6a0f055c645767661fe041"
+
+struct TlsEchoSrv {
+  lock: sync.Mutex,
+  listener: net.Listener,
+  ctx: rawptr,
+  stop: atomic.AtomicU32,
+  handshakes_ok: atomic.AtomicU32,
+}
+
+// Accepts TLS connections and echoes one line back.
+fn tls_echo_loop(e: *TlsEchoSrv) isize {
+  sync.lock(&e.lock)
+  sync.unlock(&e.lock)
+  arena := thread_arena_alloc()
+  defer thread_arena_release(arena)
+  for atomic.load_u32(&e.stop, atomic.SeqCst) == 0 {
+    c := net.listener_accept(&e.listener) catch { continue }
+    s := DoorStream{}
+    stream_init_plain(&s, c)
+    if tls_stream_accept(arena, &s, e.ctx, 5 * time.Second).len == 0 {
+      _ = atomic.fetch_add_u32(&e.handshakes_ok, 1, atomic.SeqCst)
+      buf: [256]u8
+      lr := stream_read_line(&s, buf[..], 5 * time.Second)
+      if lr.ok { stream_write_all(&s, strings.format(arena, "ECHO {}\n", lr.line)) catch {} }
+    }
+    stream_close(&s)
+  }
+  return 0
+}
+
+fn temp_pem_paths(arena: *mem.Arena) [2]str {
+  seed: [6]u8
+  random.fill(seed[..]) catch {}
+  tag := format_tls_pin(arena, seed[..])
+  base := strings.format(arena, "/tmp/door-tls-test-{}", tag[7..])
+  return [strings.format(arena, "{}.crt", base), strings.format(arena, "{}.key", base)]
+}
+
+fn tls_dial(arena: *mem.Arena, port: u16, opts: *const ClientTlsOpts, host: str, s: *DoorStream) str {
+  addr := socket.ipv4(127, 0, 0, 1, port)
+  c := net.connect_tcp_ipv4(&addr) catch { return "connect failed" }
+  stream_init_plain(s, c)
+  err := tls_stream_connect(arena, s, opts, host, 5 * time.Second)
+  if err.len > 0 { stream_close(s) }
+  return err
+}
+
+fn tls_roundtrip(arena: *mem.Arena, port: u16, opts: *const ClientTlsOpts, host: str) str {
+  s := DoorStream{}
+  err := tls_dial(arena, port, opts, host, &s)
+  if err.len > 0 { return strings.format(arena, "error: {}", err) }
+  defer stream_close(&s)
+  stream_write_all(&s, "hello\n") catch { return "error: write" }
+  buf: [256]u8
+  lr := stream_read_line(&s, buf[..], 5 * time.Second)
+  if !lr.ok { return "error: no reply" }
+  return strings.clone(arena, lr.line)
+}
+
+fn test_tls_trust_ca_and_pins() {
+  arena := mem.arena_alloc(0)
+  defer mem.arena_release(arena)
+  paths := temp_pem_paths(arena)
+  fs.write_all(paths[0], TestCertPem) catch { testing.expect(false, "write cert") }
+  fs.write_all(paths[1], TestKeyPem) catch { testing.expect(false, "write key") }
+  defer {
+    _ = fs.remove(paths[0]) catch {}
+    _ = fs.remove(paths[1]) catch {}
+  }
+  ctx := tls_server_ctx_load(arena, paths[0], paths[1]) catch {
+    testing.expect(false, "server context loads the cert and key")
+    return
+  }
+  defer tls_server_ctx_release(&ctx)
+  pin := tls_server_ctx_pin(arena, ctx)
+  testing.expect(bytes.equal(pin, TestCertPin), pin)
+  bad_ctx := tls_server_ctx_load(arena, paths[1], paths[0]) catch nil
+  testing.expect(bad_ctx == nil, "swapped cert/key are rejected")
+
+  addr := socket.ipv4(127, 0, 0, 1, 19480)
+  l := net.listen_tcp_ipv4(&addr, 16) catch {
+    testing.expect(false, "listen")
+    return
+  }
+  srv := TlsEchoSrv{ lock: sync.mutex(), listener: l, ctx: ctx }
+  sync.lock(&srv.lock)
+  no_t: *posix.Thread = nil
+  th := posix.spawn<TlsEchoSrv>(arena, 256 * mem.KiB, tls_echo_loop, &srv) catch no_t
+  sync.unlock(&srv.lock)
+
+  ca := ClientTlsOpts{ ca_file: paths[0] }
+  got := tls_roundtrip(arena, 19480, &ca, "127.0.0.1")
+  testing.expect(bytes.equal(got, "ECHO hello"), got)
+  got_name := tls_roundtrip(arena, 19480, &ca, "localhost")
+  testing.expect(bytes.equal(got_name, "ECHO hello"), got_name)
+
+  wrong_host := tls_roundtrip(arena, 19480, &ca, "db.example.com")
+  testing.expect(bytes.starts_with(wrong_host, "error:"), "the CA alone is not enough: the name must match the certificate")
+
+  roots := ClientTlsOpts{}
+  untrusted := tls_roundtrip(arena, 19480, &roots, "127.0.0.1")
+  testing.expect(bytes.contains(untrusted, "not trusted"), untrusted)
+
+  pinned := ClientTlsOpts{}
+  _ = parse_tls_pin(&pinned, TestCertPin)
+  got_pin := tls_roundtrip(arena, 19480, &pinned, "127.0.0.1")
+  testing.expect(bytes.equal(got_pin, "ECHO hello"), got_pin)
+
+  wrong := ClientTlsOpts{}
+  _ = parse_tls_pin(&wrong, "sha256:0000000000000000000000000000000000000000000000000000000000000001")
+  mism := tls_roundtrip(arena, 19480, &wrong, "127.0.0.1")
+  testing.expect(bytes.contains(mism, "pin mismatch") && bytes.contains(mism, TestCertPin), mism)
+
+  // --ca and --pin together: both must hold.
+  both_bad := ClientTlsOpts{ ca_file: paths[0], pin: wrong.pin, has_pin: true }
+  testing.expect(bytes.contains(tls_roundtrip(arena, 19480, &both_bad, "127.0.0.1"), "pin mismatch"), "a trusted chain does not excuse a wrong pin")
+
+  atomic.store_u32(&srv.stop, 1, atomic.SeqCst)
+  w := net.connect_tcp_ipv4(&addr) catch net.Connection{}
+  if w.descriptor > 0 { net.connection_close(&w) }
+  if th != nil { _ = posix.join(th) catch {} }
+  net.listener_close(&srv.listener)
+}
+
+// A plain-TCP server posing as a gateway; records everything a client sends.
+struct PlainGw {
+  lock: sync.Mutex,
+  listener: net.Listener,
+  stop: atomic.AtomicU32,
+  seen: [4096]u8,
+  seen_len: usize,
+}
+
+fn plain_gw_loop(g: *PlainGw) isize {
+  sync.lock(&g.lock)
+  sync.unlock(&g.lock)
+  for atomic.load_u32(&g.stop, atomic.SeqCst) == 0 {
+    c := net.listener_accept(&g.listener) catch { continue }
+    _ = net.connection_write(&c, "OK fake 10\n") catch {}
+    buf: [1024]u8
+    n := net.connection_read(&c, buf[..]) catch 0
+    sync.lock(&g.lock)
+    for k in 0..n {
+      if g.seen_len < g.seen.len {
+        g.seen[g.seen_len] = buf[k]
+        g.seen_len += 1
+      }
+    }
+    sync.unlock(&g.lock)
+    net.connection_close(&c)
+  }
+  return 0
+}
+
+struct TlsAgentRunner {
+  lock: sync.Mutex,
+  agent: ConnectorAgent,
+  rc: i32,
+}
+
+fn tls_agent_loop(r: *TlsAgentRunner) isize {
+  sync.lock(&r.lock)
+  sync.unlock(&r.lock)
+  a := thread_arena_alloc()
+  r.rc = run_connector(a, &r.agent)
+  thread_arena_release(a)
+  return 0
+}
+
+fn spawn_tls_agent(arena: *mem.Arena, r: *TlsAgentRunner, gw_port: u16, token: str, opts: ClientTlsOpts) *posix.Thread {
+  r.lock = sync.mutex()
+  connector_agent_init(&r.agent, ConnectorAgentConfig{
+    gateway: strings.format(arena, "127.0.0.1:{}", gw_port),
+    token: token,
+    allow: parse_allowlist(arena, "127.0.0.1:1-65535"),
+    use_tls: true,
+    tls_opts: opts,
+    max_backoff_secs: 1,
+  })
+  sync.lock(&r.lock)
+  no_t: *posix.Thread = nil
+  t := posix.spawn<TlsAgentRunner>(arena, 256 * mem.KiB, tls_agent_loop, r) catch no_t
+  sync.unlock(&r.lock)
+  return t
+}
+
+fn test_connector_tls_link_and_plain_gateway_refusal() {
+  arena := mem.arena_alloc(0)
+  defer mem.arena_release(arena)
+  paths := temp_pem_paths(arena)
+  fs.write_all(paths[0], TestCertPem) catch {}
+  fs.write_all(paths[1], TestKeyPem) catch {}
+  defer {
+    _ = fs.remove(paths[0]) catch {}
+    _ = fs.remove(paths[1]) catch {}
+  }
+
+  // A connector expecting TLS never sends its token to a plain-TCP "gateway".
+  gaddr := socket.ipv4(127, 0, 0, 1, 19481)
+  gl := net.listen_tcp_ipv4(&gaddr, 16) catch {
+    testing.expect(false, "listen")
+    return
+  }
+  gw := mem.push<PlainGw>(arena)
+  gw.lock = sync.mutex()
+  gw.listener = gl
+  sync.lock(&gw.lock)
+  no_t: *posix.Thread = nil
+  gth := posix.spawn<PlainGw>(arena, 256 * mem.KiB, plain_gw_loop, gw) catch no_t
+  sync.unlock(&gw.lock)
+  r0 := mem.push<TlsAgentRunner>(arena)
+  ath := spawn_tls_agent(arena, r0, 19481, "dcn_secret_never_in_clear", ClientTlsOpts{ ca_file: paths[0] })
+  time.sleep(1500 * time.Millisecond)
+  testing.expect(atomic.load_u32(&r0.agent.connected, atomic.SeqCst) == 0, "a TLS connector does not link to a plain-TCP gateway")
+  connector_agent_stop(&r0.agent)
+  if ath != nil { _ = posix.join(ath) catch {} }
+  atomic.store_u32(&gw.stop, 1, atomic.SeqCst)
+  wk := net.connect_tcp_ipv4(&gaddr) catch net.Connection{}
+  if wk.descriptor > 0 { net.connection_close(&wk) }
+  if gth != nil { _ = posix.join(gth) catch {} }
+  net.listener_close(&gw.listener)
+  testing.expect(gw.seen_len > 0, "the connector did try to talk to the plain gateway")
+  testing.expect(!bytes.contains(gw.seen[..gw.seen_len], "dcn_secret"), "the token never crossed the plain connection")
+  testing.expect(!bytes.contains(gw.seen[..gw.seen_len], "DOOR-CONN"), "no protocol line crossed the plain connection")
+
+  // The real thing: TLS gateway; the trusted connector links, the mis-pinned one does not.
+  ctx := tls_server_ctx_load(arena, paths[0], paths[1]) catch {
+    testing.expect(false, "server ctx")
+    return
+  }
+  defer tls_server_ctx_release(&ctx)
+  store := open_mem_store(arena)
+  defer close_door_store(&store)
+  slock := sync.mutex()
+  _ = issue_connector_token(arena, &store, "tls-a", "tok-tls-a") catch false
+  _ = issue_connector_token(arena, &store, "tls-b", "tok-tls-b") catch false
+  hub := start_connector_hub(&store, &slock, "127.0.0.1", 19482, ctx, 1) catch {
+    testing.expect(false, "hub")
+    return
+  }
+  ra := mem.push<TlsAgentRunner>(arena)
+  tha := spawn_tls_agent(arena, ra, 19482, "tok-tls-a", ClientTlsOpts{ ca_file: paths[0] })
+  wrong := ClientTlsOpts{}
+  _ = parse_tls_pin(&wrong, "sha256:0000000000000000000000000000000000000000000000000000000000000001")
+  rb := mem.push<TlsAgentRunner>(arena)
+  thb := spawn_tls_agent(arena, rb, 19482, "tok-tls-b", wrong)
+  linked := false
+  for _ in 0..500 {
+    if hub_link_status(arena, hub, "tls-a").connected {
+      linked = true
+      break
+    }
+    time.sleep(10 * time.Millisecond)
+  }
+  testing.expect(linked, "a connector trusting the gateway's CA links over TLS")
+  time.sleep(1200 * time.Millisecond)
+  testing.expect(!hub_link_status(arena, hub, "tls-b").connected, "a connector with the wrong pin never links")
+  connector_agent_stop(&ra.agent)
+  connector_agent_stop(&rb.agent)
+  if tha != nil { _ = posix.join(tha) catch {} }
+  if thb != nil { _ = posix.join(thb) catch {} }
+  stop_connector_hub(hub)
+}

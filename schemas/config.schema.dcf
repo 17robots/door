@@ -17,6 +17,14 @@ type DoorTarget = {
   /// Roles permitted to connect to this target (e.g. ["dba", "admin"]).
   /// Omitted: admin-only. An explicit empty list denies everyone.
   allowed_roles?: [string min 1] | string min 1
+  /// Reach this target through outbound connectors (names declared under `connectors`)
+  /// instead of dialing it from the gateway. Several names give failover. Needs host:port.
+  via?: [string min 1] | string min 1
+}
+
+type DoorConnector = {
+  /// Optional description shown by `door connector list` and the Web Console.
+  description?: string
 }
 
 type DoorRole = {
@@ -30,6 +38,10 @@ name: string = "door-gateway" min 1 max 128
 
 /// Zero-trust private backend targets keyed by target name (quote hyphenated names like `"nas-1"`).
 targets?: map { DoorTarget }
+
+/// Outbound connectors keyed by name. Each gets a token with `door connector create <name>`
+/// and runs `door connector run` inside a private network; targets use them with `via`.
+connectors?: map { DoorConnector }
 
 /// Optional RBAC role-to-subject bindings.
 roles?: map { DoorRole }

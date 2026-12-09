@@ -47,6 +47,23 @@ pub struct TargetRecord {
   updated_at: i64,
   // "config" when declared in door.dcf, "api" otherwise.
   source: str,
+  // Comma-separated connector names that carry this target's sessions ("" = the gateway
+  // dials the address itself).
+  via: str,
+}
+
+pub struct ConnectorRecord {
+  name: str,
+  description: str,
+  // "config" when declared in door.dcf `connectors {}`, "api" when created by the API.
+  source: str,
+  token_hash: str,
+  revoked: bool,
+  created_at: i64,
+  token_issued_at: i64,
+  last_seen: i64,
+  version: str,
+  remote_addr: str,
 }
 
 pub struct SessionRecord {
@@ -64,6 +81,8 @@ pub struct SessionRecord {
   expires_at: i64,
   created_at: i64,
   ended_at: i64,
+  // Connector that carried the session ("" for a direct dial).
+  connector: str,
 }
 
 pub struct AccessRequestRecord {
@@ -189,6 +208,9 @@ pub fn migrate_door_schema(store: *const DoorStore) !io.IoErr {
   try ensure_column(store, "access_requests", "requester_cert_targets", "TEXT NOT NULL DEFAULT ''")
   try ensure_column(store, "access_requests", "via_cert", "INTEGER NOT NULL DEFAULT 0")
   try ensure_column(store, "audit_log", "hash_version", "INTEGER NOT NULL DEFAULT 1")
+  try ensure_column(store, "targets", "via", "TEXT NOT NULL DEFAULT ''")
+  try ensure_column(store, "sessions", "connector", "TEXT NOT NULL DEFAULT ''")
+  try exec_sql(store, "CREATE TABLE IF NOT EXISTS connectors (name TEXT PRIMARY KEY, description TEXT NOT NULL DEFAULT '', source TEXT NOT NULL DEFAULT 'api', token_hash TEXT NOT NULL DEFAULT '', revoked INTEGER NOT NULL DEFAULT 0, created_at INTEGER NOT NULL, token_issued_at INTEGER NOT NULL DEFAULT 0, last_seen INTEGER NOT NULL DEFAULT 0, version TEXT NOT NULL DEFAULT '', remote_addr TEXT NOT NULL DEFAULT '')")
   try exec_sql(store, "CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT NOT NULL)")
   // Dial-cert callers are identified as `dial:<subject>` so they can never collide with a
   // token subject. Requests made by a cert (and their JIT sessions) before that are renamed;
@@ -213,7 +235,7 @@ pub fn close_door_store(store: *DoorStore) {
 
 // --- Targets ---
 
-const TargetCols: str = "name, protocol, address, description, max_session_secs, require_approval, record_session, allowed_roles, updated_at, source"
+const TargetCols: str = "name, protocol, address, description, max_session_secs, require_approval, record_session, allowed_roles, updated_at, source, via"
 
 // API upsert. A new target is recorded as source "api"; updating an existing target
 // keeps its source, so a config-declared target stays owned by the config file.
@@ -227,9 +249,9 @@ pub fn upsert_config_target(store: *const DoorStore, t: *const TargetRecord) !io
 }
 
 fn upsert_target_from(store: *const DoorStore, t: *const TargetRecord, source: str, claim: bool) !io.IoErr {
-  sql: str = "INSERT INTO targets (name, protocol, address, description, max_session_secs, require_approval, record_session, allowed_roles, updated_at, source) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT(name) DO UPDATE SET protocol=excluded.protocol, address=excluded.address, description=excluded.description, max_session_secs=excluded.max_session_secs, require_approval=excluded.require_approval, record_session=excluded.record_session, allowed_roles=excluded.allowed_roles, updated_at=excluded.updated_at"
+  sql: str = "INSERT INTO targets (name, protocol, address, description, max_session_secs, require_approval, record_session, allowed_roles, updated_at, source, via) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT(name) DO UPDATE SET protocol=excluded.protocol, address=excluded.address, description=excluded.description, max_session_secs=excluded.max_session_secs, require_approval=excluded.require_approval, record_session=excluded.record_session, allowed_roles=excluded.allowed_roles, updated_at=excluded.updated_at, via=excluded.via"
   if claim {
-    sql = "INSERT INTO targets (name, protocol, address, description, max_session_secs, require_approval, record_session, allowed_roles, updated_at, source) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT(name) DO UPDATE SET protocol=excluded.protocol, address=excluded.address, description=excluded.description, max_session_secs=excluded.max_session_secs, require_approval=excluded.require_approval, record_session=excluded.record_session, allowed_roles=excluded.allowed_roles, updated_at=excluded.updated_at, source=excluded.source"
+    sql = "INSERT INTO targets (name, protocol, address, description, max_session_secs, require_approval, record_session, allowed_roles, updated_at, source, via) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT(name) DO UPDATE SET protocol=excluded.protocol, address=excluded.address, description=excluded.description, max_session_secs=excluded.max_session_secs, require_approval=excluded.require_approval, record_session=excluded.record_session, allowed_roles=excluded.allowed_roles, updated_at=excluded.updated_at, source=excluded.source, via=excluded.via"
   }
   prep := try sq.prepare(store.db, sql)
   defer sq.finalize(&prep.statement)
@@ -247,6 +269,7 @@ fn upsert_target_from(store: *const DoorStore, t: *const TargetRecord, source: s
   try sq.bind_text(&prep.statement, 8, t.allowed_roles)
   try sq.bind_i64(&prep.statement, 9, now_unix_secs())
   try sq.bind_text(&prep.statement, 10, source)
+  try sq.bind_text(&prep.statement, 11, t.via)
   _ = try sq.step(&prep.statement)
 }
 
@@ -262,6 +285,7 @@ fn read_target_row(arena: *mem.Arena, st: *const sq.Statement) TargetRecord {
     allowed_roles: sq.text(arena, st, 7),
     updated_at: sq.integer(st, 8),
     source: sq.text(arena, st, 9),
+    via: sq.text(arena, st, 10),
   }
 }
 
@@ -313,7 +337,7 @@ pub fn create_session(store: *const DoorStore, s: *const SessionRecord) !io.IoEr
   _ = try sq.step(&prep.statement)
 }
 
-const SessionCols: str = "id, subject, target_name, target_address, protocol, grant_hash, status, reason, bytes_in, bytes_out, recording, expires_at, created_at, ended_at"
+const SessionCols: str = "id, subject, target_name, target_address, protocol, grant_hash, status, reason, bytes_in, bytes_out, recording, expires_at, created_at, ended_at, connector"
 
 fn read_session_row(arena: *mem.Arena, st: *const sq.Statement) SessionRecord {
   return SessionRecord{
@@ -331,6 +355,7 @@ fn read_session_row(arena: *mem.Arena, st: *const sq.Statement) SessionRecord {
     expires_at: sq.integer(st, 11),
     created_at: sq.integer(st, 12),
     ended_at: sq.integer(st, 13),
+    connector: sq.text(arena, st, 14),
   }
 }
 
@@ -373,6 +398,15 @@ pub fn activate_session(store: *const DoorStore, id: str) bool!io.IoErr {
   try sq.bind_text(&prep.statement, 1, id)
   _ = try sq.step(&prep.statement)
   return sq.changes(store.db) == 1
+}
+
+// Records which connector carried a session.
+pub fn set_session_connector(store: *const DoorStore, id: str, connector: str) !io.IoErr {
+  prep := try sq.prepare(store.db, "UPDATE sessions SET connector = ? WHERE id = ?")
+  defer sq.finalize(&prep.statement)
+  try sq.bind_text(&prep.statement, 1, connector)
+  try sq.bind_text(&prep.statement, 2, id)
+  _ = try sq.step(&prep.statement)
 }
 
 // Sets the grant hash of an approved JIT session exactly once (requester pickup).
@@ -598,6 +632,121 @@ pub fn revoke_dev_admin_token(store: *const DoorStore) i64!io.IoErr {
   try sq.bind_text(&prep.statement, 1, sha256_hex(a, DevAdminToken))
   _ = try sq.step(&prep.statement)
   return sq.changes(store.db)
+}
+
+// --- Connectors ---
+//
+// A connector runs inside a private network and dials OUT to the gateway's connector port.
+// Its token is shown once at creation and only its SHA-256 is stored, like API tokens.
+
+const ConnectorCols: str = "name, description, source, token_hash, revoked, created_at, token_issued_at, last_seen, version, remote_addr"
+
+fn read_connector_row(arena: *mem.Arena, st: *const sq.Statement) ConnectorRecord {
+  return ConnectorRecord{
+    name: sq.text(arena, st, 0),
+    description: sq.text(arena, st, 1),
+    source: sq.text(arena, st, 2),
+    token_hash: sq.text(arena, st, 3),
+    revoked: sq.integer(st, 4) != 0,
+    created_at: sq.integer(st, 5),
+    token_issued_at: sq.integer(st, 6),
+    last_seen: sq.integer(st, 7),
+    version: sq.text(arena, st, 8),
+    remote_addr: sq.text(arena, st, 9),
+  }
+}
+
+// Whether the connector has a token that is not revoked.
+pub fn connector_token_active(c: *const ConnectorRecord) bool {
+  return c.token_hash.len > 0 && !c.revoked
+}
+
+// Declares (or re-claims) a connector from door.dcf. Its token, if any, is kept.
+pub fn upsert_config_connector(store: *const DoorStore, name: str, description: str) !io.IoErr {
+  prep := try sq.prepare(store.db, "INSERT INTO connectors (name, description, source, created_at) VALUES (?, ?, 'config', ?) ON CONFLICT(name) DO UPDATE SET description=excluded.description, source='config'")
+  defer sq.finalize(&prep.statement)
+  try sq.bind_text(&prep.statement, 1, name)
+  try sq.bind_text(&prep.statement, 2, description)
+  try sq.bind_i64(&prep.statement, 3, now_unix_secs())
+  _ = try sq.step(&prep.statement)
+}
+
+pub fn get_connector(arena: *mem.Arena, store: *const DoorStore, name: str) ConnectorRecord!io.IoErr {
+  q := try sq.prepare(store.db, strings.format(arena, "SELECT {} FROM connectors WHERE name = ?", ConnectorCols))
+  defer sq.finalize(&q.statement)
+  try sq.bind_text(&q.statement, 1, name)
+  if !(try sq.next(&q.statement)) { fail .NotFound }
+  return read_connector_row(arena, &q.statement)
+}
+
+pub fn list_connectors(arena: *mem.Arena, store: *const DoorStore) []ConnectorRecord!io.IoErr {
+  q := try sq.prepare(store.db, strings.format(arena, "SELECT {} FROM connectors ORDER BY name", ConnectorCols))
+  defer sq.finalize(&q.statement)
+  rows := array.make<ConnectorRecord>(arena)
+  for try sq.next(&q.statement) {
+    array.push(&rows, read_connector_row(arena, &q.statement))
+  }
+  return rows.items
+}
+
+pub fn delete_connector(store: *const DoorStore, name: str) bool!io.IoErr {
+  prep := try sq.prepare(store.db, "DELETE FROM connectors WHERE name = ?")
+  defer sq.finalize(&prep.statement)
+  try sq.bind_text(&prep.statement, 1, name)
+  _ = try sq.step(&prep.statement)
+  return sq.changes(store.db) > 0
+}
+
+// Stores the hash of a freshly minted connector token. A connector that does not exist yet is
+// created (source "api"). Refused (false, nothing changed) while the connector still has an
+// active token: revoke it first, so a token is never replaced silently.
+pub fn issue_connector_token(arena: *mem.Arena, store: *const DoorStore, name: str, raw_token: str) bool!io.IoErr {
+  if name.len == 0 || raw_token.len == 0 { fail .InvalidInput }
+  now := now_unix_secs()
+  ins := try sq.prepare(store.db, "INSERT INTO connectors (name, source, created_at) VALUES (?, 'api', ?) ON CONFLICT(name) DO NOTHING")
+  defer sq.finalize(&ins.statement)
+  try sq.bind_text(&ins.statement, 1, name)
+  try sq.bind_i64(&ins.statement, 2, now)
+  _ = try sq.step(&ins.statement)
+  prep := try sq.prepare(store.db, "UPDATE connectors SET token_hash = ?, revoked = 0, token_issued_at = ? WHERE name = ? AND (token_hash = '' OR revoked = 1)")
+  defer sq.finalize(&prep.statement)
+  try sq.bind_text(&prep.statement, 1, sha256_hex(arena, raw_token))
+  try sq.bind_i64(&prep.statement, 2, now)
+  try sq.bind_text(&prep.statement, 3, name)
+  _ = try sq.step(&prep.statement)
+  return sq.changes(store.db) == 1
+}
+
+// Revokes the connector's token; returns whether the connector exists.
+pub fn revoke_connector(store: *const DoorStore, name: str) bool!io.IoErr {
+  prep := try sq.prepare(store.db, "UPDATE connectors SET revoked = 1 WHERE name = ?")
+  defer sq.finalize(&prep.statement)
+  try sq.bind_text(&prep.statement, 1, name)
+  _ = try sq.step(&prep.statement)
+  return sq.changes(store.db) > 0
+}
+
+// The connector holding this (unrevoked) token.
+pub fn lookup_connector_by_token(arena: *mem.Arena, store: *const DoorStore, raw_token: str) ConnectorRecord!io.IoErr {
+  if raw_token.len == 0 { fail .PermissionDenied }
+  q := try sq.prepare(store.db, strings.format(arena, "SELECT {} FROM connectors WHERE token_hash = ? AND token_hash != '' AND revoked = 0", ConnectorCols))
+  defer sq.finalize(&q.statement)
+  try sq.bind_text(&q.statement, 1, sha256_hex(arena, raw_token))
+  if !(try sq.next(&q.statement)) { fail .PermissionDenied }
+  return read_connector_row(arena, &q.statement)
+}
+
+// Records a connector's liveness and what it reported about itself.
+pub fn touch_connector(store: *const DoorStore, name: str, last_seen: i64, version: str, remote_addr: str) !io.IoErr {
+  prep := try sq.prepare(store.db, "UPDATE connectors SET last_seen = ?, version = CASE WHEN ? != '' THEN ? ELSE version END, remote_addr = CASE WHEN ? != '' THEN ? ELSE remote_addr END WHERE name = ?")
+  defer sq.finalize(&prep.statement)
+  try sq.bind_i64(&prep.statement, 1, last_seen)
+  try sq.bind_text(&prep.statement, 2, version)
+  try sq.bind_text(&prep.statement, 3, version)
+  try sq.bind_text(&prep.statement, 4, remote_addr)
+  try sq.bind_text(&prep.statement, 5, remote_addr)
+  try sq.bind_text(&prep.statement, 6, name)
+  _ = try sq.step(&prep.statement)
 }
 
 // --- Tamper-Evident SHA-256 Audit Chain ---

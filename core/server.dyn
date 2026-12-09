@@ -13,6 +13,7 @@ use "std/net/http/evented"
 use "std/net/socket"
 use "std/sync"
 use "std/thread/posix"
+use "std/crypto/random"
 
 pub struct DoorServerConfig {
   bind_addr: str,
@@ -22,6 +23,12 @@ pub struct DoorServerConfig {
   dial_ca_pubkey: str,
   // `roles { ... subjects }` from door.dcf; grants roles to dial-cert subjects.
   roles: []RoleSpec,
+  // PEM certificate chain and key: TLS on the API, tunnel and connector ports.
+  tls_cert: str,
+  tls_key: str,
+  // Connector port (0 disables connectors).
+  connector_port: u16,
+  connector_heartbeat_secs: i64,
 }
 
 // Identity prefix for callers authenticated by a dial certificate. Every ownership check and
@@ -42,6 +49,9 @@ struct DoorAuthSubject {
 struct DoorServerState {
   store: *DoorStore,
   tunnel: *TunnelServer,
+  hub: *ConnectorHub,
+  tls_on: bool,
+  connector_port: u16,
   tunnel_port: u16,
   enable_ui: bool,
   dial_ca_pubkey: str,
@@ -49,7 +59,7 @@ struct DoorServerState {
   lock: sync.Mutex,
 }
 
-door_routes: [22]http.Route<DoorServerState> = [
+door_routes: [25]http.Route<DoorServerState> = [
   http.get("/ui", d_web_ui),
   http.get("/ui/", d_web_ui),
   http.get("/v1/health", d_health),
@@ -72,6 +82,9 @@ door_routes: [22]http.Route<DoorServerState> = [
   http.get("/v1/audit/verify", d_audit_verify),
   http.post("/v1/audit/reanchor", d_audit_reanchor),
   http.get("/v1/whoami", d_whoami),
+  http.get("/v1/connectors", d_connectors_list),
+  http.post("/v1/connectors", d_connector_create),
+  http.post("/v1/connectors/:name/revoke", d_connector_revoke),
 ]
 
 fn send_json(res: *http.Response, status: u16, body: []const u8) !io.IoErr {
@@ -271,7 +284,9 @@ fn d_health(res: *http.Response, _req: *const http.Request, st: *DoorServerState
   defer mem.arena_release(arena)
   has_ca: str = "false"
   if st.dial_ca_pubkey.len > 0 { has_ca = "true" }
-  try send_json(res, 200, strings.format(arena, "{{\"status\":\"ok\",\"tunnel_port\":{},\"dial_ca_configured\":{}}}", st.tunnel_port, has_ca))
+  tls_s: str = "false"
+  if st.tls_on { tls_s = "true" }
+  try send_json(res, 200, strings.format(arena, "{{\"status\":\"ok\",\"tunnel_port\":{},\"connector_port\":{},\"tls\":{},\"dial_ca_configured\":{}}}", st.tunnel_port, st.connector_port, tls_s, has_ca))
 }
 
 fn d_whoami(res: *http.Response, req: *const http.Request, st: *DoorServerState) !io.IoErr {
@@ -329,7 +344,7 @@ fn d_targets_list(res: *http.Response, req: *const http.Request, st: *DoorServer
       &b,
       strings.format(
       arena,
-      "{{\"name\":{},\"protocol\":{},\"address\":{},\"description\":{},\"max_session_secs\":{},\"require_approval\":{},\"record_session\":{},\"allowed_roles\":{},\"source\":{}}}",
+      "{{\"name\":{},\"protocol\":{},\"address\":{},\"description\":{},\"max_session_secs\":{},\"require_approval\":{},\"record_session\":{},\"allowed_roles\":{},\"source\":{},\"via\":{}}}",
       json.write_string(arena, t.name),
       json.write_string(arena, t.protocol),
       json.write_string(arena, t.address),
@@ -339,6 +354,7 @@ fn d_targets_list(res: *http.Response, req: *const http.Request, st: *DoorServer
       rs,
       json.write_string(arena, t.allowed_roles),
       json.write_string(arena, t.source),
+      json.write_string(arena, t.via),
     ),
     )
   }
@@ -366,6 +382,7 @@ fn d_targets_upsert(res: *http.Response, req: *const http.Request, st: *DoorServ
     require_approval: bc_bool(&c, parsed, "require_approval", false),
     record_session: bc_bool(&c, parsed, "record_session", true),
     allowed_roles: bc_roles(&c, parsed, "allowed_roles", "admin"),
+    via: bc_roles(&c, parsed, "via", ""),
   }
   if c.error.len > 0 {
     try send_json(res, 400, json_err(arena, c.error))
@@ -374,6 +391,27 @@ fn d_targets_upsert(res: *http.Response, req: *const http.Request, st: *DoorServ
   if rec.name.len == 0 || rec.address.len == 0 {
     try send_json(res, 400, json_err(arena, "missing target name or address"))
     return
+  }
+  if rec.via.len > 0 && !valid_dial_address(rec.address) {
+    try send_json(res, 400, json_err(arena, "a target with 'via' needs an address of the form host:port"))
+    return
+  }
+  if rec.via.len > 0 {
+    sync.lock(&st.lock)
+    missing: str = ""
+    for v in split_via(arena, rec.via) {
+      empty_c := ConnectorRecord{}
+      cr := get_connector(arena, st.store, v) catch empty_c
+      if cr.name.len == 0 {
+        missing = v
+        break
+      }
+    }
+    sync.unlock(&st.lock)
+    if missing.len > 0 {
+      try send_json(res, 400, json_err(arena, strings.format(arena, "via connector '{}' does not exist (create it with `door connector create {}`)", missing, missing)))
+      return
+    }
   }
   if rec.max_session_secs < 1 || rec.max_session_secs > MaxSessionSecs {
     try send_json(res, 400, json_err(arena, strings.format(arena, "max_session_secs must be between 1 and {}", MaxSessionSecs)))
@@ -561,7 +599,7 @@ fn d_sessions_list(res: *http.Response, req: *const http.Request, st: *DoorServe
       &b,
       strings.format(
       arena,
-      "{{\"id\":{},\"subject\":{},\"target_name\":{},\"protocol\":{},\"status\":{},\"bytes_in\":{},\"bytes_out\":{},\"created_at\":{},\"expires_at\":{},\"ended_at\":{}}}",
+      "{{\"id\":{},\"subject\":{},\"target_name\":{},\"protocol\":{},\"status\":{},\"bytes_in\":{},\"bytes_out\":{},\"created_at\":{},\"expires_at\":{},\"ended_at\":{},\"connector\":{}}}",
       json.write_string(arena, s.id),
       json.write_string(arena, s.subject),
       json.write_string(arena, s.target_name),
@@ -572,6 +610,7 @@ fn d_sessions_list(res: *http.Response, req: *const http.Request, st: *DoorServe
       s.created_at,
       s.expires_at,
       s.ended_at,
+      json.write_string(arena, s.connector),
     ),
     )
   }
@@ -1009,6 +1048,155 @@ fn d_audit_reanchor(res: *http.Response, req: *const http.Request, st: *DoorServ
   try send_json(res, 200, strings.format(arena, "{{\"reanchored\":true,\"previous\":{},\"last_id\":{},\"count\":{},\"head_hash\":{}}}", json.write_string(arena, r.previous), r.last_id, r.count, json.write_string(arena, r.head_hash)))
 }
 
+// --- Connectors ---
+
+fn connector_json(arena: *mem.Arena, st: *DoorServerState, c: *const ConnectorRecord) str {
+  live := hub_link_status(arena, st.hub, c.name)
+  last_seen := c.last_seen
+  if live.connected && live.last_seen > last_seen { last_seen = live.last_seen }
+  version := c.version
+  remote := c.remote_addr
+  if live.connected {
+    version = live.version
+    remote = live.remote
+  }
+  status: str = "disconnected"
+  if c.revoked {
+    status = "revoked"
+  } else if c.token_hash.len == 0 {
+    status = "no token"
+  } else if live.connected {
+    status = "connected"
+  }
+  b2s := "false"
+  if live.connected { b2s = "true" }
+  ht := "false"
+  if connector_token_active(c) { ht = "true" }
+  rv := "false"
+  if c.revoked { rv = "true" }
+  return strings.format(
+    arena,
+    "{{\"name\":{},\"description\":{},\"source\":{},\"status\":{},\"connected\":{},\"has_token\":{},\"revoked\":{},\"created_at\":{},\"token_issued_at\":{},\"connected_at\":{},\"last_seen\":{},\"version\":{},\"remote_addr\":{}}}",
+    json.write_string(arena, c.name),
+    json.write_string(arena, c.description),
+    json.write_string(arena, c.source),
+    json.write_string(arena, status),
+    b2s,
+    ht,
+    rv,
+    c.created_at,
+    c.token_issued_at,
+    live.connected_at,
+    last_seen,
+    json.write_string(arena, version),
+    json.write_string(arena, remote),
+  )
+}
+
+fn d_connectors_list(res: *http.Response, req: *const http.Request, st: *DoorServerState) !io.IoErr {
+  arena := mem.arena_alloc(0)
+  defer mem.arena_release(arena)
+  sub := door_authenticate(arena, req, st)
+  if !sub.ok || !subject_is_admin(&sub) {
+    try send_json(res, 403, json_err(arena, "admin role required"))
+    return
+  }
+  sync.lock(&st.lock)
+  cons := list_connectors(arena, st.store) catch []
+  sync.unlock(&st.lock)
+  b := strings.Builder{}
+  strings.append(arena, &b, "{\"connectors\":[")
+  for i in 0..cons.len {
+    if i > 0 { strings.append(arena, &b, ",") }
+    strings.append(arena, &b, connector_json(arena, st, &cons[i]))
+  }
+  strings.append(arena, &b, "]}")
+  try send_json(res, 200, strings.bytes(&b))
+}
+
+// A fresh connector token: "dcn_" + 32 random bytes as hex. Fails rather than ever
+// minting a token from an unavailable random source.
+pub fn mint_connector_token(arena: *mem.Arena) str!io.IoErr {
+  raw: [32]u8
+  random.fill(raw[..]) catch { fail .Unsupported }
+  return strings.format(arena, "dcn_{}", hex_encode(arena, raw[..]))
+}
+
+// POST /v1/connectors {"name": "...", "description": "..."} — creates the connector (if it is
+// not declared in door.dcf) and returns its token ONCE. Refused while it has an active token.
+fn d_connector_create(res: *http.Response, req: *const http.Request, st: *DoorServerState) !io.IoErr {
+  arena := mem.arena_alloc(0)
+  defer mem.arena_release(arena)
+  sub := door_authenticate(arena, req, st)
+  if !sub.ok || !subject_is_admin(&sub) {
+    try send_json(res, 403, json_err(arena, "admin role required"))
+    return
+  }
+  parsed := try parse_object_body(arena, res, req)
+  if parsed == nil { return }
+  c := BodyCheck{ arena: arena }
+  name := bc_str(&c, parsed, "name", "")
+  if c.error.len > 0 {
+    try send_json(res, 400, json_err(arena, c.error))
+    return
+  }
+  if !valid_connector_name(name) {
+    try send_json(res, 400, json_err(arena, ConnectorNameRule))
+    return
+  }
+  tok := mint_connector_token(arena) catch {
+    try send_json(res, 500, json_err(arena, "no secure random source available"))
+    return
+  }
+  sync.lock(&st.lock)
+  failed := false
+  issued := issue_connector_token(arena, st.store, name, tok) catch err {
+    failed = true
+    break false
+  }
+  if issued {
+    record_door_audit(st.store, sub.subject, "connector_create", name, "ok", "token issued") catch {}
+  }
+  sync.unlock(&st.lock)
+  if failed {
+    try send_json(res, 500, json_err(arena, "failed to store connector"))
+    return
+  }
+  if !issued {
+    try send_json(res, 409, json_err(arena, strings.format(arena, "connector '{}' already has an active token; revoke it first (door connector revoke {})", name, name)))
+    return
+  }
+  try send_json(res, 200, strings.format(arena, "{{\"name\":{},\"token\":{},\"note\":\"shown once; give it to the connector via DOOR_CONNECTOR_TOKEN or a 0600 --token-file\"}}", json.write_string(arena, name), json.write_string(arena, tok)))
+}
+
+// POST /v1/connectors/:name/revoke — the token stops working, the live link is dropped and
+// every tunnel the connector carries is cut.
+fn d_connector_revoke(res: *http.Response, req: *const http.Request, st: *DoorServerState) !io.IoErr {
+  arena := mem.arena_alloc(0)
+  defer mem.arena_release(arena)
+  sub := door_authenticate(arena, req, st)
+  if !sub.ok || !subject_is_admin(&sub) {
+    try send_json(res, 403, json_err(arena, "admin role required"))
+    return
+  }
+  name := http.param(req, "name") catch ""
+  sync.lock(&st.lock)
+  found := revoke_connector(st.store, name) catch false
+  if found {
+    record_door_audit(st.store, sub.subject, "connector_revoke", name, "ok", "revoked") catch {}
+  }
+  sync.unlock(&st.lock)
+  if !found {
+    try send_json(res, 404, json_err(arena, strings.format(arena, "connector '{}' not found", name)))
+    return
+  }
+  dropped := hub_drop_connector(st.hub, name)
+  cut := tunnel_kill_connector(st.tunnel, name)
+  ds: str = "false"
+  if dropped { ds = "true" }
+  try send_json(res, 200, strings.format(arena, "{{\"revoked\":true,\"name\":{},\"link_dropped\":{},\"tunnels_cut\":{}}}", json.write_string(arena, name), ds, cut))
+}
+
 fn d_fallback(res: *http.Response, _req: *const http.Request, _st: *DoorServerState) !io.IoErr {
   try send_json(res, 404, "{\"error\":\"not found\"}")
 }
@@ -1017,18 +1205,60 @@ fn door_dispatch(res: *http.Response, req: *const http.Request, table: *http.Rou
   try http.dispatch(table, res, req)
 }
 
+fn is_loopback_bind(bind: str) bool {
+  return bytes.equal(bind, "127.0.0.1") || bytes.equal(bind, "localhost") || bytes.starts_with(bind, "127.")
+}
+
 pub fn serve_door(store: *DoorStore, cfg: *const DoorServerConfig) !io.IoErr {
   t_arena := mem.arena_alloc(0)
   defer mem.arena_release(t_arena)
   st := DoorServerState{
     store: store,
     tunnel_port: cfg.tunnel_port,
+    connector_port: cfg.connector_port,
     enable_ui: cfg.enable_ui,
     dial_ca_pubkey: cfg.dial_ca_pubkey,
     roles: cfg.roles,
     lock: sync.mutex(),
   }
-  ts := try start_tunnel_server(t_arena, store, &st.lock, cfg.bind_addr, cfg.tunnel_port)
+
+  // TLS on all three ports, or none.
+  tls_ctx: rawptr = nil
+  if cfg.tls_cert.len > 0 || cfg.tls_key.len > 0 {
+    if cfg.tls_cert.len == 0 || cfg.tls_key.len == 0 {
+      console.eprintln("error: --tls-cert and --tls-key must be given together")
+      fail .InvalidInput
+    }
+    if !tls_server_supported() {
+      console.eprintln("error: TLS server termination requires a Linux build of door (std/net/tls)")
+      fail .Unsupported
+    }
+    tls_ctx = tls_server_ctx_load(t_arena, cfg.tls_cert, cfg.tls_key) catch {
+      console.eprintln("error: cannot load --tls-cert '{}' / --tls-key '{}' (PEM certificate chain and matching private key)", cfg.tls_cert, cfg.tls_key)
+      fail .InvalidInput
+    }
+    st.tls_on = true
+  }
+  defer {
+    if tls_ctx != nil { tls_server_ctx_release(&tls_ctx) }
+  }
+  if !st.tls_on && !is_loopback_bind(cfg.bind_addr) {
+    console.eprintln("")
+    console.eprintln("WARNING: door is serving the API, tunnel and connector ports WITHOUT TLS on {}.", cfg.bind_addr)
+    console.eprintln("WARNING: tokens, grants and session bytes cross the network in clear text.")
+    console.eprintln("WARNING: pass --tls-cert and --tls-key for anything reachable beyond this host.")
+    console.eprintln("")
+  }
+
+  if cfg.connector_port > 0 {
+    hub := start_connector_hub(store, &st.lock, cfg.bind_addr, cfg.connector_port, tls_ctx, cfg.connector_heartbeat_secs) catch {
+      console.eprintln("error: cannot listen on connector port {}", cfg.connector_port)
+      fail .InvalidInput
+    }
+    st.hub = hub
+  }
+  defer stop_connector_hub(st.hub)
+  ts := try start_tunnel_server_with(t_arena, store, &st.lock, cfg.bind_addr, cfg.tunnel_port, tls_ctx, st.hub)
   defer stop_tunnel_server(ts)
   st.tunnel = ts
 
@@ -1045,12 +1275,27 @@ pub fn serve_door(store: *DoorStore, cfg: *const DoorServerConfig) !io.IoErr {
   ecfg.upload_size = 2 * mem.MiB
   ecfg.upload_count = 8
 
+  api_tls := ApiTls{}
+  scheme: str = "http"
+  if st.tls_on {
+    api_tls_attach(t_arena, &ecfg, &api_tls, cfg.tls_cert, cfg.tls_key) catch {
+      console.eprintln("error: cannot serve the API over TLS")
+      fail .InvalidInput
+    }
+    scheme = "https"
+  }
+  defer api_tls_release(&api_tls)
+
   addr := socket.ipv4(127, 0, 0, 1, cfg.port)
   if bytes.equal(cfg.bind_addr, "0.0.0.0") { addr = socket.ipv4(0, 0, 0, 0, cfg.port) }
   workers: [4]evented.Worker
   srv_arena := mem.arena_alloc(evented.storage_size(ecfg, workers.len) + 4 * mem.MiB)
   defer mem.arena_release(srv_arena)
-  console.println("door gateway listening on http://{}:{} (tunnel=:{}, ui={})", cfg.bind_addr, cfg.port, cfg.tunnel_port, cfg.enable_ui)
+  console.println("door gateway listening on {}://{}:{} (tunnel=:{}, connectors=:{}, tls={}, ui={})", scheme, cfg.bind_addr, cfg.port, cfg.tunnel_port, cfg.connector_port, st.tls_on, cfg.enable_ui)
+  if st.tls_on {
+    pin := tls_server_ctx_pin(t_arena, tls_ctx)
+    if pin.len > 0 { console.println("door: TLS certificate public-key pin (for --pin / DOOR_PIN): {}", pin) }
+  }
   if router.failed { fail router.failure }
   try evented.serve(srv_arena, workers[..], addr, ecfg, door_dispatch, &router)
 }

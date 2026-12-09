@@ -1,20 +1,24 @@
 // Zero-Trust Audited Full-Duplex TCP Tunnel Data Plane & Local Client Proxy for door.
 //
-// Wire handshake:
+// Wire handshake (inside TLS when the gateway has --tls-cert):
 //   Client -> Gateway:  "DOOR-V1 <session_id> <grant_token>\n"
 //   Gateway -> Client:  "OK\n"  (or "ERR <reason>\n")
 //   Followed by raw full-duplex TCP stream (SSH, PostgreSQL, Redis, HTTP, RDP, etc.)
 //   with live kill-switch revocation, byte metering, and bounded transcript recording.
+//
+// The upstream is either a direct dial of the target address, or (for a target with `via`)
+// a data connection from a connector inside the target's network (see connector.dyn). Both
+// are registered with the kill switch and deadline reaper the same way.
 
 use "core/sync/atomic"
 use "core/bytes"
 use "core/io"
 use "core/parse"
-use "heap/container/array"
 use "heap/mem"
 use "heap/strings"
 use "std/console"
 use "std/net"
+use "std/net/dns"
 use "std/net/socket"
 use "std/sync"
 use "std/thread/posix"
@@ -34,6 +38,9 @@ pub struct ActiveTunnelSlot {
   // Unix seconds at which the reaper shuts the tunnel (the session's expires_at).
   deadline: i64,
   expired: bool,
+  // Connector carrying the tunnel ("" for a direct dial); revoking it cuts the tunnel.
+  connector: [64]u8,
+  connector_len: usize,
 }
 
 pub struct TunnelServer {
@@ -54,8 +61,15 @@ pub struct TunnelServer {
   // waits on this mutex before consuming the grant, so tests can land a terminate exactly
   // inside the register -> activate window.
   test_gate: *sync.Mutex,
+  // TLS server context for the tunnel port (nil: plain TCP).
+  tls_ctx: rawptr,
+  // Connector links for `via` targets (nil: connectors disabled).
+  hub: *ConnectorHub,
   slots: [1024]ActiveTunnelSlot,
 }
+
+// Bound on reading the client's handshake line, so an idle connection cannot hold a thread.
+const TunnelHandshakeTimeout: i64 = 30 * time.Second
 
 fn parse_host_port(addr: str) struct_hp {
   col := addr.len
@@ -86,6 +100,27 @@ fn connect_host_port_v4(arena: *mem.Arena, addr: str) net.Connection!io.IoErr {
   return try net.connect_tcp_ipv4(&sa)
 }
 
+// Dials "host:port", resolving host names (system hosts file and DNS, IPv4).
+pub fn dial_host_port(arena: *mem.Arena, addr: str) net.Connection!io.IoErr {
+  hp := parse_host_port(addr)
+  if hp.port == 0 || hp.host.len == 0 { fail .InvalidInput }
+  ips := try dns.lookup_ipv4(arena, hp.host, 5 * time.Second)
+  last: io.IoErr = .NotFound
+  for ip in ips {
+    sa := socket.ipv4(ip.a, ip.b, ip.c, ip.d, hp.port)
+    c := net.connect_tcp_ipv4(&sa) catch err {
+      last = err
+      continue
+    }
+    return c
+  }
+  fail last
+}
+
+pub fn host_of(addr: str) str {
+  return parse_host_port(addr).host
+}
+
 fn read_line_conn(conn: *net.Connection, buf: []u8) usize {
   n: usize = 0
   one: [1]u8
@@ -113,8 +148,8 @@ fn sanitize_transcript_append(dst: []u8, dst_len: *usize, chunk: []const u8) {
 
 struct TunnelPipe {
   lock: sync.Mutex,
-  src: net.Connection,
-  dst: net.Connection,
+  src: *DoorStream,
+  dst: *DoorStream,
   bytes_moved: i64,
   record: bool,
   rec_buf: []u8,
@@ -126,15 +161,15 @@ fn tunnel_pipe_loop(p: *TunnelPipe) isize {
   sync.unlock(&p.lock)
   buf: [8192]u8
   for {
-    n := net.connection_read(&p.src, buf[..]) catch { break }
+    n := stream_read(p.src, buf[..]) catch { break }
     if n == 0 { break }
-    net.connection_write(&p.dst, buf[..n]) catch { break }
+    stream_write_all(p.dst, buf[..n]) catch { break }
     p.bytes_moved += #cast(i64, n)
     if p.record && p.rec_len < p.rec_buf.len {
       sanitize_transcript_append(p.rec_buf, &p.rec_len, buf[..n])
     }
   }
-  _ = socket.shutdown(p.dst.descriptor, socket.ShutdownWrite) catch {}
+  stream_close_write(p.dst)
   sync.lock(&p.lock)
   sync.unlock(&p.lock)
   return 0
@@ -148,7 +183,7 @@ struct TunnelConnCtx {
 }
 
 // Claims a slot for a live tunnel; -1 when the gateway is at capacity.
-fn tunnel_register_active(ts: *TunnelServer, sid: str, cfd: socket.Descriptor, ufd: socket.Descriptor, deadline: i64) isize {
+fn tunnel_register_active(ts: *TunnelServer, sid: str, cfd: socket.Descriptor, ufd: socket.Descriptor, deadline: i64, connector: str) isize {
   sync.lock(&ts.slots_lock)
   defer sync.unlock(&ts.slots_lock)
   cap := ts.max_tunnels
@@ -163,6 +198,10 @@ fn tunnel_register_active(ts: *TunnelServer, sid: str, cfd: socket.Descriptor, u
       ts.slots[i].upstream_fd = ufd
       ts.slots[i].deadline = deadline
       ts.slots[i].expired = false
+      n := connector.len
+      if n > 64 { n = 64 }
+      for k in 0..n { ts.slots[i].connector[k] = connector[k] }
+      ts.slots[i].connector_len = n
       return #cast(isize, i)
     }
   }
@@ -222,33 +261,56 @@ pub fn tunnel_kill_session(ts: *TunnelServer, sid: str) bool {
   return killed
 }
 
+// Cuts every live tunnel carried by `connector` (connector revoked). Returns how many.
+pub fn tunnel_kill_connector(ts: *TunnelServer, connector: str) usize {
+  if ts == nil || connector.len == 0 { return 0 }
+  n: usize = 0
+  sync.lock(&ts.slots_lock)
+  for i in 0..ts.slots.len {
+    if !ts.slots[i].in_use { continue }
+    if bytes.equal(ts.slots[i].connector[..ts.slots[i].connector_len], connector) {
+      socket.shutdown(ts.slots[i].client_fd, socket.ShutdownBoth) catch {}
+      socket.shutdown(ts.slots[i].upstream_fd, socket.ShutdownBoth) catch {}
+      n += 1
+    }
+  }
+  sync.unlock(&ts.slots_lock)
+  return n
+}
+
 fn tunnel_handle_conn(ctx: *TunnelConnCtx) isize {
   sync.lock(&ctx.ready_lock)
   sync.unlock(&ctx.ready_lock)
   arena := ctx.arena
   ts := ctx.ts
-  client := ctx.client
+  cs := DoorStream{}
+  stream_init_plain(&cs, ctx.client)
+  client := &cs
   mem.arena_transfer(arena)
   defer {
-    net.connection_close(&client)
-    sync.lock(&ts.slots_lock)
-    mem.arena_release(arena)
-    sync.unlock(&ts.slots_lock)
+    stream_close(client)
+    thread_arena_release(arena)
     _ = atomic.fetch_sub_u32(&ts.active_conns, 1, atomic.SeqCst)
+  }
+
+  // 0. TLS (when the gateway has a certificate).
+  if ts.tls_ctx != nil {
+    terr := tls_stream_accept(arena, client, ts.tls_ctx, TunnelHandshakeTimeout)
+    if terr.len > 0 { return 0 }
   }
 
   // 1. Read handshake line: "DOOR-V1 <session_id> <grant_token>\n"
   line_buf: [512]u8
-  n := read_line_conn(&client, line_buf[..])
-  line := trim_ascii(line_buf[..n])
-  if !bytes.starts_with(line, "DOOR-V1 ") {
-    _ = net.connection_write(&client, "ERR invalid handshake\n") catch {}
+  lr := stream_read_line(client, line_buf[..], TunnelHandshakeTimeout)
+  line := trim_ascii(lr.line)
+  if !lr.ok || !bytes.starts_with(line, "DOOR-V1 ") {
+    stream_write_all(client, "ERR invalid handshake\n") catch {}
     return 0
   }
   rest := trim_ascii(line[8..])
   sp := find_byte(rest, ' ')
   if sp == 0 || sp + 1 >= rest.len {
-    _ = net.connection_write(&client, "ERR missing session_id or grant\n") catch {}
+    stream_write_all(client, "ERR missing session_id or grant\n") catch {}
     return 0
   }
   sid := rest[..sp]
@@ -261,40 +323,73 @@ fn tunnel_handle_conn(ctx: *TunnelConnCtx) isize {
   sess := get_session(arena, ts.store, sid) catch empty_s
   if sess.id.len == 0 || sess.grant_hash.len == 0 || !bytes.equal(sess.grant_hash, ghash) {
     sync.unlock(ts.store_lock)
-    _ = net.connection_write(&client, "ERR unauthorized session grant\n") catch {}
+    stream_write_all(client, "ERR unauthorized session grant\n") catch {}
     return 0
   }
   if !bytes.equal(sess.status, "authorized") {
     sync.unlock(ts.store_lock)
-    _ = net.connection_write(&client, "ERR session already used or revoked\n") catch {}
+    stream_write_all(client, "ERR session already used or revoked\n") catch {}
     return 0
   }
   if now_unix_secs() >= sess.expires_at {
     _ = update_session_state(ts.store, sid, "expired", 0, 0, "", now_unix_secs()) catch {}
     sync.unlock(ts.store_lock)
-    _ = net.connection_write(&client, "ERR session grant expired\n") catch {}
+    stream_write_all(client, "ERR session grant expired\n") catch {}
     return 0
   }
   empty_t := TargetRecord{}
   tgt := get_target(arena, ts.store, sess.target_name) catch empty_t
-  record_on := tgt.record_session
-  sync.unlock(ts.store_lock)
-
-  // 3. Connect to private backend target
-  upstream := connect_host_port_v4(arena, sess.target_address) catch {
-    sync.lock(ts.store_lock)
-    _ = update_session_state(ts.store, sid, "failed", 0, 0, "", now_unix_secs()) catch {}
+  if tgt.name.len == 0 {
+    // A deleted target takes its routing (and any `via`) with it: never guess a route.
+    update_session_state(ts.store, sid, "failed", 0, 0, "", now_unix_secs()) catch {}
     sync.unlock(ts.store_lock)
-    _ = net.connection_write(&client, "ERR backend target unreachable\n") catch {}
+    stream_write_all(client, "ERR target no longer exists\n") catch {}
     return 0
   }
-  defer net.connection_close(&upstream)
+  record_on := tgt.record_session
+  via := tgt.via
+  sync.unlock(ts.store_lock)
+
+  // 3. Open the upstream: through a connector for a `via` target, else a direct dial.
+  //    A `via` target is never dialed by the gateway itself.
+  direct := DoorStream{}
+  direct_open := false
+  up_pending: isize = -1
+  via_name: str = ""
+  upstream := &direct
+  defer {
+    if direct_open { stream_close(&direct) }
+    connector_open_done(ts.hub, up_pending)
+  }
+  if via.len > 0 {
+    cu := connector_open(ts.hub, arena, sess.subject, sess.target_name, sid, via, sess.target_address)
+    if !cu.ok {
+      sync.lock(ts.store_lock)
+      update_session_state(ts.store, sid, "failed", 0, 0, "", now_unix_secs()) catch {}
+      sync.unlock(ts.store_lock)
+      stream_write_all(client, strings.format(arena, "ERR backend target unreachable: {}\n", cu.error)) catch {}
+      return 0
+    }
+    upstream = cu.stream
+    up_pending = cu.pending
+    via_name = cu.connector
+  } else {
+    dconn := connect_host_port_v4(arena, sess.target_address) catch {
+      sync.lock(ts.store_lock)
+      update_session_state(ts.store, sid, "failed", 0, 0, "", now_unix_secs()) catch {}
+      sync.unlock(ts.store_lock)
+      stream_write_all(client, "ERR backend target unreachable\n") catch {}
+      return 0
+    }
+    stream_init_plain(&direct, dconn)
+    direct_open = true
+  }
 
   // 3b. Register with the kill switch / deadline reaper BEFORE consuming the grant.
   // Never stream an unregistered tunnel.
-  slot := tunnel_register_active(ts, sid, #cast(socket.Descriptor, client.descriptor), #cast(socket.Descriptor, upstream.descriptor), sess.expires_at)
+  slot := tunnel_register_active(ts, sid, stream_fd(client), stream_fd(upstream), sess.expires_at, via_name)
   if slot < 0 {
-    _ = net.connection_write(&client, "ERR gateway at capacity\n") catch {}
+    stream_write_all(client, "ERR gateway at capacity\n") catch {}
     return 0
   }
   defer tunnel_unregister_active(ts, slot)
@@ -309,15 +404,20 @@ fn tunnel_handle_conn(ctx: *TunnelConnCtx) isize {
   sync.lock(ts.store_lock)
   activated := activate_session(ts.store, sid) catch false
   if activated {
-    _ = record_door_audit(ts.store, sess.subject, "session_connect", sess.target_name, "ok", strings.format(arena, "sid={}", sid)) catch {}
+    detail := strings.format(arena, "sid={}", sid)
+    if via_name.len > 0 {
+      detail = strings.format(arena, "sid={} via={}", sid, via_name)
+      set_session_connector(ts.store, sid, via_name) catch {}
+    }
+    record_door_audit(ts.store, sess.subject, "session_connect", sess.target_name, "ok", detail) catch {}
   }
   sync.unlock(ts.store_lock)
   if !activated {
-    _ = net.connection_write(&client, "ERR session already used or revoked\n") catch {}
+    stream_write_all(client, "ERR session already used or revoked\n") catch {}
     return 0
   }
 
-  net.connection_write(&client, "OK\n") catch { return 0 }
+  stream_write_all(client, "OK\n") catch { return 0 }
 
   // 4. Full-duplex audited TCP streaming with bounded transcript capture
   rec_in := mem.push_bytes(arena, 8192)
@@ -330,8 +430,8 @@ fn tunnel_handle_conn(ctx: *TunnelConnCtx) isize {
   th := posix.spawn<TunnelPipe>(arena, 256 * mem.KiB, tunnel_pipe_loop, &p_in) catch no_t
   sync.unlock(&p_in.lock)
   _ = tunnel_pipe_loop(&p_out)
-  _ = socket.shutdown(client.descriptor, socket.ShutdownBoth) catch {}
-  _ = socket.shutdown(upstream.descriptor, socket.ShutdownBoth) catch {}
+  stream_shutdown(client)
+  stream_shutdown(upstream)
   if th != nil {
     _ = posix.join(th) catch {}
     sync.lock(&p_in.lock)
@@ -369,9 +469,7 @@ fn tunnel_accept_loop(ts: *TunnelServer) isize {
       net.connection_close(&client)
       break
     }
-    sync.lock(&ts.slots_lock)
-    c_arena := mem.arena_alloc(0)
-    sync.unlock(&ts.slots_lock)
+    c_arena := thread_arena_alloc()
     ctx := mem.push<TunnelConnCtx>(c_arena)
     ctx.arena = c_arena
     ctx.ts = ts
@@ -387,20 +485,32 @@ fn tunnel_accept_loop(ts: *TunnelServer) isize {
       _ = atomic.fetch_sub_u32(&ts.active_conns, 1, atomic.SeqCst)
       sync.unlock(&ctx.ready_lock)
       net.connection_close(&client)
-      sync.lock(&ts.slots_lock)
-      mem.arena_release(c_arena)
-      sync.unlock(&ts.slots_lock)
+      thread_arena_release(c_arena)
     }
   }
   return 0
 }
 
 pub fn start_tunnel_server(
+  caller_arena: *mem.Arena,
+  store: *DoorStore,
+  store_lock: *sync.Mutex,
+  bind_addr: str,
+  port: u16,
+) *TunnelServer!io.IoErr {
+  return try start_tunnel_server_with(caller_arena, store, store_lock, bind_addr, port, nil, nil)
+}
+
+// `tls_ctx`: serve the tunnel port over TLS (nil: plain). `hub`: connector links for `via`
+// targets (nil: such targets are refused).
+pub fn start_tunnel_server_with(
   _caller_arena: *mem.Arena,
   store: *DoorStore,
   store_lock: *sync.Mutex,
   bind_addr: str,
   port: u16,
+  tls_ctx: rawptr,
+  hub: *ConnectorHub,
 ) *TunnelServer!io.IoErr {
   addr := socket.ipv4(127, 0, 0, 1, port)
   if bytes.equal(bind_addr, "0.0.0.0") { addr = socket.ipv4(0, 0, 0, 0, port) }
@@ -416,6 +526,8 @@ pub fn start_tunnel_server(
   ts.slots_lock = sync.mutex()
   ts.max_tunnels = MaxTunnelSlots
   ts.test_gate = nil
+  ts.tls_ctx = tls_ctx
+  ts.hub = hub
   atomic.store_u32(&ts.running, 1, atomic.SeqCst)
   atomic.store_u32(&ts.active_conns, 0, atomic.SeqCst)
   sync.lock(&ts.slots_lock)
@@ -474,45 +586,166 @@ pub fn stop_tunnel_server(ts: *TunnelServer) {
 
 // --- Client-Side Local TCP Tunnel Forwarder (`door connect`) ---
 
+// Most local connections one `door connect` carries at once; more are closed on accept.
+pub const MaxLocalTunnels: u32 = 64
+
+// Carries the accepted `local` connection over a new gateway tunnel for one session grant,
+// until either side closes. `tls_opts` nil: plain TCP to the tunnel port; otherwise TLS,
+// verified per the options against the gateway host name in `tunnel_addr`.
+fn local_tunnel_serve(
+  arena: *mem.Arena,
+  local: *DoorStream,
+  tunnel_addr: str,
+  session_id: str,
+  grant_token: str,
+  tls_opts: *const ClientTlsOpts,
+) !io.IoErr {
+  gconn := try dial_host_port(arena, tunnel_addr)
+  gw := DoorStream{}
+  stream_init_plain(&gw, gconn)
+  defer stream_close(&gw)
+  if tls_opts != nil {
+    terr := tls_stream_connect(arena, &gw, tls_opts, host_of(tunnel_addr), 15 * time.Second)
+    if terr.len > 0 {
+      console.eprintln("door tunnel: {}", terr)
+      fail .PermissionDenied
+    }
+  }
+
+  hs := strings.format(arena, "DOOR-V1 {} {}\n", session_id, grant_token)
+  try stream_write_all(&gw, hs)
+  rbuf: [256]u8
+  lr := stream_read_line(&gw, rbuf[..], 60 * time.Second)
+  resp := trim_ascii(lr.line)
+  if !lr.ok || !bytes.equal(resp, "OK") {
+    console.eprintln("door tunnel rejected by gateway (session={}): {}", session_id, resp)
+    fail .PermissionDenied
+  }
+  splice_streams(arena, local, &gw)
+}
+
 pub fn run_local_tunnel_once(
   arena: *mem.Arena,
   local_port: u16,
   tunnel_addr: str,
   session_id: str,
   grant_token: str,
+  tls_opts: *const ClientTlsOpts,
 ) !io.IoErr {
-  laddr := socket.ipv4(127, 0, 0, 1, local_port)
-  listener := try net.listen_tcp_ipv4(&laddr, 8)
+  listener := try local_tunnel_listen(local_port)
   defer net.listener_close(&listener)
   console.println("door tunnel ready on 127.0.0.1:{} (session={}) — waiting for client connection...", local_port, session_id)
 
-  local_conn := try net.listener_accept(&listener)
-  defer net.connection_close(&local_conn)
+  lconn := try net.listener_accept(&listener)
+  local := DoorStream{}
+  stream_init_plain(&local, lconn)
+  defer stream_close(&local)
+  try local_tunnel_serve(arena, &local, tunnel_addr, session_id, grant_token, tls_opts)
+}
 
-  gw_conn := try connect_host_port_v4(arena, tunnel_addr)
-  defer net.connection_close(&gw_conn)
+pub fn local_tunnel_listen(local_port: u16) net.Listener!io.IoErr {
+  laddr := socket.ipv4(127, 0, 0, 1, local_port)
+  return try net.listen_tcp_ipv4(&laddr, 16)
+}
 
-  hs := strings.format(arena, "DOOR-V1 {} {}\n", session_id, grant_token)
-  try net.connection_write(&gw_conn, hs)
-  rbuf: [256]u8
-  rn := read_line_conn(&gw_conn, rbuf[..])
-  resp := trim_ascii(rbuf[..rn])
-  if !bytes.equal(resp, "OK") {
-    console.eprintln("door tunnel rejected by gateway: {}", resp)
-    fail .PermissionDenied
+// The tunnels one persistent `door connect` is carrying.
+pub struct LocalTunnels {
+  active: atomic.AtomicU32,
+  served: atomic.AtomicU32,
+}
+
+pub fn local_tunnels_active(lt: *LocalTunnels) u32 {
+  return atomic.load_u32(&lt.active, atomic.SeqCst)
+}
+
+pub fn local_tunnels_served(lt: *LocalTunnels) u32 {
+  return atomic.load_u32(&lt.served, atomic.SeqCst)
+}
+
+struct LocalTunnelCtx {
+  arena: *mem.Arena,
+  lt: *LocalTunnels,
+  conn: net.Connection,
+  tunnel_addr: str,
+  session_id: str,
+  grant: str,
+  tls_opts: *const ClientTlsOpts,
+  ready_lock: sync.Mutex,
+}
+
+fn local_tunnel_thread(ctx: *LocalTunnelCtx) isize {
+  sync.lock(&ctx.ready_lock)
+  sync.unlock(&ctx.ready_lock)
+  arena := ctx.arena
+  lt := ctx.lt
+  mem.arena_transfer(arena)
+  local := DoorStream{}
+  stream_init_plain(&local, ctx.conn)
+  defer {
+    stream_close(&local)
+    thread_arena_release(arena)
+    _ = atomic.fetch_sub_u32(&lt.active, 1, atomic.SeqCst)
   }
+  local_tunnel_serve(arena, &local, ctx.tunnel_addr, ctx.session_id, ctx.grant, ctx.tls_opts) catch {
+    return 0
+  }
+  _ = atomic.fetch_add_u32(&lt.served, 1, atomic.SeqCst)
+  return 0
+}
 
-  p1 := TunnelPipe{ lock: sync.mutex(), src: local_conn, dst: gw_conn }
-  p2 := TunnelPipe{ lock: sync.mutex(), src: gw_conn, dst: local_conn }
+// Takes ownership of the accepted local `conn` and carries it over its own gateway session on
+// a new thread. False (and `conn` closed) when MaxLocalTunnels are already open or no thread
+// could be started.
+pub fn local_tunnel_spawn(
+  lt: *LocalTunnels,
+  conn: net.Connection,
+  tunnel_addr: str,
+  session_id: str,
+  grant_token: str,
+  tls_opts: *const ClientTlsOpts,
+) bool {
+  c := conn
+  if atomic.fetch_add_u32(&lt.active, 1, atomic.SeqCst) >= MaxLocalTunnels {
+    _ = atomic.fetch_sub_u32(&lt.active, 1, atomic.SeqCst)
+    net.connection_close(&c)
+    return false
+  }
+  a := thread_arena_alloc()
+  ctx := mem.push<LocalTunnelCtx>(a)
+  ctx.arena = a
+  ctx.lt = lt
+  ctx.conn = c
+  ctx.tunnel_addr = strings.clone(a, tunnel_addr)
+  ctx.session_id = strings.clone(a, session_id)
+  ctx.grant = strings.clone(a, grant_token)
+  ctx.tls_opts = tls_opts
+  ctx.ready_lock = sync.mutex()
+  sync.lock(&ctx.ready_lock)
+  no_t: *posix.Thread = nil
+  t := posix.spawn<LocalTunnelCtx>(a, 256 * mem.KiB, local_tunnel_thread, ctx) catch no_t
+  sync.unlock(&ctx.ready_lock)
+  if t == nil {
+    _ = atomic.fetch_sub_u32(&lt.active, 1, atomic.SeqCst)
+    net.connection_close(&c)
+    thread_arena_release(a)
+    return false
+  }
+  return true
+}
+
+// Splices two streams until both directions end (or either is cut). Used by connectors.
+pub fn splice_streams(arena: *mem.Arena, a: *DoorStream, b: *DoorStream) {
+  p1 := TunnelPipe{ lock: sync.mutex(), src: a, dst: b }
+  p2 := TunnelPipe{ lock: sync.mutex(), src: b, dst: a }
   sync.lock(&p1.lock)
   no_t: *posix.Thread = nil
   th := posix.spawn<TunnelPipe>(arena, 256 * mem.KiB, tunnel_pipe_loop, &p1) catch no_t
   sync.unlock(&p1.lock)
   _ = tunnel_pipe_loop(&p2)
-  _ = socket.shutdown(local_conn.descriptor, socket.ShutdownBoth) catch {}
-  _ = socket.shutdown(gw_conn.descriptor, socket.ShutdownBoth) catch {}
+  stream_shutdown(a)
+  stream_shutdown(b)
   if th != nil {
-    _ = posix.join(th) catch {}
+    posix.join(th) catch {}
     sync.lock(&p1.lock)
     sync.unlock(&p1.lock)
   }

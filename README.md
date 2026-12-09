@@ -18,7 +18,9 @@ Part of the [`17robots`](https://github.com/17robots) pure-Dyn infrastructure pl
 - **Just-in-Time (JIT) Break-Glass Workflow**: Targets marked `require_approval = true` enforce peer review: `door connect` files a request and waits, a reviewer runs `door requests approve <id>`, and the requester's `door connect` collects the single-use grant and opens the tunnel.
 - **Audited Full-Duplex TCP Tunnel Proxy**: Single-use session grants (`DOOR-V1 <sid> <grant>`), byte metering, bounded transcript recording, replay rejection, `max_session_secs` deadlines enforced on live tunnels, and instant live kill-switch (`door sessions kill <id>`).
 - **Tamper-Evident SHA-256 Audit Chain**: Every access decision and tunnel lifecycle event is hash-chained and verified via `door audit --verify`, which also checks the chain against a stored head checkpoint (optionally mirrored to a file with `--audit-anchor`) so deleting the newest rows is detected.
-- **Embedded Web Console**: Zero-dependency dark-mode UI at `http://127.0.0.1:9200/` for targets, live sessions + kill-switch, transcripts, JIT approval queue, tokens, and audit chain verification.
+- **Outbound Connectors (Zero Inbound Ports)**: `door connector run` sits inside a private network and dials *out* to the gateway over TLS; targets marked `via = "vpc-a"` are reached only through it, so nothing private needs an inbound port. Per-connector allowlists (refuse by default), heartbeats with reconnect backoff, failover across several connectors, one-time hashed tokens and instant revocation. See [docs/connectors.md](docs/connectors.md).
+- **TLS Everywhere**: `--tls-cert` / `--tls-key` serve the API, the tunnel port and the connector port over TLS; clients verify against system roots, `--ca`, or a `--pin sha256:…` public-key pin. A gateway without TLS on a non-loopback address warns loudly.
+- **Embedded Web Console**: Zero-dependency dark-mode UI at `http://127.0.0.1:9200/` for targets, live sessions + kill-switch, transcripts, JIT approval queue, connectors and their status, tokens, and audit chain verification.
 
 ## Quickstart
 
@@ -35,6 +37,7 @@ door self-update            # or: door self-update --check, door self-update 1.2
 door server --dev --dial-addr http://127.0.0.1:8200
 # API + Web Console: http://127.0.0.1:9200/ui
 # Tunnel Data Plane: 127.0.0.1:9202
+# Connector links:   127.0.0.1:9203
 
 # Register a private target
 export DOOR_ADDR=http://127.0.0.1:9200
@@ -48,6 +51,16 @@ door server --config door.dcf --state door.db --dial-addr http://127.0.0.1:8200
 door connect prod-db --listen-port 15432 --cert alice-access.cert
 # Now connect your psql / ssh / redis-cli client to 127.0.0.1:15432!
 
+# Reach a private network with no inbound ports: run a connector inside it (dials out only)
+door connector create vpc-a                       # prints a one-time dcn_ token
+DOOR_CONNECTOR_TOKEN=dcn_... door connector run --gateway gw.example.com:9203 \
+  --allow 10.0.1.0/24:5432 [--ca gateway-ca.pem]  # on a host inside the private network
+door targets add priv-db 10.0.1.20:5432 --protocol postgres --via vpc-a
+
+# In production, serve TLS on every port (Linux) and let clients verify it
+door server --bind 0.0.0.0 --config door.dcf --tls-cert tls.crt --tls-key tls.key
+export DOOR_ADDR=https://gw.example.com:9200 DOOR_CA=gateway-ca.pem   # or DOOR_PIN=sha256:...
+
 # Approve a JIT break-glass request, kill an active session, or verify audit chain
 door requests approve <request_id>
 door sessions kill <session_id>
@@ -58,6 +71,10 @@ door audit --verify
 
 ```dcf
 name = "homelab-gateway"
+
+connectors {
+  "vpc-a" { description = "Runs `door connector run` inside the private VPC" }
+}
 
 targets {
   "prod-db" {
@@ -77,6 +94,12 @@ targets {
     record_session = true
     allowed_roles = ["admin", "sre"]
   }
+  "vpc-redis" {
+    protocol = "redis"
+    address = "10.20.0.30:6379"    // reached through the connector; no inbound port
+    via = ["vpc-a"]
+    allowed_roles = ["sre"]
+  }
 }
 
 roles {
@@ -85,6 +108,24 @@ roles {
 ```
 
 ## Upgrading to this release
+
+### Connectors and TLS
+
+- **A new listener on port 9203** (connector links) starts by default, on the same `--bind` address as the API. Pass `--connector-port 0` to turn it off, or another port if 9203 is taken.
+- **Linux builds of door now link OpenSSL (`libssl`, `libcrypto`; OpenSSL 3 or later)** for TLS. Install your distribution's OpenSSL runtime package (for example `libssl3t64` on Ubuntu 24.04) where you run door. macOS builds do not link OpenSSL: they verify TLS with door's built-in TLS 1.3 client, cannot serve TLS, and do not support `--pin`.
+- **TLS is opt-in on the gateway** (`--tls-cert` / `--tls-key`, or `DOOR_TLS_CERT` / `DOOR_TLS_KEY`). With TLS on, the API is `https://` on the same port and the tunnel port speaks TLS, so every client needs this release or later and must trust the certificate: system roots, `--ca` / `DOOR_CA`, or `--pin` / `DOOR_PIN`. Without TLS, a gateway bound to a non-loopback address prints a warning on every start.
+- **Tunnels to a target deleted after its session was authorized are refused** (`ERR target no longer exists`) instead of dialing the old address.
+- **The tunnel handshake line must arrive within 30 seconds** of connecting to the tunnel port.
+- **`door connect` and connectors resolve host names** (`DOOR_ADDR=https://gw.example.com:9200` works for the tunnel too).
+- **API additions**: `GET/POST /v1/connectors`, `POST /v1/connectors/:name/revoke`; targets gain `via`, sessions gain `connector`, and `/v1/health` reports `connector_port` and `tls`. The state database gains a `connectors` table and two columns, added automatically on start.
+
+### `door connect`, `--help` and IPv6 connectors
+
+- **`door connect` keeps listening** and carries each local connection over its own new session until Ctrl-C. Scripts that relied on it exiting after one connection should pass `--once`. Approval-gated (JIT) sessions still carry exactly one connection.
+- **`--help` / `-h` on any subcommand prints its usage and exits `0`**. Before, `door server --help` started a gateway and created `.door/gateway.db`.
+- **Connector allowlists take IPv6** (`--allow [2001:db8::/32]:22`), and `via` targets can have `[IPv6]:port` addresses.
+
+### Security hardening
 
 These changes close security gaps and may affect existing setups:
 
