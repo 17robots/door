@@ -42,7 +42,7 @@ jobs:
         run: ./scripts/smoke.sh ./build/door
 
       - name: Self-update against the published release
-        run: ./scripts/self_update_e2e.sh ./build/door
+        run: bash deps/kit/scripts/self_update_e2e.sh ./build/door
 
   macos:
     # Release builds for macOS are otherwise only compiled; run them for real.
@@ -81,4 +81,4 @@ jobs:
         run: ./scripts/smoke.sh ./build/door
 
       - name: Self-update against the published release
-        run: ./scripts/self_update_e2e.sh ./build/door
+        run: bash deps/kit/scripts/self_update_e2e.sh ./build/door
