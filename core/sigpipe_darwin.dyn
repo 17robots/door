@@ -1,0 +1,17 @@
+#target(kernel: darwin)
+// SIGPIPE handling on macOS. The Dyn linker cannot bind libc's signal directly on macOS,
+// so resolve it from libSystem at run time through std/dynlib.
+
+use "std/dynlib"
+
+// SIGPIPE (13 on Linux and macOS) ignored: writing to a vanished peer then fails with EPIPE.
+pub fn ignore_sigpipe() {
+  nil_h: dynlib.Handle = nil
+  h := dynlib.open("/usr/lib/libSystem.B.dylib", dynlib.Lazy) catch nil_h
+  if h == nil { return }
+  nil_p: rawptr = nil
+  sym := dynlib.symbol(h, "signal") catch nil_p
+  if sym == nil { return }
+  f := #cast(fn(i32, usize) usize, sym)
+  _ = f(13, 1) // SIGPIPE = 13, SIG_IGN = 1
+}

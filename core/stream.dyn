@@ -230,13 +230,6 @@ pub fn line_buf_read(s: *DoorStream, lb: *LineBuf, timeout_ns: i64) LineRead {
   return LineRead{}
 }
 
-extern fn c_signal "signal"(sig: i32, handler: usize) usize
-
-// SIGPIPE (13 on Linux and macOS) ignored: writing to a vanished peer then fails with EPIPE.
-pub fn ignore_sigpipe() {
-  _ = c_signal(13, 1)
-}
-
 // Arenas handed between threads (connection handlers, connector sessions) are created and
 // released under one process-wide lock. Freed blocks are reused by whichever thread asks
 // next; the lock gives that reuse a happens-before edge the race checker can see, also

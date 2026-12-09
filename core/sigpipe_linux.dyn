@@ -1,0 +1,9 @@
+#target(kernel: linux)
+// SIGPIPE handling on Linux (direct libc signal).
+
+extern fn c_signal "signal"(sig: i32, handler: usize) usize
+
+// SIGPIPE (13 on Linux and macOS) ignored: writing to a vanished peer then fails with EPIPE.
+pub fn ignore_sigpipe() {
+  _ = c_signal(13, 1) // SIGPIPE = 13, SIG_IGN = 1
+}
