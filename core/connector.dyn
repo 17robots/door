@@ -141,8 +141,8 @@ pub struct ConnectorHub {
   thread: *posix.Thread,
   // Serves connector client sessions (nil until the tunnel server runs, and while it stops).
   tunnel: *TunnelServer,
-  links: [64]ConnectorLink,
-  pending: [256]PendingOpen,
+  links: [MaxConnectorLinks]ConnectorLink,
+  pending: [MaxPendingOpens]PendingOpen,
   clients: [128]ClientGrant,
 }
 

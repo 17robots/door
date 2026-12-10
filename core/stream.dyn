@@ -53,10 +53,6 @@ pub fn stream_init_plain(s: *DoorStream, conn: net.Connection) {
   s.write_lock = sync.mutex()
 }
 
-pub fn stream_is_tls(s: *const DoorStream) bool {
-  return s.tls != nil
-}
-
 pub fn stream_fd(s: *const DoorStream) socket.Descriptor {
   return #cast(socket.Descriptor, s.conn.descriptor)
 }

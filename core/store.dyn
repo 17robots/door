@@ -486,10 +486,6 @@ pub fn get_access_request(arena: *mem.Arena, store: *const DoorStore, id: str) A
   return read_request_row(arena, &q.statement)
 }
 
-pub fn list_access_requests(arena: *mem.Arena, store: *const DoorStore) []AccessRequestRecord!io.IoErr {
-  return try list_access_requests_scoped(arena, store, "", true)
-}
-
 // Requests visible to a caller: every request when `all`, otherwise only `subject`'s own.
 pub fn list_access_requests_scoped(arena: *mem.Arena, store: *const DoorStore, subject: str, all: bool) []AccessRequestRecord!io.IoErr {
   where: str = "WHERE subject = ?"
