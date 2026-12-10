@@ -1,11 +1,9 @@
-// Regression tests for the security review fixes:
-//   JIT request state machine, tunnel capacity / terminate race / session deadline,
-//   per-subject visibility, config-sourced target sync, allow-list defaults, versioned
-//   audit hash chain with checkpoints, dev-token revocation, TTL bounds, token revocation,
-//   strict JSON field types, and dial-cert subject roles.
-// Follow-up review: stale/empty audit anchors, JIT pickup bound to the requesting credential,
-//   admin-token revocation surviving restarts, pre-0.3.0 requests, `dial:` cert identities,
-//   and a terminate landing inside the tunnel's register -> activate window.
+// Regression tests for security-sensitive behaviour: the JIT request state machine and
+// grant pickup, tunnel capacity, session deadlines and terminate races (including one inside
+// the tunnel's register -> activate window), per-subject visibility, config-sourced target
+// sync, allow-list defaults, the versioned audit hash chain with its checkpoints and anchor
+// files, dev and admin token revocation, TTL bounds, strict JSON field types, and `dial:`
+// cert identities and roles.
 
 use "core/bytes"
 use "core/crypto/ed25519"
@@ -115,7 +113,7 @@ fn read_reply(arena: *mem.Arena, c: *net.Connection) str {
 }
 
 fn wait_status(arena: *mem.Arena, store: *DoorStore, slock: *sync.Mutex, sid: str, want: str) bool {
-  for _ in 0..300 {
+  for _ in 0..1000 {
     sync.lock(slock)
     empty_2 := SessionRecord{}
     s := get_session(arena, store, sid) catch empty_2
@@ -157,7 +155,6 @@ fn test_tunnel_capacity_terminate_and_deadline() {
   add_session(arena, &store, "sess_c1", "g1", "authorized", 600, hold_addr)
   add_session(arena, &store, "sess_c2", "g2", "authorized", 600, hold_addr)
   add_session(arena, &store, "sess_c3", "g3", "terminated", 600, hold_addr)
-  add_session(arena, &store, "sess_c4", "g4", "authorized", 2, hold_addr)
 
   ts := start_tunnel_server(arena, &store, &slock, "127.0.0.1", 0) catch {
     testing.expect(false, "start_tunnel_server failed")
@@ -193,7 +190,11 @@ fn test_tunnel_capacity_terminate_and_deadline() {
   testing.expect(bytes.starts_with(read_reply(arena, &c3), "ERR"), "terminated session is refused")
   net.connection_close(&c3)
 
-  // max_session_secs is enforced on a live tunnel: the reaper cuts it at the deadline.
+  // max_session_secs is enforced on a live tunnel: the reaper cuts it at the deadline. The
+  // session is made here, so a slow machine cannot let it expire before the handshake.
+  sync.lock(&slock)
+  add_session(arena, &store, "sess_c4", "g4", "authorized", 2, hold_addr)
+  sync.unlock(&slock)
   start := now_unix_secs()
   c4 := handshake(arena, ts.port, "sess_c4", "g4")
   testing.expect(bytes.equal(read_reply(arena, &c4), "OK"), "short session opens")
@@ -383,6 +384,20 @@ fn test_audit_chain_legacy_v2_and_checkpoints() {
   _ = record_door_audit(&store, "root", "after", "t", "ok", "d4") catch {}
   v6 := verify_door_audit_chain(arena, &store)
   testing.expect(!v6.ok && bytes.contains(v6.error, "checkpoint"), "truncation stays detected after new audit rows")
+}
+
+// The checkpoint text ("<last_id> <count> <head_hash>") round-trips; anything else reads as absent.
+fn test_audit_checkpoint_text() {
+  arena := mem.arena_alloc(0)
+  defer mem.arena_release(arena)
+  ck := AuditCheckpoint{ present: true, last_id: 7, count: 5, head_hash: "abc123" }
+  text := format_audit_checkpoint(arena, &ck)
+  testing.expect(bytes.equal(text, "7 5 abc123"), text)
+  back := parse_audit_checkpoint(arena, strings.format(arena, " {}\n", text))
+  testing.expect(back.present && back.last_id == 7 && back.count == 5 && bytes.equal(back.head_hash, "abc123"), "round trip, surrounding whitespace ignored")
+  for bad in ["", "7 5", "7 5 h x", "0 5 h", "7 0 h", "x 5 h", "7 -1 h"] {
+    testing.expect(!parse_audit_checkpoint(arena, bad).present, bad)
+  }
 }
 
 fn test_audit_anchor_file_detects_meta_rewrite() {
@@ -579,8 +594,9 @@ fn jit_target(store: *DoorStore, roles: str) {
   _ = upsert_target(store, &TargetRecord{ name: "db", protocol: "tcp", address: "127.0.0.1:1", max_session_secs: 600, require_approval: true, allowed_roles: roles }) catch {}
 }
 
-// Fix 2: only the credential that made a JIT request may collect its grant, and only while
-// it is still allowed to reach the target. Fix 4: pre-0.3.0 requests get a clear 409.
+// Only the credential that made a JIT request may collect its grant, and only while it is
+// still allowed to reach the target. A request with no recorded requester credential cannot
+// be approved.
 fn test_jit_pickup_bound_to_requesting_credential() {
   arena := mem.arena_alloc(0)
   defer mem.arena_release(arena)
@@ -636,7 +652,7 @@ fn test_jit_pickup_bound_to_requesting_credential() {
   testing.expect(bytes.equal(still.status, "pending"), "a request without a requester credential is left pending")
 }
 
-// Fixes 6 and 7: a dial-cert caller is `dial:<subject>` everywhere ownership is compared, and
+// A dial-cert caller is `dial:<subject>` everywhere ownership is compared, and
 // gets its roles from the config's roles block (keyed by the raw cert subject).
 fn test_dial_cert_identity_and_roles() {
   arena := mem.arena_alloc(0)
@@ -723,7 +739,7 @@ fn slot_registered(ts: *TunnelServer, sid: str) bool {
   return found
 }
 
-// Fix 7: a terminate that lands after the tunnel registered its slot but before it consumed
+// A terminate that lands after the tunnel registered its slot but before it consumed
 // the grant must win: the tunnel never streams and the session stays terminated.
 fn test_terminate_inside_register_activate_window() {
   arena := mem.arena_alloc(0)
@@ -812,7 +828,7 @@ fn test_terminate_inside_register_activate_window() {
   }
 }
 
-// Fix 3: a revoked admin token stays revoked when the same value is configured again.
+// A revoked admin token stays revoked when the same value is configured again.
 fn test_admin_token_revocation_survives_restart() {
   arena := mem.arena_alloc(0)
   defer mem.arena_release(arena)
@@ -866,7 +882,7 @@ fn append_unchecked_row(arena: *mem.Arena, store: *const DoorStore, id: i64, pre
   exec_test_sql(arena, store, strings.format(arena, "INSERT INTO audit_log (id, subject, action, target, outcome, detail, created_at, prev_hash, entry_hash, hash_version) VALUES ({}, 'root', 'old', 't', 'ok', 'd', {}, '{}', '{}', 2);", id, ts, prev, eh))
 }
 
-// Fix 1: an anchor file (or meta checkpoint) that does not describe the current head is
+// An anchor file (or meta checkpoint) that does not describe the current head is
 // reported stale; the file is replaced atomically; reanchor repairs a stale anchor.
 fn test_audit_anchor_staleness() {
   arena := mem.arena_alloc(0)
@@ -921,7 +937,7 @@ fn test_audit_anchor_staleness() {
   testing.expect(verify_door_audit_chain(arena, &store3).ok, "meta tracks the head")
 }
 
-// Fix 5: a pre-created empty anchor file is initialised, and an unreadable anchor still
+// A pre-created empty anchor file is initialised, and an unreadable anchor still
 // reports the hash chain's own result.
 fn test_audit_anchor_empty_file_and_unreadable() {
   arena := mem.arena_alloc(0)

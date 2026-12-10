@@ -21,6 +21,8 @@ CONNECT_PID=""
 BG_PIDS=""
 cleanup() {
   for p in $BG_PIDS $SERVER_PID $CONNECT_PID; do kill "$p" 2>/dev/null || true; done
+  # Reap them, or bash 3.2 reports each one as "Terminated".
+  for p in $BG_PIDS $SERVER_PID $CONNECT_PID; do wait "$p" 2>/dev/null || true; done
   chmod -R u+rwx "$TMP" 2>/dev/null || true
   rm -rf "$TMP"
 }
@@ -37,6 +39,17 @@ jassert() { lib assert "$@"; }
 bg_lib() {
   python3 "$LIB" "$@" &
   BG_PIDS="$BG_PIDS $!"
+}
+
+# free_ports VAR...: sets each VAR to its own free port (smoke_lib.py ports), so two runs at
+# once do not collide. Each section takes its ports just before it binds them.
+free_ports() {
+  local ports p
+  ports="$(lib ports $#)" || fail "smoke_lib.py ports failed"
+  for p in $ports; do
+    printf -v "$1" '%s' "$p"
+    shift
+  done
 }
 
 # wait_until CMD...: retry CMD for up to 10 s.
@@ -117,10 +130,12 @@ for c in server targets connect sessions requests token connector audit validate
   help_check "$c" --help
   help_check "$c" -h
 done
-help_check server --port 19398 --tunnel-port 19399 --connector-port 0 --dev --help
+# None of these may bind a port; free ones keep a mistake from hitting another run's server.
+free_ports H_API H_TUN H_LISTEN
+help_check server --port "$H_API" --tunnel-port "$H_TUN" --connector-port 0 --dev --help
 help_check connector run --gateway 127.0.0.1:1 --insecure-dev --help
 help_check targets add x 127.0.0.1:1 -h
-help_check connect echo-open --listen-port 19397 --help
+help_check connect echo-open --listen-port "$H_LISTEN" --help
 help_check help server
 # `door schemas` takes no arguments.
 in_helpdir schemas install
@@ -129,12 +144,7 @@ in_helpdir schemas install
 # ============================================================================================
 # 2. Backends shared by every section: a TCP echo, a TCP hold (sends READY, then keeps the
 #    connection), a UDP echo, and an IPv6-only echo on [::1] (where the host has IPv6 loopback).
-PORT=19310
-TUNNEL_PORT=19311
-ECHO_PORT=19312
-HOLD_PORT=19313
-UDP_PORT=19338
-ECHO6_PORT=19337
+free_ports ECHO_PORT HOLD_PORT UDP_PORT ECHO6_PORT
 bg_lib echo 127.0.0.1 "$ECHO_PORT" PRIVATE-ECHO:
 bg_lib hold "$HOLD_PORT"
 bg_lib udp-echo "$UDP_PORT"
@@ -185,7 +195,9 @@ targets {
 }
 EOF
 
-"$BIN" server --dev --bind 127.0.0.1 --port "$PORT" --tunnel-port "$TUNNEL_PORT" --connector-port 19321 \
+free_ports PORT TUNNEL_PORT CONN_PORT
+# shellcheck disable=SC2153 # free_ports set PORT
+"$BIN" server --dev --bind 127.0.0.1 --port "$PORT" --tunnel-port "$TUNNEL_PORT" --connector-port "$CONN_PORT" \
   --config "$TMP/door.dcf" --state "$TMP/door.db" >"$TMP/server.log" 2>&1 &
 SERVER_PID=$!
 export DOOR_ADDR="http://127.0.0.1:${PORT}"
@@ -294,18 +306,18 @@ connect_bg() {
   PATH=/nonexistent "$BIN" connect "$@" >"$log" 2>&1 &
   CONNECT_PID=$!
 }
-DOOR_TOKEN="$BOB_TOK" connect_bg "$TMP/connect.log" prod-db --listen-port 19316 --wait 60 --reason "connect picks up grant"
+free_ports CONNECT_PORT KEEP_PORT KEEPK_PORT
+DOOR_TOKEN="$BOB_TOK" connect_bg "$TMP/connect.log" prod-db --listen-port "$CONNECT_PORT" --wait 60 --reason "connect picks up grant"
 wait_log "$TMP/connect.log" "req_"
 CONNECT_REQ="$(grep -o 'req_[0-9a-f]*' "$TMP/connect.log" | head -n1)"
 door requests approve "$CONNECT_REQ" | grep '"approved":true' >/dev/null
 wait_log "$TMP/connect.log" 'door tunnel ready'
-[ "$(lib send 19316 via-connect)" = "PRIVATE-ECHO:via-connect" ]
+[ "$(lib send "$CONNECT_PORT" via-connect)" = "PRIVATE-ECHO:via-connect" ]
 wait "$CONNECT_PID"
 CONNECT_PID=""
 grep 'approval-gated sessions carry one connection' "$TMP/connect.log" >/dev/null
 
 # Sequential and concurrent connections each run over their own new session, all closed.
-KEEP_PORT=19324
 connect_bg "$TMP/keep.log" echo-open --listen-port "$KEEP_PORT" --reason keep
 KEEP_PID=$CONNECT_PID
 BG_PIDS="$BG_PIDS $KEEP_PID"
@@ -321,11 +333,11 @@ and all(s["status"] == "closed" and s["target_name"] == "echo-open"
     for s in d["sessions"] if s["id"] in A[0].split())' "$KEEP_SIDS"
 
 # The kill switch cuts one tunnel without stopping the listener or the other tunnel.
-connect_bg "$TMP/keep-kill.log" hold-ssh --listen-port $((KEEP_PORT + 1)) --reason keep-kill
+connect_bg "$TMP/keep-kill.log" hold-ssh --listen-port "$KEEPK_PORT" --reason keep-kill
 KEEPK_PID=$CONNECT_PID
 BG_PIDS="$BG_PIDS $KEEPK_PID"
 wait_log "$TMP/keep-kill.log" 'door tunnel ready'
-lib kill-one $((KEEP_PORT + 1)) "$TMP/keep-kill.log" "$BIN"
+lib kill-one "$KEEPK_PORT" "$TMP/keep-kill.log" "$BIN"
 kill -0 "$KEEPK_PID"
 kill "$KEEP_PID" "$KEEPK_PID" 2>/dev/null || true
 wait "$KEEP_PID" 2>/dev/null || true
@@ -393,7 +405,8 @@ expect_code 404 POST /v1/tokens/dtok_missing/revoke "$DOOR_TOKEN" '{}'
 ADMIN2="$(jget "$(door token create --subject ops --roles admin --ttl 3600)" token)"
 [ -n "$ADMIN2" ]
 stop_server
-"$BIN" server --admin-token door-dev-admin --state "$TMP/door.db" --port 19317 --tunnel-port 19320 --connector-port 0 >"$TMP/refuse.log" 2>&1 &
+free_ports PORT2 TUNNEL_PORT2 CONN_PORT2
+"$BIN" server --admin-token door-dev-admin --state "$TMP/door.db" --port "$PORT2" --tunnel-port "$TUNNEL_PORT2" --connector-port 0 >"$TMP/refuse.log" 2>&1 &
 wait_exit $!
 [ "$EXIT_RC" = "2" ] || fail "non-dev server with the dev admin token: exit $EXIT_RC"
 grep 'refusing the well-known dev admin token' "$TMP/refuse.log" >/dev/null
@@ -408,11 +421,9 @@ src = re.sub(r'  "hold-ssh" \{.*?\n  \}\n', "", open(p).read(), flags=re.S)
 assert "hold-ssh" not in src
 open(p, "w").write(src)
 PY
-PORT2=19318
-TUNNEL_PORT2=19319
 mkdir -p "$TMP/anchor"
 start_nondev() {
-  "$BIN" server --bind 127.0.0.1 --port "$PORT2" --tunnel-port "$TUNNEL_PORT2" --connector-port 19322 \
+  "$BIN" server --bind 127.0.0.1 --port "$PORT2" --tunnel-port "$TUNNEL_PORT2" --connector-port "$CONN_PORT2" \
     --config "$TMP/door.dcf" --state "$TMP/door.db" --audit-anchor "$TMP/anchor/audit.anchor" >>"$TMP/server2.log" 2>&1 &
   SERVER_PID=$!
   wait_health "$DOOR_ADDR"
@@ -482,7 +493,7 @@ fi
 # pre-created empty anchor file is initialised on start instead of failing verify.
 stop_server
 start_admin() {
-  DOOR_ADMIN_TOKEN="$1" "$BIN" server --bind 127.0.0.1 --port "$PORT2" --tunnel-port "$TUNNEL_PORT2" --connector-port 19322 \
+  DOOR_ADMIN_TOKEN="$1" "$BIN" server --bind 127.0.0.1 --port "$PORT2" --tunnel-port "$TUNNEL_PORT2" --connector-port "$CONN_PORT2" \
     --state "$TMP/door.db" --audit-anchor "$TMP/anchor/fresh.anchor" >>"$TMP/server3.log" 2>&1 &
   SERVER_PID=$!
 }
@@ -512,18 +523,15 @@ stop_server
 #     connectors that dial out and listen on no port, `via` targets reached only through a
 #     connector, the kill switch, connector allowlists, failover, revocation, certificate pins,
 #     connectors refusing a plain-TCP gateway, and UDP targets (direct and through a connector).
-CPORT=19330
-CTUNNEL=19331
-CCONN=19332
-CFAKE=19336
-CONN_TLS="--insecure-dev"
+free_ports CPORT CTUNNEL CCONN CFAKE
+CONN_TLS=(--insecure-dev)
 SCHEME="http"
 TLS_FLAGS=""
 if [ "$(uname)" != "Darwin" ]; then
   openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:P-256 -nodes -days 2 -subj "/CN=localhost" \
     -addext "subjectAltName=IP:127.0.0.1,DNS:localhost" -keyout "$TMP/gw.key" -out "$TMP/gw.crt" >/dev/null 2>&1
   GW_CA="$TMP/gw.crt"
-  CONN_TLS="--ca $GW_CA"
+  CONN_TLS=(--ca "$GW_CA")
   SCHEME="https"
   TLS_FLAGS="--tls-cert $TMP/gw.crt --tls-key $TMP/gw.key"
 fi
@@ -551,6 +559,7 @@ connector_bg() {
   CONN_PID=$!
   BG_PIDS="$BG_PIDS $CONN_PID"
 }
+# shellcheck disable=SC2153 # free_ports set CPORT
 start_tls_gateway "$TMP/conn-server.log" "$CPORT" "$CTUNNEL" "$CCONN" --state "$TMP/conn.db"
 api GET /v1/health | grep "\"connector_port\":${CCONN}" >/dev/null
 # Every URL in the startup output uses the scheme the gateway actually serves.
@@ -609,27 +618,31 @@ udp_echo() {
   if [ "$EXIT_RC" = "running" ]; then echo "door connect --once (udp) did not exit" >&2; fi
 }
 
+# Local listen ports for `door connect` in this section.
+free_ports LP_NOCONN LP_UDP_DIRECT LP_UDP_BOTH LP_UDP_REFUSED LP_ECHO LP_OUT LP_ECHO6 LP_OUT6 LP_UDP_VIA \
+  LP_UDP_TCPRULE LP_UDP_KILL LP_HOLD_KILL LP_FAILOVER1 LP_FAILOVER2 LP_REVOKED
+
 # A via target is never dialed by the gateway itself: with no connector linked it is
 # unreachable, although the gateway could reach the address directly.
-[ -z "$(conn_echo c-echo 19340)" ]
-grep 'no connector for this target is connected' "$TMP/cc-19340.log" >/dev/null
+[ -z "$(conn_echo c-echo "$LP_NOCONN")" ]
+grep 'no connector for this target is connected' "$TMP/cc-${LP_NOCONN}.log" >/dev/null
 
 # UDP, direct: datagrams reach the target and replies come back over the TLS tunnel; the
 # oversized datagram is dropped at door connect, and the session is closed and audited.
-[ "$(udp_echo u-direct 19350)" = "UDP-ECHO:via-udp" ]
-grep 'tunnel ready on 127.0.0.1:19350/udp' "$TMP/cu-19350.log" >/dev/null
-grep 'dropped an oversized datagram' "$TMP/cu-19350.log" >/dev/null
+[ "$(udp_echo u-direct "$LP_UDP_DIRECT")" = "UDP-ECHO:via-udp" ]
+grep "tunnel ready on 127.0.0.1:${LP_UDP_DIRECT}/udp" "$TMP/cu-${LP_UDP_DIRECT}.log" >/dev/null
+grep 'dropped an oversized datagram' "$TMP/cu-${LP_UDP_DIRECT}.log" >/dev/null
 # tcp+udp targets carry UDP when asked; --udp on a TCP-only target is refused.
-[ "$(udp_echo u-both 19351 --udp)" = "UDP-ECHO:via-udp" ]
-if door connect c-echo --listen-port 19352 --once --udp >"$TMP/cu-19352.log" 2>&1; then fail "--udp accepted for a TCP target"; fi
-grep 'does not carry UDP' "$TMP/cu-19352.log" >/dev/null
+[ "$(udp_echo u-both "$LP_UDP_BOTH" --udp)" = "UDP-ECHO:via-udp" ]
+if door connect c-echo --listen-port "$LP_UDP_REFUSED" --once --udp >"$TMP/cu-${LP_UDP_REFUSED}.log" 2>&1; then fail "--udp accepted for a TCP target"; fi
+grep 'does not carry UDP' "$TMP/cu-${LP_UDP_REFUSED}.log" >/dev/null
 api GET /v1/audit | jassert '
 [a["detail"] for a in d["audit"] if a["action"] == "session_close" and a["target"] == "u-direct"][0]
   .find("transport=udp datagrams_in=2 datagrams_out=2") >= 0'
 
 # The connector dials out (token from the environment, never argv) and listens on no port.
 connector_bg "$TOK_A" "$TMP/conn-a.log" --gateway "127.0.0.1:${CCONN}" \
-  --allow "127.0.0.1:${ECHO_PORT},127.0.0.0/8:${HOLD_PORT},[::1/128]:${ECHO6_PORT},udp:127.0.0.1:${UDP_PORT}" $CONN_TLS
+  --allow "127.0.0.1:${ECHO_PORT},127.0.0.0/8:${HOLD_PORT},[::1/128]:${ECHO6_PORT},udp:127.0.0.1:${UDP_PORT}" "${CONN_TLS[@]}"
 CONN_A=$CONN_PID
 connector_is() {
   door connector list | jassert '[c for c in d["connectors"] if c["name"] == A[0]][0]["status"] == A[1]' "$1" "$2"
@@ -653,38 +666,38 @@ else
   echo "note: neither ss nor lsof found; skipped the no-listening-port checks" >&2
 fi
 
-[ "$(conn_echo c-echo 19341)" = "PRIVATE-ECHO:via-connector" ]
+[ "$(conn_echo c-echo "$LP_ECHO")" = "PRIVATE-ECHO:via-connector" ]
 grep "open sid=" "$TMP/conn-a.log" >/dev/null
 api GET /v1/sessions | jassert '
 [s for s in d["sessions"] if s["target_name"] == "c-echo" and s["status"] == "closed"][0]["connector"] == "c-a"'
 
 # The connector's allowlist refuses what it does not list, whatever the gateway asks for.
-[ -z "$(conn_echo c-out 19342)" ]
+[ -z "$(conn_echo c-out "$LP_OUT")" ]
 grep "refused sid=.*not in connector allowlist" "$TMP/conn-a.log" >/dev/null
-grep "not in connector allowlist" "$TMP/cc-19342.log" >/dev/null
+grep "not in connector allowlist" "$TMP/cc-${LP_OUT}.log" >/dev/null
 
 # IPv6: a [::1] target is reached through the connector's IPv6 rule; another port is refused.
 if [ "$HAVE_V6" = "1" ]; then
-  [ "$(conn_echo c-echo6 19347)" = "V6-ECHO:via-connector" ]
+  [ "$(conn_echo c-echo6 "$LP_ECHO6")" = "V6-ECHO:via-connector" ]
   grep "open sid=.*target=\[::1\]:${ECHO6_PORT} (0:0:0:0:0:0:0:1)" "$TMP/conn-a.log" >/dev/null
-  [ -z "$(conn_echo c-out6 19348)" ]
-  grep "not in connector allowlist" "$TMP/cc-19348.log" >/dev/null
+  [ -z "$(conn_echo c-out6 "$LP_OUT6")" ]
+  grep "not in connector allowlist" "$TMP/cc-${LP_OUT6}.log" >/dev/null
 else
   echo "note: no IPv6 loopback; skipped the IPv6 connector check" >&2
 fi
 
 # UDP through a connector: the connector holds the UDP socket. Its TCP rule for ECHO_PORT
 # does not let a UDP session through.
-[ "$(udp_echo u-via 19353)" = "UDP-ECHO:via-udp" ]
+[ "$(udp_echo u-via "$LP_UDP_VIA")" = "UDP-ECHO:via-udp" ]
 grep "open sid=.*target=udp:127.0.0.1:${UDP_PORT} (127.0.0.1 udp)" "$TMP/conn-a.log" >/dev/null
-[ -z "$(udp_echo u-tcprule 19354)" ]
+[ -z "$(udp_echo u-tcprule "$LP_UDP_TCPRULE")" ]
 grep "refused sid=.*target=udp:127.0.0.1:${ECHO_PORT}: not in connector allowlist (udp)" "$TMP/conn-a.log" >/dev/null
-grep "not in connector allowlist (udp)" "$TMP/cu-19354.log" >/dev/null
+grep "not in connector allowlist (udp)" "$TMP/cu-${LP_UDP_TCPRULE}.log" >/dev/null
 
 # The kill switch cuts a UDP session: door connect --once sees its session end and exits.
-connect_bg "$TMP/cu-19355.log" u-via --listen-port 19355 --once --no-wait --udp-idle 600 --reason kill
-wait_log "$TMP/cu-19355.log" 'door tunnel ready'
-lib kill-udp 19355 "$BIN" "$TMP/cu-19355.log"
+connect_bg "$TMP/cu-${LP_UDP_KILL}.log" u-via --listen-port "$LP_UDP_KILL" --once --no-wait --udp-idle 600 --reason kill
+wait_log "$TMP/cu-${LP_UDP_KILL}.log" 'door tunnel ready'
+lib kill-udp "$LP_UDP_KILL" "$BIN" "$TMP/cu-${LP_UDP_KILL}.log"
 wait_exit "$CONNECT_PID"
 CONNECT_PID=""
 [ "$EXIT_RC" != "running" ] || fail "door connect kept a killed UDP session"
@@ -693,23 +706,26 @@ any(s["status"] == "terminated" and s["connector"] == "c-a" for s in d["sessions
 and any(s["status"] == "closed" for s in d["sessions"] if s["target_name"] == "u-via")'
 
 # The kill switch on a session carried by a connector.
-connect_bg "$TMP/cc-19343.log" c-hold --listen-port 19343 --once --no-wait --reason kill
-wait_log "$TMP/cc-19343.log" 'door tunnel ready'
-KSID="$(sed -n 's/.*session=\([^)]*\)).*/\1/p' "$TMP/cc-19343.log" | head -n1)"
+connect_bg "$TMP/cc-${LP_HOLD_KILL}.log" c-hold --listen-port "$LP_HOLD_KILL" --once --no-wait --reason kill
+wait_log "$TMP/cc-${LP_HOLD_KILL}.log" 'door tunnel ready'
+KSID="$(sed -n 's/.*session=\([^)]*\)).*/\1/p' "$TMP/cc-${LP_HOLD_KILL}.log" | head -n1)"
 [ -n "$KSID" ]
-lib kill-held 19343 "$BIN" "$KSID"
+lib kill-held "$LP_HOLD_KILL" "$BIN" "$KSID"
 wait "$CONNECT_PID" 2>/dev/null || true
 CONNECT_PID=""
 
 # Failover: a second connector serves the same targets; kill the first and sessions move.
-connector_bg "$TOK_B" "$TMP/conn-b.log" --gateway "127.0.0.1:${CCONN}" --allow "127.0.0.0/8:${ECHO_PORT}-${HOLD_PORT}" $CONN_TLS
+# Its allowlist is a port range that takes in both backends (the ports are random, so order them).
+B_LO=$((ECHO_PORT < HOLD_PORT ? ECHO_PORT : HOLD_PORT))
+B_HI=$((ECHO_PORT < HOLD_PORT ? HOLD_PORT : ECHO_PORT))
+connector_bg "$TOK_B" "$TMP/conn-b.log" --gateway "127.0.0.1:${CCONN}" --allow "127.0.0.0/8:${B_LO}-${B_HI}" "${CONN_TLS[@]}"
 CONN_B=$CONN_PID
 wait_connector c-b connected
 kill -9 "$CONN_A"
 wait "$CONN_A" 2>/dev/null || true
 wait_connector c-a disconnected
-[ "$(conn_echo c-echo 19344)" = "PRIVATE-ECHO:via-connector" ]
-[ "$(conn_echo c-echo 19345)" = "PRIVATE-ECHO:via-connector" ]
+[ "$(conn_echo c-echo "$LP_FAILOVER1")" = "PRIVATE-ECHO:via-connector" ]
+[ "$(conn_echo c-echo "$LP_FAILOVER2")" = "PRIVATE-ECHO:via-connector" ]
 api GET /v1/sessions | jassert '
 len([s for s in d["sessions"] if s["target_name"] == "c-echo" and s["status"] == "closed"]) >= 3
 and sum(1 for s in d["sessions"] if s["target_name"] == "c-echo" and s["status"] == "closed" and s["connector"] == "c-b") >= 2'
@@ -720,7 +736,7 @@ wait_exit "$CONN_B"
 [ "$EXIT_RC" = "3" ] || fail "revoked connector exited $EXIT_RC"
 grep 'rejected the connector token' "$TMP/conn-b.log" >/dev/null
 wait_connector c-b revoked
-[ -z "$(conn_echo c-echo 19346)" ]
+[ -z "$(conn_echo c-echo "$LP_REVOKED")" ]
 
 # A connector never sends its token to a gateway that does not speak TLS.
 if [ -n "$GW_CA" ]; then
@@ -729,6 +745,7 @@ if [ -n "$GW_CA" ]; then
   connector_bg "$TOK_C" "$TMP/conn-plain.log" --gateway "127.0.0.1:${CFAKE}" --allow "127.0.0.1:1"
   wait_log "$TMP/conn-plain.log" 'is the gateway serving TLS'
   kill "$CONN_PID" 2>/dev/null || true
+  wait "$CONN_PID" 2>/dev/null || true
   if grep "$TOK_C" "$TMP/fake-gw.bin" >/dev/null; then fail "connector sent its token to a plain gateway"; fi
   if grep 'DOOR-CONN' "$TMP/fake-gw.bin" >/dev/null; then fail "connector spoke its protocol in clear text"; fi
   if grep 'connected to gateway' "$TMP/conn-plain.log" >/dev/null; then fail "connector linked to a plain gateway"; fi
@@ -753,14 +770,7 @@ grep 'WARNING: door is serving the API, tunnel and connector ports WITHOUT TLS' 
 #     target behind ANOTHER connector, and a UDP target through the connector's own link, with
 #     that connector talking to nothing but the gateway's connector port; RBAC is by the
 #     connector's roles (none: nothing), and removing its role or revoking it cuts sessions.
-GPORT=19360
-GTUN=19361
-GCONN=19362
-L_SIEM=19363
-L_REMOTE=19364
-L_SECRET=19365
-L_UDP=19366
-L_HOLD=19367
+free_ports GPORT GTUN GCONN L_SIEM L_REMOTE L_SECRET L_UDP L_HOLD LP_REMOTE
 cat >"$TMP/ct.dcf" <<EOF
 //@schema \$door/config
 name = "ct-gateway"
@@ -799,12 +809,12 @@ door connector list | jassert '
 {c["name"]: c for c in d["connectors"]}["c-ship"]["roles"] == "siem-shipper"
 and {c["name"]: c for c in d["connectors"]}["c-ship"]["max_client_sessions"] == 4
 and {c["name"]: c for c in d["connectors"]}["c-srv"]["roles"] == ""'
-connector_bg "$TOK_SRV" "$TMP/ct-srv.log" --gateway "127.0.0.1:${GCONN}" --allow "127.0.0.1:${ECHO_PORT}" $CONN_TLS
+connector_bg "$TOK_SRV" "$TMP/ct-srv.log" --gateway "127.0.0.1:${GCONN}" --allow "127.0.0.1:${ECHO_PORT}" "${CONN_TLS[@]}"
 # The shipper's connector has no client credentials and no gateway address but its connector
 # port: no DOOR_ADDR, no DOOR_TOKEN, an empty allowlist (it serves nothing).
 env -u DOOR_ADDR -u DOOR_TOKEN DOOR_CONNECTOR_TOKEN="$TOK_SHIP" "$BIN" connector run --gateway "127.0.0.1:${GCONN}" \
   --client-tunnels "siem=127.0.0.1:${L_SIEM},remote=127.0.0.1:${L_REMOTE},secret=127.0.0.1:${L_SECRET},udp:syslog=127.0.0.1:${L_UDP},siem-hold=127.0.0.1:${L_HOLD}" \
-  $CONN_TLS >"$TMP/ct-ship.log" 2>&1 &
+  "${CONN_TLS[@]}" >"$TMP/ct-ship.log" 2>&1 &
 CT_SHIP=$!
 BG_PIDS="$BG_PIDS $CT_SHIP"
 wait_connector c-srv connected
@@ -891,7 +901,7 @@ wait_exit "$CT_SHIP"
 # Its listeners are gone with it; the serving connector never noticed.
 [ -z "$(lib send "$L_SIEM" after-revoke)" ]
 wait_connector c-srv connected
-[ "$(conn_echo remote 19368)" = "PRIVATE-ECHO:via-connector" ]
+[ "$(conn_echo remote "$LP_REMOTE")" = "PRIVATE-ECHO:via-connector" ]
 api GET /v1/audit | jassert '
 all(w in {a["action"] for a in d["audit"]} for w in ("connector_roles", "session_terminate", "connector_revoke"))'
 door audit --verify | grep '"ok":true' >/dev/null

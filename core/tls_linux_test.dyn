@@ -234,7 +234,16 @@ fn test_connector_tls_link_and_plain_gateway_refusal() {
   sync.unlock(&gw.lock)
   r0 := mem.push<TlsAgentRunner>(arena)
   ath := spawn_tls_agent(arena, r0, gport, "dcn_secret_never_in_clear", ClientTlsOpts{ ca_file: paths[0] })
-  time.sleep(1500 * time.Millisecond)
+  // Wait until the connector has talked to the plain gateway (a loaded machine may take a
+  // while to get there), then give a link that should not happen a moment to show up.
+  for _ in 0..1000 {
+    sync.lock(&gw.lock)
+    seen := gw.seen_len
+    sync.unlock(&gw.lock)
+    if seen > 0 { break }
+    time.sleep(10 * time.Millisecond)
+  }
+  time.sleep(300 * time.Millisecond)
   testing.expect(atomic.load_u32(&r0.agent.connected, atomic.SeqCst) == 0, "a TLS connector does not link to a plain-TCP gateway")
   connector_agent_stop(&r0.agent)
   if ath != nil { _ = posix.join(ath) catch {} }
@@ -269,7 +278,7 @@ fn test_connector_tls_link_and_plain_gateway_refusal() {
   rb := mem.push<TlsAgentRunner>(arena)
   thb := spawn_tls_agent(arena, rb, hub.port, "tok-tls-b", wrong)
   linked := false
-  for _ in 0..500 {
+  for _ in 0..1000 {
     if hub_link_status(arena, hub, "tls-a").connected {
       linked = true
       break

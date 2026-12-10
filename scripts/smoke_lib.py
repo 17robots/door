@@ -2,6 +2,7 @@
 
 Usage: python3 smoke_lib.py <command> [args...]; see the functions below.
 """
+import errno
 import json
 import os
 import re
@@ -41,6 +42,36 @@ def handshake(port, sid, grant, timeout=10):
 def door_kill(bin_path, sid):
     out = subprocess.check_output([bin_path, "sessions", "kill", sid], env=dict(os.environ, PATH="/nonexistent"), text=True)
     assert "terminated" in out, f"unexpected kill output: {out}"
+
+
+def cmd_ports(n):
+    """Prints N distinct ports that are free on 127.0.0.1 for both TCP and UDP (and on ::1 for
+    TCP, where the host has IPv6 loopback). They are all held until every one is found, so they
+    differ from each other. Another process can still take one before smoke.sh binds it, but
+    the kernel hands out these ports in a random order, so two runs at once rarely collide."""
+    held, ports = [], []
+    while len(ports) < int(n):
+        t = socket.socket()
+        t.bind(("127.0.0.1", 0))
+        port = t.getsockname()[1]
+        held.append(t)
+        try:
+            u = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+            held.append(u)
+            u.bind(("127.0.0.1", port))
+        except OSError:
+            continue
+        try:
+            t6 = socket.socket(socket.AF_INET6)
+            held.append(t6)
+            t6.bind(("::1", port))
+        except OSError as e:
+            if e.errno == errno.EADDRINUSE:
+                continue
+        ports.append(port)
+    print(" ".join(str(p) for p in ports))
+    for s in held:
+        s.close()
 
 
 # --- backends -------------------------------------------------------------------------------

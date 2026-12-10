@@ -1,4 +1,4 @@
-// Tests for outbound connectors: token lifecycle, allowlists, `via` parsing, gateway
+// Tests for outbound connectors: names, token lifecycle, allowlists, `via` parsing, gateway
 // selection with failover, and a live in-process gateway + two connectors (plain TCP;
 // tls_linux_test.dyn covers TLS).
 
@@ -80,6 +80,27 @@ fn api_named(arena: *mem.Arena, st: *DoorServerState, handler: fn(*http.Response
   resp_body: str = ""
   if sep + 4 <= out.len { resp_body = strings.clone(arena, out[sep + 4..]) }
   return ApiCall{ status: res.status, body: resp_body }
+}
+
+// Connector names are 1-64 of [A-Za-z0-9._-]; tokens are "dcn_" + 64 hex digits, fresh each time.
+fn test_connector_names_and_tokens() {
+  arena := mem.arena_alloc(0)
+  defer mem.arena_release(arena)
+  testing.expect(valid_connector_name("vpc-a.eu_1") && valid_connector_name("A"), "letters, digits, '.', '_' and '-'")
+  long: str = "0123456789012345678901234567890123456789012345678901234567890123"
+  testing.expect(long.len == 64 && valid_connector_name(long), "64 characters is the limit")
+  testing.expect(!valid_connector_name(strings.format(arena, "{}x", long)), "65 characters is too long")
+  testing.expect(!valid_connector_name("") && !valid_connector_name("a b") && !valid_connector_name("a/b") && !valid_connector_name("a:b"), "empty names and other characters are refused")
+
+  t1 := mint_connector_token(arena) catch ""
+  t2 := mint_connector_token(arena) catch ""
+  testing.expect(t1.len == 4 + 64 && bytes.starts_with(t1, "dcn_"), t1)
+  hex := true
+  for c in t1[4..] {
+    if !((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f')) { hex = false }
+  }
+  testing.expect(hex, "the token body is lowercase hex")
+  testing.expect(!bytes.equal(t1, t2), "every token is new")
 }
 
 fn test_connector_api_and_target_via() {

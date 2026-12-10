@@ -56,9 +56,11 @@ jobs:
         run: |
           brew install sqlite
           SQLITE_LIB="$(brew --prefix sqlite)/lib"
-          echo "DYN_LIBRARY_PATH=${SQLITE_LIB}" >> "$GITHUB_ENV"
-          echo "LIBRARY_PATH=${SQLITE_LIB}:${LIBRARY_PATH:-}" >> "$GITHUB_ENV"
-          echo "DYLD_LIBRARY_PATH=${SQLITE_LIB}:${DYLD_LIBRARY_PATH:-}" >> "$GITHUB_ENV"
+          {
+            echo "DYN_LIBRARY_PATH=${SQLITE_LIB}"
+            echo "LIBRARY_PATH=${SQLITE_LIB}:${LIBRARY_PATH:-}"
+            echo "DYLD_LIBRARY_PATH=${SQLITE_LIB}:${DYLD_LIBRARY_PATH:-}"
+          } >> "$GITHUB_ENV"
 
       - name: Install Dyn
         env:

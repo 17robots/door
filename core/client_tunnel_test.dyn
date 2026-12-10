@@ -203,7 +203,7 @@ fn ship_sessions(arena: *mem.Arena, store: *DoorStore, slock: *sync.Mutex) []Ses
 }
 
 fn ship_session_with(arena: *mem.Arena, store: *DoorStore, slock: *sync.Mutex, target: str, status: str) SessionRecord {
-  for _ in 0..300 {
+  for _ in 0..1000 {
     for s in ship_sessions(arena, store, slock) {
       if bytes.equal(s.target_name, target) && bytes.equal(s.status, status) { return s }
     }
@@ -344,7 +344,7 @@ fn test_live_connector_client_tunnels() {
   a := net.Connection{}
   testing.expect(bytes.equal(tunnel_echo(arena, p_siem, "a", &a), "ECHO:a"), "first held session")
   hub_n: u32 = 0
-  for _ in 0..300 {
+  for _ in 0..1000 {
     hub_n = hub_client_sessions(hub, "ship")
     if hub_n == 2 { break }
     time.sleep(10 * time.Millisecond)

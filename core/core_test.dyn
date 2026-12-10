@@ -160,7 +160,7 @@ fn test_live_audited_zero_trust_tunnel_and_audit_chain() {
 
   // Wait briefly for tunnel handler to flush session close + recording
   closed_s := SessionRecord{}
-  for _ in 0..80 {
+  for _ in 0..1000 {
     sync.lock(&slock)
     empty_s := SessionRecord{}
     closed_s = get_session(arena, &store, "sess_test_1") catch empty_s
@@ -328,7 +328,7 @@ fn test_local_tunnels_run_concurrently_one_session_each() {
   net.connection_close(&c3)
   testing.expect(n3 == 0, "a used grant carries no second tunnel")
 
-  for _ in 0..200 {
+  for _ in 0..1000 {
     if local_tunnels_active(&lt) == 0 { break }
     time.sleep(10 * time.Millisecond)
   }
