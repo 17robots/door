@@ -909,7 +909,7 @@ pub fn start_connector_hub(
   if hub.heartbeat_secs <= 0 { hub.heartbeat_secs = DefaultConnectorHeartbeatSecs }
   hub.tls_ctx = tls_ctx
   hub.bind_addr = strings.clone(own, bind_addr)
-  hub.port = port
+  hub.port = listening_port(listener.descriptor, port)
   hub.listener = listener
   atomic.store_u32(&hub.running, 1, atomic.SeqCst)
   atomic.store_u32(&hub.active_conns, 0, atomic.SeqCst)

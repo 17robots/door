@@ -224,12 +224,14 @@ fn test_live_connector_client_tunnels() {
   arena := mem.arena_alloc(0)
   defer mem.arena_release(arena)
 
-  eaddr := socket.ipv4(127, 0, 0, 1, 19500)
+  eaddr := socket.ipv4(127, 0, 0, 1, 0)
   el := net.listen_tcp_ipv4(&eaddr, 16) catch {
     testing.expect(false, "echo listen failed")
     return
   }
   defer net.listener_close(&el)
+  eaddr = socket.ipv4(127, 0, 0, 1, listening_port(el.descriptor, 0))
+  echo_addr := loopback_addr(arena, listening_port(el.descriptor, 0))
   echo := MultiEcho{ lock: sync.mutex(), listener: el }
   sync.lock(&echo.lock)
   no_t: *posix.Thread = nil
@@ -237,8 +239,9 @@ fn test_live_connector_client_tunnels() {
   sync.unlock(&echo.lock)
 
   ufd := socket.open(socket.AddressFamilyIpv4, socket.SocketDatagram, 0) catch -1
-  uaddr := socket.ipv4(127, 0, 0, 1, 19507)
+  uaddr := socket.ipv4(127, 0, 0, 1, 0)
   socket.bind_ipv4(ufd, &uaddr) catch { testing.expect(false, "udp echo bind failed") }
+  udp_echo_addr := loopback_addr(arena, listening_port(ufd, 0))
   defer socket.close(ufd)
   ues := UdpEchoSrv{ lock: sync.mutex(), fd: ufd }
   sync.lock(&ues.lock)
@@ -252,16 +255,16 @@ fn test_live_connector_client_tunnels() {
   _ = issue_connector_token(arena, &store, "ship", "tok-ship") catch false
   _ = set_connector_roles(&store, "ship", "shipper") catch false
   exec_test_sql(arena, &store, "UPDATE connectors SET max_client_sessions = 2 WHERE name = 'ship';")
-  _ = upsert_target(&store, &TargetRecord{ name: "siem", protocol: "tcp", address: "127.0.0.1:19500", max_session_secs: 600, record_session: true, allowed_roles: "shipper" }) catch {}
-  _ = upsert_target(&store, &TargetRecord{ name: "remote", protocol: "tcp", address: "127.0.0.1:19500", max_session_secs: 600, allowed_roles: "shipper", via: "srv" }) catch {}
-  _ = upsert_target(&store, &TargetRecord{ name: "secret", protocol: "tcp", address: "127.0.0.1:19500", max_session_secs: 600, allowed_roles: "dba,admin" }) catch {}
-  _ = upsert_target(&store, &TargetRecord{ name: "syslog", protocol: "udp", address: "127.0.0.1:19507", max_session_secs: 600, allowed_roles: "shipper" }) catch {}
+  _ = upsert_target(&store, &TargetRecord{ name: "siem", protocol: "tcp", address: echo_addr, max_session_secs: 600, record_session: true, allowed_roles: "shipper" }) catch {}
+  _ = upsert_target(&store, &TargetRecord{ name: "remote", protocol: "tcp", address: echo_addr, max_session_secs: 600, allowed_roles: "shipper", via: "srv" }) catch {}
+  _ = upsert_target(&store, &TargetRecord{ name: "secret", protocol: "tcp", address: echo_addr, max_session_secs: 600, allowed_roles: "dba,admin" }) catch {}
+  _ = upsert_target(&store, &TargetRecord{ name: "syslog", protocol: "udp", address: udp_echo_addr, max_session_secs: 600, allowed_roles: "shipper" }) catch {}
 
-  hub := start_connector_hub(&store, &slock, "127.0.0.1", 19501, nil, 1) catch {
+  hub := start_connector_hub(&store, &slock, "127.0.0.1", 0, nil, 1) catch {
     testing.expect(false, "start_connector_hub failed")
     return
   }
-  ts := start_tunnel_server_with(arena, &store, &slock, "127.0.0.1", 19502, nil, hub) catch {
+  ts := start_tunnel_server_with(arena, &store, &slock, "127.0.0.1", 0, nil, hub) catch {
     testing.expect(false, "start tunnel failed")
     stop_connector_hub(hub)
     return
@@ -270,8 +273,14 @@ fn test_live_connector_client_tunnels() {
 
   rs := mem.push<AgentRunner>(arena)
   rp := mem.push<AgentRunner>(arena)
-  ths := start_agent(arena, rs, "tok-srv", "127.0.0.1:19500", 19501)
-  thp := start_agent_ct(arena, rp, "tok-ship", "", 19501, "siem=127.0.0.1:19503,remote=127.0.0.1:19504,secret=127.0.0.1:19505,udp:syslog=127.0.0.1:19506,ghost=127.0.0.1:19508")
+  ths := start_agent(arena, rs, "tok-srv", echo_addr, hub.port)
+  // Client tunnel ports are given to the connector as text, so they are picked free up front.
+  p_siem := free_port()
+  p_remote := free_port()
+  p_secret := free_port()
+  p_syslog := free_udp_port()
+  p_ghost := free_port()
+  thp := start_agent_ct(arena, rp, "tok-ship", "", hub.port, strings.format(arena, "siem=127.0.0.1:{},remote=127.0.0.1:{},secret=127.0.0.1:{},udp:syslog=127.0.0.1:{},ghost=127.0.0.1:{}", p_siem, p_remote, p_secret, p_syslog, p_ghost))
   testing.expect(wait_link(arena, hub, "srv", true) && wait_link(arena, hub, "ship", true), "both connectors link up")
   testing.expect(wait_u32(&rp.agent.connected, 1), "shipper authenticated")
   sync.lock(&rp.agent.lock)
@@ -280,7 +289,7 @@ fn test_live_connector_client_tunnels() {
   testing.expect(cmax == 2, "the gateway sends the connector's client-session limit")
 
   // TCP to a target the gateway dials itself, as connector:ship, audited and recorded.
-  got := tunnel_echo(arena, 19503, "ping", nil)
+  got := tunnel_echo(arena, p_siem, "ping", nil)
   testing.expect(bytes.equal(got, "ECHO:ping"), got)
   s1 := ship_session_with(arena, &store, &slock, "siem", "closed")
   testing.expect(s1.id.len > 0 && s1.connector.len == 0, "direct session recorded as closed")
@@ -288,21 +297,21 @@ fn test_live_connector_client_tunnels() {
   testing.expect(s1.bytes_in == 4 && bytes.contains(s1.recording, "ping"), "metered and recorded like any session")
 
   // TCP to a target behind ANOTHER connector.
-  got2 := tunnel_echo(arena, 19504, "relay", nil)
+  got2 := tunnel_echo(arena, p_remote, "relay", nil)
   testing.expect(bytes.equal(got2, "ECHO:relay"), got2)
   s2 := ship_session_with(arena, &store, &slock, "remote", "closed")
   testing.expect(bytes.equal(s2.connector, "srv"), "carried by the other connector")
 
   // RBAC: the connector's roles do not include the target's. Unknown targets are refused too.
-  got3 := tunnel_echo(arena, 19505, "nope", nil)
+  got3 := tunnel_echo(arena, p_secret, "nope", nil)
   testing.expect(got3.len == 0, got3)
   testing.expect(audit_has(arena, &store, &slock, "connector client tunnel transport=tcp: access denied to target 'secret'"), audit_dump(arena, &store, &slock))
-  testing.expect(tunnel_echo(arena, 19508, "x", nil).len == 0, "unknown target refused")
+  testing.expect(tunnel_echo(arena, p_ghost, "x", nil).len == 0, "unknown target refused")
   testing.expect(atomic.load_u32(&rp.agent.client_refused, atomic.SeqCst) >= 2, "refusals counted")
 
   // UDP: each local peer gets a client session.
   lfd := socket.open(socket.AddressFamilyIpv4, socket.SocketDatagram, 0) catch -1
-  dst := socket.ipv4(127, 0, 0, 1, 19506)
+  dst := socket.ipv4(127, 0, 0, 1, p_syslog)
   socket.connect_ipv4(lfd, &dst) catch { testing.expect(false, "udp connect") }
   _ = socket.send(lfd, "hello", 0) catch 0
   ubuf: [128]u8
@@ -318,13 +327,13 @@ fn test_live_connector_client_tunnels() {
   // A connector's client grant never works on the public tunnel port.
   sync.lock(&slock)
   now := now_unix_secs()
-  _ = create_session(&store, &SessionRecord{ id: "sess_cx", subject: "connector:ship", target_name: "siem", target_address: "127.0.0.1:19500", protocol: "tcp", grant_hash: sha256_hex(arena, "gcx"), status: "authorized", expires_at: now + 60, created_at: now }) catch {}
+  _ = create_session(&store, &SessionRecord{ id: "sess_cx", subject: "connector:ship", target_name: "siem", target_address: echo_addr, protocol: "tcp", grant_hash: sha256_hex(arena, "gcx"), status: "authorized", expires_at: now + 60, created_at: now }) catch {}
   sync.unlock(&slock)
-  cx := handshake(arena, 19502, "sess_cx", "gcx")
+  cx := handshake(arena, ts.port, "sess_cx", "gcx")
   testing.expect(bytes.contains(read_reply(arena, &cx), "unauthorized"), "connector grants are refused on the tunnel port")
   net.connection_close(&cx)
   // Nor an unknown grant on the connector port.
-  sa := socket.ipv4(127, 0, 0, 1, 19501)
+  sa := socket.ipv4(127, 0, 0, 1, hub.port)
   cc := net.connect_tcp_ipv4(&sa) catch net.Connection{}
   _ = net.connection_write(&cc, "DOOR-CONN-CLIENT sess_cx gcx tcp\n") catch {}
   testing.expect(bytes.contains(read_reply(arena, &cc), "unknown or expired client session"), "only grants issued over the link attach")
@@ -333,7 +342,7 @@ fn test_live_connector_client_tunnels() {
   // The UDP peer holds one of the two client sessions; one TCP session fills the limit, and
   // the next local connection is refused by the connector without asking the gateway.
   a := net.Connection{}
-  testing.expect(bytes.equal(tunnel_echo(arena, 19503, "a", &a), "ECHO:a"), "first held session")
+  testing.expect(bytes.equal(tunnel_echo(arena, p_siem, "a", &a), "ECHO:a"), "first held session")
   hub_n: u32 = 0
   for _ in 0..300 {
     hub_n = hub_client_sessions(hub, "ship")
@@ -342,7 +351,7 @@ fn test_live_connector_client_tunnels() {
   }
   testing.expect(hub_n == 2, "the gateway counts the open client sessions")
   before := atomic.load_u32(&rp.agent.client_refused, atomic.SeqCst)
-  testing.expect(tunnel_echo(arena, 19503, "c", nil).len == 0, "over the limit: refused")
+  testing.expect(tunnel_echo(arena, p_siem, "c", nil).len == 0, "over the limit: refused")
   testing.expect(atomic.load_u32(&rp.agent.client_refused, atomic.SeqCst) == before + 1, "refused locally")
 
   // Revoking the role cuts the live sessions (TCP and UDP) and refuses new ones.
@@ -357,14 +366,14 @@ fn test_live_connector_client_tunnels() {
   testing.expect(wait_status(arena, &store, &slock, sa1.id, "terminated"), "recorded as terminated")
   testing.expect(audit_has(arena, &store, &slock, "holds no roles"), "the cut is audited with its reason")
   testing.expect(wait_u32(&rp.agent.client_live, 0), "the connector released both sessions")
-  testing.expect(tunnel_echo(arena, 19503, "d", nil).len == 0, "no roles: nothing reachable")
+  testing.expect(tunnel_echo(arena, p_siem, "d", nil).len == 0, "no roles: nothing reachable")
 
   // Revoking the connector cuts its client sessions; it exits with 3 and closes its listeners.
   sync.lock(&slock)
   _ = set_connector_roles(&store, "ship", "shipper") catch false
   sync.unlock(&slock)
   b := net.Connection{}
-  testing.expect(bytes.equal(tunnel_echo(arena, 19503, "b", &b), "ECHO:b"), "session before revoke")
+  testing.expect(bytes.equal(tunnel_echo(arena, p_siem, "b", &b), "ECHO:b"), "session before revoke")
   sb := ship_session_with(arena, &store, &slock, "siem", "active")
   sync.lock(&slock)
   _ = revoke_connector(&store, "ship") catch false
@@ -376,7 +385,7 @@ fn test_live_connector_client_tunnels() {
   net.connection_close(&b)
   testing.expect(wait_status(arena, &store, &slock, sb.id, "terminated"), "recorded as terminated")
   testing.expect(wait_u32(&rp.done, 1) && rp.rc == 3, "the revoked connector exits with 3")
-  paddr := socket.ipv4(127, 0, 0, 1, 19503)
+  paddr := socket.ipv4(127, 0, 0, 1, p_siem)
   probe := net.connect_tcp_ipv4(&paddr) catch net.Connection{}
   testing.expect(probe.descriptor <= 0, "its client tunnel listeners are closed")
   if probe.descriptor > 0 { net.connection_close(&probe) }

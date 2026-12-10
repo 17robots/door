@@ -126,21 +126,23 @@ fn wait_status(arena: *mem.Arena, store: *DoorStore, slock: *sync.Mutex, sid: st
   return false
 }
 
-fn add_session(arena: *mem.Arena, store: *DoorStore, sid: str, grant: str, status: str, ttl: i64) {
+fn add_session(arena: *mem.Arena, store: *DoorStore, sid: str, grant: str, status: str, ttl: i64, addr: str) {
   now := now_unix_secs()
-  _ = create_session(store, &SessionRecord{ id: sid, subject: "alice", target_name: "hold", target_address: "127.0.0.1:19457", protocol: "tcp", grant_hash: sha256_hex(arena, grant), status: status, expires_at: now + ttl, created_at: now }) catch {}
+  _ = create_session(store, &SessionRecord{ id: sid, subject: "alice", target_name: "hold", target_address: addr, protocol: "tcp", grant_hash: sha256_hex(arena, grant), status: status, expires_at: now + ttl, created_at: now }) catch {}
 }
 
 fn test_tunnel_capacity_terminate_and_deadline() {
   arena := mem.arena_alloc(0)
   defer mem.arena_release(arena)
 
-  haddr := socket.ipv4(127, 0, 0, 1, 19457)
+  haddr := socket.ipv4(127, 0, 0, 1, 0)
   hl := net.listen_tcp_ipv4(&haddr, 16) catch {
     testing.expect(false, "hold listen failed")
     return
   }
   defer net.listener_close(&hl)
+  haddr = socket.ipv4(127, 0, 0, 1, listening_port(hl.descriptor, 0))
+  hold_addr := loopback_addr(arena, listening_port(hl.descriptor, 0))
   hs := HoldSrv{ lock: sync.mutex(), listener: hl }
   sync.lock(&hs.lock)
   no_t: *posix.Thread = nil
@@ -151,13 +153,13 @@ fn test_tunnel_capacity_terminate_and_deadline() {
   store := open_mem_store(arena)
   defer close_door_store(&store)
   slock := sync.mutex()
-  _ = upsert_target(&store, &TargetRecord{ name: "hold", protocol: "tcp", address: "127.0.0.1:19457", max_session_secs: 600, allowed_roles: "admin" }) catch {}
-  add_session(arena, &store, "sess_c1", "g1", "authorized", 600)
-  add_session(arena, &store, "sess_c2", "g2", "authorized", 600)
-  add_session(arena, &store, "sess_c3", "g3", "terminated", 600)
-  add_session(arena, &store, "sess_c4", "g4", "authorized", 2)
+  _ = upsert_target(&store, &TargetRecord{ name: "hold", protocol: "tcp", address: hold_addr, max_session_secs: 600, allowed_roles: "admin" }) catch {}
+  add_session(arena, &store, "sess_c1", "g1", "authorized", 600, hold_addr)
+  add_session(arena, &store, "sess_c2", "g2", "authorized", 600, hold_addr)
+  add_session(arena, &store, "sess_c3", "g3", "terminated", 600, hold_addr)
+  add_session(arena, &store, "sess_c4", "g4", "authorized", 2, hold_addr)
 
-  ts := start_tunnel_server(arena, &store, &slock, "127.0.0.1", 19458) catch {
+  ts := start_tunnel_server(arena, &store, &slock, "127.0.0.1", 0) catch {
     testing.expect(false, "start_tunnel_server failed")
     return
   }
@@ -166,11 +168,11 @@ fn test_tunnel_capacity_terminate_and_deadline() {
   ts.max_tunnels = 1
   sync.unlock(&ts.slots_lock)
 
-  c1 := handshake(arena, 19458, "sess_c1", "g1")
+  c1 := handshake(arena, ts.port, "sess_c1", "g1")
   testing.expect(bytes.equal(read_reply(arena, &c1), "OK"), "first tunnel opens")
 
   // At capacity the tunnel is refused instead of streaming unregistered.
-  c2 := handshake(arena, 19458, "sess_c2", "g2")
+  c2 := handshake(arena, ts.port, "sess_c2", "g2")
   testing.expect(bytes.equal(read_reply(arena, &c2), "ERR gateway at capacity"), "tunnel past capacity is refused")
   net.connection_close(&c2)
   sync.lock(&slock)
@@ -187,13 +189,13 @@ fn test_tunnel_capacity_terminate_and_deadline() {
   testing.expect(wait_status(arena, &store, &slock, "sess_c1", "closed"), "first tunnel closed")
 
   // A session terminated before registration is refused.
-  c3 := handshake(arena, 19458, "sess_c3", "g3")
+  c3 := handshake(arena, ts.port, "sess_c3", "g3")
   testing.expect(bytes.starts_with(read_reply(arena, &c3), "ERR"), "terminated session is refused")
   net.connection_close(&c3)
 
   // max_session_secs is enforced on a live tunnel: the reaper cuts it at the deadline.
   start := now_unix_secs()
-  c4 := handshake(arena, 19458, "sess_c4", "g4")
+  c4 := handshake(arena, ts.port, "sess_c4", "g4")
   testing.expect(bytes.equal(read_reply(arena, &c4), "OK"), "short session opens")
   tail: [16]u8
   got := net.connection_read(&c4, tail[..]) catch 0
@@ -726,12 +728,14 @@ fn slot_registered(ts: *TunnelServer, sid: str) bool {
 fn test_terminate_inside_register_activate_window() {
   arena := mem.arena_alloc(0)
   defer mem.arena_release(arena)
-  haddr := socket.ipv4(127, 0, 0, 1, 19463)
+  haddr := socket.ipv4(127, 0, 0, 1, 0)
   hl := net.listen_tcp_ipv4(&haddr, 16) catch {
     testing.expect(false, "hold listen failed")
     return
   }
   defer net.listener_close(&hl)
+  haddr = socket.ipv4(127, 0, 0, 1, listening_port(hl.descriptor, 0))
+  hold_addr := loopback_addr(arena, listening_port(hl.descriptor, 0))
   hs := HoldSrv{ lock: sync.mutex(), listener: hl }
   sync.lock(&hs.lock)
   no_t: *posix.Thread = nil
@@ -740,23 +744,24 @@ fn test_terminate_inside_register_activate_window() {
 
   store := open_mem_store(arena)
   defer close_door_store(&store)
-  _ = upsert_target(&store, &TargetRecord{ name: "hold", protocol: "tcp", address: "127.0.0.1:19463", max_session_secs: 600, allowed_roles: "admin" }) catch {}
+  _ = upsert_target(&store, &TargetRecord{ name: "hold", protocol: "tcp", address: hold_addr, max_session_secs: 600, allowed_roles: "admin" }) catch {}
   _ = upsert_door_token(arena, &store, "admin", "root", "admin", "raw-admin", 0) catch {}
   now := now_unix_secs()
-  _ = create_session(&store, &SessionRecord{ id: "sess_race", subject: "alice", target_name: "hold", target_address: "127.0.0.1:19463", protocol: "tcp", grant_hash: sha256_hex(arena, "g-race"), status: "authorized", expires_at: now + 600, created_at: now }) catch {}
+  _ = create_session(&store, &SessionRecord{ id: "sess_race", subject: "alice", target_name: "hold", target_address: hold_addr, protocol: "tcp", grant_hash: sha256_hex(arena, "g-race"), status: "authorized", expires_at: now + 600, created_at: now }) catch {}
 
-  st := DoorServerState{ store: &store, tunnel_port: 19464, lock: sync.mutex() }
-  ts := start_tunnel_server(arena, &store, &st.lock, "127.0.0.1", 19464) catch {
+  st := DoorServerState{ store: &store, lock: sync.mutex() }
+  ts := start_tunnel_server(arena, &store, &st.lock, "127.0.0.1", 0) catch {
     testing.expect(false, "start_tunnel_server failed")
     return
   }
   defer stop_tunnel_server(ts)
+  st.tunnel_port = ts.port
   st.tunnel = ts
   gate := sync.mutex()
   sync.lock(&gate)
   ts.test_gate = &gate
 
-  c := handshake(arena, 19464, "sess_race", "g-race")
+  c := handshake(arena, ts.port, "sess_race", "g-race")
   registered := false
   for _ in 0..500 {
     if slot_registered(ts, "sess_race") {

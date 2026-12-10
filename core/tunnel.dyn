@@ -669,7 +669,7 @@ pub fn start_tunnel_server_with(
   ts.store = store
   ts.store_lock = store_lock
   ts.bind_addr = strings.clone(own, bind_addr)
-  ts.port = port
+  ts.port = listening_port(listener.descriptor, port)
   ts.listener = listener
   ts.slots_lock = sync.mutex()
   ts.max_tunnels = MaxTunnelSlots
@@ -805,6 +805,16 @@ pub fn run_local_tunnel_once(
   stream_init_plain(&local, lconn)
   defer stream_close(&local)
   try local_tunnel_serve(arena, &local, tunnel_addr, session_id, grant_token, tls_opts)
+}
+
+// The port a listening socket is bound to (the kernel's choice when it was bound to port 0);
+// `fallback` if it cannot be read.
+pub fn listening_port(descriptor: isize, fallback: u16) u16 {
+  a := socket.Address{}
+  socket.local_address(descriptor, &a) catch { return fallback }
+  p := socket.address_ip(&a).port
+  if p == 0 { return fallback }
+  return p
 }
 
 pub fn local_tunnel_listen(local_port: u16) net.Listener!io.IoErr {

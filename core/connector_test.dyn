@@ -388,7 +388,7 @@ fn session_connector(arena: *mem.Arena, store: *DoorStore, slock: *sync.Mutex, s
 // Sessions are added while gateway threads use the store, so take its lock (as the API does).
 fn add_via_session(arena: *mem.Arena, store: *DoorStore, slock: *sync.Mutex, sid: str, grant: str, sql: str) {
   sync.lock(slock)
-  add_session(arena, store, sid, grant, "authorized", 600)
+  add_session(arena, store, sid, grant, "authorized", 600, "")
   exec_test_sql(arena, store, sql)
   sync.unlock(slock)
 }
@@ -408,12 +408,17 @@ fn test_live_connectors_route_failover_refuse_and_revoke() {
   arena := mem.arena_alloc(0)
   defer mem.arena_release(arena)
 
-  eaddr := socket.ipv4(127, 0, 0, 1, 19471)
+  eaddr := socket.ipv4(127, 0, 0, 1, 0)
   el := net.listen_tcp_ipv4(&eaddr, 16) catch {
     testing.expect(false, "echo listen failed")
     return
   }
   defer net.listener_close(&el)
+  eport := listening_port(el.descriptor, 0)
+  eaddr = socket.ipv4(127, 0, 0, 1, eport)
+  echo_addr := loopback_addr(arena, eport)
+  // Nothing listens here: a target outside the connector's allowlist.
+  outside_addr := loopback_addr(arena, free_port())
   echo := MultiEcho{ lock: sync.mutex(), listener: el }
   sync.lock(&echo.lock)
   no_t: *posix.Thread = nil
@@ -425,36 +430,36 @@ fn test_live_connectors_route_failover_refuse_and_revoke() {
   slock := sync.mutex()
   _ = issue_connector_token(arena, &store, "ca", "tok-a") catch false
   _ = issue_connector_token(arena, &store, "cb", "tok-b") catch false
-  _ = upsert_target(&store, &TargetRecord{ name: "priv", protocol: "tcp", address: "127.0.0.1:19471", max_session_secs: 600, allowed_roles: "admin", via: "ca,cb" }) catch {}
-  _ = upsert_target(&store, &TargetRecord{ name: "outside", protocol: "tcp", address: "127.0.0.1:19474", max_session_secs: 600, allowed_roles: "admin", via: "cb" }) catch {}
+  _ = upsert_target(&store, &TargetRecord{ name: "priv", protocol: "tcp", address: echo_addr, max_session_secs: 600, allowed_roles: "admin", via: "ca,cb" }) catch {}
+  _ = upsert_target(&store, &TargetRecord{ name: "outside", protocol: "tcp", address: outside_addr, max_session_secs: 600, allowed_roles: "admin", via: "cb" }) catch {}
 
-  hub := start_connector_hub(&store, &slock, "127.0.0.1", 19472, nil, 1) catch {
+  hub := start_connector_hub(&store, &slock, "127.0.0.1", 0, nil, 1) catch {
     testing.expect(false, "start_connector_hub failed")
     return
   }
-  ts := start_tunnel_server_with(arena, &store, &slock, "127.0.0.1", 19473, nil, hub) catch {
+  ts := start_tunnel_server_with(arena, &store, &slock, "127.0.0.1", 0, nil, hub) catch {
     testing.expect(false, "start tunnel failed")
     stop_connector_hub(hub)
     return
   }
 
   // A via target with no connector connected is refused; the gateway never dials it itself.
-  add_via_session(arena, &store, &slock, "sess_v0", "g0", "UPDATE sessions SET target_name = 'priv', target_address = '127.0.0.1:19471' WHERE id = 'sess_v0';")
-  r0 := echo_via(arena, 19473, "sess_v0", "g0")
+  add_via_session(arena, &store, &slock, "sess_v0", "g0", strings.format(arena, "UPDATE sessions SET target_name = 'priv', target_address = '{}' WHERE id = 'sess_v0';", echo_addr))
+  r0 := echo_via(arena, ts.port, "sess_v0", "g0")
   testing.expect(bytes.contains(r0, "no connector for this target is connected"), r0)
 
   ra := mem.push<AgentRunner>(arena)
   rb := mem.push<AgentRunner>(arena)
-  tha := start_agent(arena, ra, "tok-a", "127.0.0.1:19471", 19472)
-  thb := start_agent(arena, rb, "tok-b", "127.0.0.0/8:19471", 19472)
+  tha := start_agent(arena, ra, "tok-a", echo_addr, hub.port)
+  thb := start_agent(arena, rb, "tok-b", strings.format(arena, "127.0.0.0/8:{}", eport), hub.port)
   testing.expect(wait_link(arena, hub, "ca", true) && wait_link(arena, hub, "cb", true), "both connectors link up")
 
   sids: [4]str = ["sess_v1", "sess_v2", "sess_v3", "sess_v4"]
   used_a := false
   used_b := false
   for sid in sids {
-    add_via_session(arena, &store, &slock, sid, "g", strings.format(arena, "UPDATE sessions SET target_name = 'priv', target_address = '127.0.0.1:19471' WHERE id = '{}';", sid))
-    got := echo_via(arena, 19473, sid, "g")
+    add_via_session(arena, &store, &slock, sid, "g", strings.format(arena, "UPDATE sessions SET target_name = 'priv', target_address = '{}' WHERE id = '{}';", echo_addr, sid))
+    got := echo_via(arena, ts.port, sid, "g")
     testing.expect(bytes.equal(got, "ECHO:ping"), got)
     testing.expect(wait_status(arena, &store, &slock, sid, "closed"), "via session closes cleanly")
     via := session_connector(arena, &store, &slock, sid)
@@ -468,22 +473,22 @@ fn test_live_connectors_route_failover_refuse_and_revoke() {
   testing.expect(wait_link(arena, hub, "ca", false), "stopped connector is seen as disconnected")
   for i in 0..3 {
     sid := strings.format(arena, "sess_f{}", i)
-    add_via_session(arena, &store, &slock, sid, "g", strings.format(arena, "UPDATE sessions SET target_name = 'priv', target_address = '127.0.0.1:19471' WHERE id = '{}';", sid))
-    got := echo_via(arena, 19473, sid, "g")
+    add_via_session(arena, &store, &slock, sid, "g", strings.format(arena, "UPDATE sessions SET target_name = 'priv', target_address = '{}' WHERE id = '{}';", echo_addr, sid))
+    got := echo_via(arena, ts.port, sid, "g")
     testing.expect(bytes.equal(got, "ECHO:ping"), got)
     testing.expect(wait_status(arena, &store, &slock, sid, "closed"), "failover session closes")
     testing.expect(bytes.equal(session_connector(arena, &store, &slock, sid), "cb"), "failover session went through cb")
   }
 
   // The connector's allowlist refuses a target outside it, whatever the gateway asks.
-  add_via_session(arena, &store, &slock, "sess_out", "g", "UPDATE sessions SET target_name = 'outside', target_address = '127.0.0.1:19474' WHERE id = 'sess_out';")
-  ro := echo_via(arena, 19473, "sess_out", "g")
+  add_via_session(arena, &store, &slock, "sess_out", "g", strings.format(arena, "UPDATE sessions SET target_name = 'outside', target_address = '{}' WHERE id = 'sess_out';", outside_addr))
+  ro := echo_via(arena, ts.port, "sess_out", "g")
   testing.expect(bytes.starts_with(ro, "ERR") && bytes.contains(ro, "not in connector allowlist"), ro)
   testing.expect(atomic.load_u32(&rb.agent.refused, atomic.SeqCst) >= 1, "the connector counted the refusal")
 
   // Kill switch on a tunnel carried by a connector.
-  add_via_session(arena, &store, &slock, "sess_k", "g", "UPDATE sessions SET target_name = 'priv', target_address = '127.0.0.1:19471' WHERE id = 'sess_k';")
-  ck := handshake(arena, 19473, "sess_k", "g")
+  add_via_session(arena, &store, &slock, "sess_k", "g", strings.format(arena, "UPDATE sessions SET target_name = 'priv', target_address = '{}' WHERE id = 'sess_k';", echo_addr))
+  ck := handshake(arena, ts.port, "sess_k", "g")
   testing.expect(bytes.equal(read_reply(arena, &ck), "OK"), "via tunnel opens")
   _ = net.connection_write(&ck, "hi") catch {}
   kb: [32]u8
@@ -494,8 +499,8 @@ fn test_live_connectors_route_failover_refuse_and_revoke() {
   net.connection_close(&ck)
 
   // Revoking the connector drops its link and cuts its tunnels; it then stops (exit 3).
-  add_via_session(arena, &store, &slock, "sess_r", "g", "UPDATE sessions SET target_name = 'priv', target_address = '127.0.0.1:19471' WHERE id = 'sess_r';")
-  cr := handshake(arena, 19473, "sess_r", "g")
+  add_via_session(arena, &store, &slock, "sess_r", "g", strings.format(arena, "UPDATE sessions SET target_name = 'priv', target_address = '{}' WHERE id = 'sess_r';", echo_addr))
+  cr := handshake(arena, ts.port, "sess_r", "g")
   testing.expect(bytes.equal(read_reply(arena, &cr), "OK"), "tunnel before revoke opens")
   sync.lock(&slock)
   _ = revoke_connector(&store, "cb") catch false

@@ -286,8 +286,9 @@ fn test_live_udp_tunnel_direct_target() {
 
   efd := socket.open(socket.AddressFamilyIpv4, socket.SocketDatagram, 0) catch -1
   testing.expect(efd >= 0, "udp socket")
-  eaddr := socket.ipv4(127, 0, 0, 1, 19475)
+  eaddr := socket.ipv4(127, 0, 0, 1, 0)
   socket.bind_ipv4(efd, &eaddr) catch { testing.expect(false, "udp echo bind failed") }
+  echo_addr := loopback_addr(arena, listening_port(efd, 0))
   // The echo server sends a reply over MaxUdpDatagram (macOS needs a bigger send buffer).
   udp_raise_send_buffer(efd)
   defer socket.close(efd)
@@ -301,30 +302,30 @@ fn test_live_udp_tunnel_direct_target() {
   store := open_mem_store(arena)
   defer close_door_store(&store)
   slock := sync.mutex()
-  _ = upsert_target(&store, &TargetRecord{ name: "syslog", protocol: "udp", address: "127.0.0.1:19475", max_session_secs: 600, record_session: true, allowed_roles: "admin" }) catch {}
-  _ = upsert_target(&store, &TargetRecord{ name: "ssh", protocol: "ssh", address: "127.0.0.1:19475", max_session_secs: 600, allowed_roles: "admin" }) catch {}
-  add_udp_session(arena, &store, "sess_u1", "gu1", "syslog", "127.0.0.1:19475", "udp")
-  add_udp_session(arena, &store, "sess_u2", "gu2", "syslog", "127.0.0.1:19475", "udp")
-  add_udp_session(arena, &store, "sess_u3", "gu3", "ssh", "127.0.0.1:19475", "ssh")
+  _ = upsert_target(&store, &TargetRecord{ name: "syslog", protocol: "udp", address: echo_addr, max_session_secs: 600, record_session: true, allowed_roles: "admin" }) catch {}
+  _ = upsert_target(&store, &TargetRecord{ name: "ssh", protocol: "ssh", address: echo_addr, max_session_secs: 600, allowed_roles: "admin" }) catch {}
+  add_udp_session(arena, &store, "sess_u1", "gu1", "syslog", echo_addr, "udp")
+  add_udp_session(arena, &store, "sess_u2", "gu2", "syslog", echo_addr, "udp")
+  add_udp_session(arena, &store, "sess_u3", "gu3", "ssh", echo_addr, "ssh")
 
-  ts := start_tunnel_server(arena, &store, &slock, "127.0.0.1", 19476) catch {
+  ts := start_tunnel_server(arena, &store, &slock, "127.0.0.1", 0) catch {
     testing.expect(false, "start_tunnel_server failed")
     return
   }
   defer stop_tunnel_server(ts)
 
   // A UDP-only target never gets a TCP stream; a TCP target never gets datagrams.
-  ct := udp_handshake(arena, 19476, "sess_u2", "gu2", "")
+  ct := udp_handshake(arena, ts.port, "sess_u2", "gu2", "")
   testing.expect(bytes.contains(read_reply(arena, &ct), "UDP only"), "a TCP tunnel to a udp target is refused")
   net.connection_close(&ct)
-  cu := udp_handshake(arena, 19476, "sess_u3", "gu3", "udp")
+  cu := udp_handshake(arena, ts.port, "sess_u3", "gu3", "udp")
   testing.expect(bytes.contains(read_reply(arena, &cu), "does not carry UDP"), "a UDP tunnel to a TCP target is refused")
   net.connection_close(&cu)
-  cx := udp_handshake(arena, 19476, "sess_u1", "gu1", "sctp")
+  cx := udp_handshake(arena, ts.port, "sess_u1", "gu1", "sctp")
   testing.expect(bytes.contains(read_reply(arena, &cx), "unknown transport"), "an unknown transport is refused")
   net.connection_close(&cx)
 
-  c := udp_handshake(arena, 19476, "sess_u1", "gu1", "udp")
+  c := udp_handshake(arena, ts.port, "sess_u1", "gu1", "udp")
   testing.expect(bytes.equal(read_reply(arena, &c), "OK"), "the UDP tunnel opens")
   ok := false
   send_frame(&c, "one")
@@ -357,25 +358,25 @@ fn test_live_udp_tunnel_direct_target() {
 
   // `door connect` side: a local peer's first datagram opens its own session, the reply
   // goes back to that peer, and idle expiry closes the session.
-  add_udp_session(arena, &store, "sess_u4", "gu4", "syslog", "127.0.0.1:19475", "udp")
-  lfd := udp_local_bind(19477) catch -1
+  add_udp_session(arena, &store, "sess_u4", "gu4", "syslog", echo_addr, "udp")
+  lfd := udp_local_bind(0) catch -1
   testing.expect(lfd >= 0, "local udp bind")
   defer socket.close(lfd)
-  pfd := udp_local_bind(19478) catch -1
+  pfd := udp_local_bind(0) catch -1
   testing.expect(pfd >= 0, "peer udp bind")
   defer socket.close(pfd)
   t := mem.push<UdpPeerTable>(arena)
   udp_peer_table_init(t, lfd, MaxUdpPeers, 1)
-  laddr := socket.ipv4(127, 0, 0, 1, 19477)
+  laddr := socket.ipv4(127, 0, 0, 1, listening_port(lfd, 0))
   _ = socket.send_to(pfd, "four", 0, laddr.bytes[..]) catch 0
   rb: [64]u8
   from := socket.Address{}
   r := udp_local_recv(lfd, rb[..], &from, 2 * time.Second)
   testing.expect(r.ok && r.count == 4, "the local socket receives the peer's datagram")
-  testing.expect(socket.address_ip(&from).port == 19478, "the peer is identified by its source port")
+  testing.expect(socket.address_ip(&from).port == listening_port(pfd, 0), "the peer is identified by its source port")
   idx := udp_peer_claim(t, &from, time.monotonic_ns())
   testing.expect(idx >= 0, "peer claimed")
-  testing.expect(udp_peer_spawn(t, idx, "127.0.0.1:19476", "sess_u4", "gu4", nil), "peer tunnel started")
+  testing.expect(udp_peer_spawn(t, idx, loopback_addr(arena, ts.port), "sess_u4", "gu4", nil), "peer tunnel started")
   testing.expect(udp_peer_offer(t, idx, rb[..r.count], time.monotonic_ns()) != UdpOfferDropped, "first datagram held or sent")
   ev: i16 = socket.wait(pfd, socket.PollReadable, 5 * time.Second) catch -1
   testing.expect(ev > 0, "a reply reaches the peer")

@@ -79,13 +79,14 @@ fn test_live_audited_zero_trust_tunnel_and_audit_chain() {
   arena := mem.arena_alloc(0)
   defer mem.arena_release(arena)
 
-  // Start private echo backend on 127.0.0.1:19455
-  eaddr := socket.ipv4(127, 0, 0, 1, 19455)
+  // Start a private echo backend on a loopback port of the kernel's choosing.
+  eaddr := socket.ipv4(127, 0, 0, 1, 0)
   el := net.listen_tcp_ipv4(&eaddr, 4) catch {
     testing.expect(false, "echo listen failed")
     return
   }
   defer net.listener_close(&el)
+  echo_addr := loopback_addr(arena, listening_port(el.descriptor, 0))
   es := EchoSrv{ lock: sync.mutex(), listener: el }
   sync.lock(&es.lock)
   no_t: *posix.Thread = nil
@@ -103,7 +104,7 @@ fn test_live_audited_zero_trust_tunnel_and_audit_chain() {
   _ = upsert_target(&store, &TargetRecord{
     name: "private-echo",
     protocol: "tcp",
-    address: "127.0.0.1:19455",
+    address: echo_addr,
     max_session_secs: 600,
     record_session: true,
     allowed_roles: "admin",
@@ -115,7 +116,7 @@ fn test_live_audited_zero_trust_tunnel_and_audit_chain() {
     id: "sess_test_1",
     subject: "alice",
     target_name: "private-echo",
-    target_address: "127.0.0.1:19455",
+    target_address: echo_addr,
     protocol: "tcp",
     grant_hash: sha256_hex(arena, grant),
     status: "authorized",
@@ -123,14 +124,14 @@ fn test_live_audited_zero_trust_tunnel_and_audit_chain() {
     created_at: now,
   }) catch {}
 
-  ts := start_tunnel_server(arena, &store, &slock, "127.0.0.1", 19456) catch {
+  ts := start_tunnel_server(arena, &store, &slock, "127.0.0.1", 0) catch {
     testing.expect(false, "start_tunnel_server failed")
     return
   }
   defer stop_tunnel_server(ts)
 
   // Connect through door tunnel with valid grant
-  taddr := socket.ipv4(127, 0, 0, 1, 19456)
+  taddr := socket.ipv4(127, 0, 0, 1, ts.port)
   cli := net.connect_tcp_ipv4(&taddr) catch {
     testing.expect(false, "connect tunnel failed")
     return
@@ -215,13 +216,13 @@ fn echo_srv_n(e: *EchoSrvN) {
   sync.unlock(&e.lock)
 }
 
-fn add_test_session(arena: *mem.Arena, store: *DoorStore, id: str, grant: str) {
+fn add_test_session(arena: *mem.Arena, store: *DoorStore, id: str, grant: str, addr: str) {
   now := now_unix_secs()
   _ = create_session(store, &SessionRecord{
     id: id,
     subject: "alice",
     target_name: "multi-echo",
-    target_address: "127.0.0.1:19490",
+    target_address: addr,
     protocol: "tcp",
     grant_hash: sha256_hex(arena, grant),
     status: "authorized",
@@ -246,12 +247,13 @@ fn test_local_tunnels_run_concurrently_one_session_each() {
   arena := mem.arena_alloc(0)
   defer mem.arena_release(arena)
 
-  eaddr := socket.ipv4(127, 0, 0, 1, 19490)
+  eaddr := socket.ipv4(127, 0, 0, 1, 0)
   el := net.listen_tcp_ipv4(&eaddr, 8) catch {
     testing.expect(false, "echo listen failed")
     return
   }
   defer net.listener_close(&el)
+  echo_addr := loopback_addr(arena, listening_port(el.descriptor, 0))
   es := EchoSrvN{ lock: sync.mutex(), listener: el, count: 2 }
   sync.lock(&es.lock)
   no_t: *posix.Thread = nil
@@ -265,22 +267,23 @@ fn test_local_tunnels_run_concurrently_one_session_each() {
   }
   defer close_door_store(&store)
   slock := sync.mutex()
-  _ = upsert_target(&store, &TargetRecord{ name: "multi-echo", protocol: "tcp", address: "127.0.0.1:19490", max_session_secs: 600, allowed_roles: "admin" }) catch {}
-  add_test_session(arena, &store, "sess_m1", "gr_m1")
-  add_test_session(arena, &store, "sess_m2", "gr_m2")
+  _ = upsert_target(&store, &TargetRecord{ name: "multi-echo", protocol: "tcp", address: echo_addr, max_session_secs: 600, allowed_roles: "admin" }) catch {}
+  add_test_session(arena, &store, "sess_m1", "gr_m1", echo_addr)
+  add_test_session(arena, &store, "sess_m2", "gr_m2", echo_addr)
 
-  ts := start_tunnel_server(arena, &store, &slock, "127.0.0.1", 19491) catch {
+  ts := start_tunnel_server(arena, &store, &slock, "127.0.0.1", 0) catch {
     testing.expect(false, "start_tunnel_server failed")
     return
   }
   defer stop_tunnel_server(ts)
+  tun_addr := loopback_addr(arena, ts.port)
 
-  lst := local_tunnel_listen(19492) catch {
+  lst := local_tunnel_listen(0) catch {
     testing.expect(false, "local listen failed")
     return
   }
   defer net.listener_close(&lst)
-  laddr := socket.ipv4(127, 0, 0, 1, 19492)
+  laddr := socket.ipv4(127, 0, 0, 1, listening_port(lst.descriptor, 0))
   lt := LocalTunnels{}
   c1 := net.connect_tcp_ipv4(&laddr) catch {
     testing.expect(false, "local connect 1 failed")
@@ -298,8 +301,8 @@ fn test_local_tunnels_run_concurrently_one_session_each() {
     testing.expect(false, "accept 2 failed")
     return
   }
-  testing.expect(local_tunnel_spawn(&lt, a1, "127.0.0.1:19491", "sess_m1", "gr_m1", nil), "tunnel 1 spawned")
-  testing.expect(local_tunnel_spawn(&lt, a2, "127.0.0.1:19491", "sess_m2", "gr_m2", nil), "tunnel 2 spawned")
+  testing.expect(local_tunnel_spawn(&lt, a1, tun_addr, "sess_m1", "gr_m1", nil), "tunnel 1 spawned")
+  testing.expect(local_tunnel_spawn(&lt, a2, tun_addr, "sess_m2", "gr_m2", nil), "tunnel 2 spawned")
   _ = net.connection_write(&c2, "two") catch {}
   _ = net.connection_write(&c1, "one") catch {}
   b1: [64]u8
@@ -319,7 +322,7 @@ fn test_local_tunnels_run_concurrently_one_session_each() {
     testing.expect(false, "accept 3 failed")
     return
   }
-  testing.expect(local_tunnel_spawn(&lt, a3, "127.0.0.1:19491", "sess_m1", "gr_m1", nil), "tunnel 3 spawned")
+  testing.expect(local_tunnel_spawn(&lt, a3, tun_addr, "sess_m1", "gr_m1", nil), "tunnel 3 spawned")
   b3: [64]u8
   n3 := read_all_conn(&c3, b3[..])
   net.connection_close(&c3)
@@ -335,4 +338,34 @@ fn test_local_tunnels_run_concurrently_one_session_each() {
     sync.lock(&es.lock)
     sync.unlock(&es.lock)
   }
+}
+
+// Test ports. Every listener a test owns binds port 0 and reads back the kernel's choice
+// (`listening_port`), so concurrent runs of this suite never collide on fixed ports.
+
+// "127.0.0.1:<port>".
+fn loopback_addr(arena: *mem.Arena, port: u16) str {
+  return strings.format(arena, "127.0.0.1:{}", port)
+}
+
+// A loopback TCP port that was free a moment ago: bound to port 0, read back, released. Only
+// for addresses door itself binds from a "host:port" string (connector client tunnels) and
+// for addresses that must refuse connections; a test's own listeners bind port 0 directly.
+fn free_port() u16 {
+  addr := socket.ipv4(127, 0, 0, 1, 0)
+  empty_l := net.Listener{}
+  l := net.listen_tcp_ipv4(&addr, 1) catch empty_l
+  if l.descriptor <= 0 { return 0 }
+  p := listening_port(l.descriptor, 0)
+  net.listener_close(&l)
+  return p
+}
+
+// The UDP counterpart of free_port.
+fn free_udp_port() u16 {
+  fd := udp_local_bind(0) catch -1
+  if fd < 0 { return 0 }
+  p := listening_port(fd, 0)
+  socket.close(fd)
+  return p
 }
