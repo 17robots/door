@@ -61,7 +61,7 @@ pub struct TunnelServer {
   own_arena: *mem.Arena,
   store: *DoorStore,
   store_lock: *sync.Mutex,
-  bind_addr: str,
+  bind: BindAddr,
   port: u16,
   listener: net.Listener,
   running: atomic.AtomicU32,
@@ -660,15 +660,14 @@ pub fn start_tunnel_server_with(
   tls_ctx: rawptr,
   hub: *ConnectorHub,
 ) *TunnelServer!io.IoErr {
-  addr := socket.ipv4(127, 0, 0, 1, port)
-  if bytes.equal(bind_addr, "0.0.0.0") { addr = socket.ipv4(0, 0, 0, 0, port) }
-  listener := try net.listen_tcp_ipv4(&addr, 64)
+  bind := parse_bind_addr(bind_addr) catch { fail .InvalidInput }
+  listener := try bind_listen(&bind, port, 64)
   own := mem.arena_alloc(0)
   ts := mem.push<TunnelServer>(own)
   ts.own_arena = own
   ts.store = store
   ts.store_lock = store_lock
-  ts.bind_addr = strings.clone(own, bind_addr)
+  ts.bind = bind
   ts.port = listening_port(listener.descriptor, port)
   ts.listener = listener
   ts.slots_lock = sync.mutex()
@@ -688,10 +687,7 @@ pub fn start_tunnel_server_with(
   if ts.thread == nil || ts.reaper == nil {
     atomic.store_u32(&ts.running, 0, atomic.SeqCst)
     if ts.thread != nil {
-      waddr := socket.ipv4(127, 0, 0, 1, port)
-      empty_c := net.Connection{}
-      w := net.connect_tcp_ipv4(&waddr) catch empty_c
-      if w.descriptor > 0 { net.connection_close(&w) }
+      bind_wake(&bind, ts.port)
       _ = posix.join(ts.thread) catch {}
     }
     net.listener_close(&listener)
@@ -713,10 +709,7 @@ pub fn stop_tunnel_server(ts: *TunnelServer) {
     }
   }
   sync.unlock(&ts.slots_lock)
-  waddr := socket.ipv4(127, 0, 0, 1, ts.port)
-  empty_c := net.Connection{}
-  w := net.connect_tcp_ipv4(&waddr) catch empty_c
-  if w.descriptor > 0 { net.connection_close(&w) }
+  bind_wake(&ts.bind, ts.port)
   if ts.thread != nil {
     _ = posix.join(ts.thread) catch {}
   }

@@ -133,7 +133,7 @@ pub struct ConnectorHub {
   next_link_id: u64,
   heartbeat_secs: i64,
   tls_ctx: rawptr,
-  bind_addr: str,
+  bind: BindAddr,
   port: u16,
   listener: net.Listener,
   running: atomic.AtomicU32,
@@ -895,9 +895,8 @@ pub fn start_connector_hub(
   tls_ctx: rawptr,
   heartbeat_secs: i64,
 ) *ConnectorHub!io.IoErr {
-  addr := socket.ipv4(127, 0, 0, 1, port)
-  if bytes.equal(bind_addr, "0.0.0.0") { addr = socket.ipv4(0, 0, 0, 0, port) }
-  listener := try net.listen_tcp_ipv4(&addr, 64)
+  bind := parse_bind_addr(bind_addr) catch { fail .InvalidInput }
+  listener := try bind_listen(&bind, port, 64)
   own := mem.arena_alloc(0)
   hub := mem.push<ConnectorHub>(own)
   hub.own_arena = own
@@ -908,7 +907,7 @@ pub fn start_connector_hub(
   hub.heartbeat_secs = heartbeat_secs
   if hub.heartbeat_secs <= 0 { hub.heartbeat_secs = DefaultConnectorHeartbeatSecs }
   hub.tls_ctx = tls_ctx
-  hub.bind_addr = strings.clone(own, bind_addr)
+  hub.bind = bind
   hub.port = listening_port(listener.descriptor, port)
   hub.listener = listener
   atomic.store_u32(&hub.running, 1, atomic.SeqCst)
@@ -937,10 +936,7 @@ pub fn stop_connector_hub(hub: *ConnectorHub) {
   }
   sync.condition_broadcast(&hub.cond)
   sync.unlock(&hub.lock)
-  waddr := socket.ipv4(127, 0, 0, 1, hub.port)
-  empty_c := net.Connection{}
-  w := net.connect_tcp_ipv4(&waddr) catch empty_c
-  if w.descriptor > 0 { net.connection_close(&w) }
+  bind_wake(&hub.bind, hub.port)
   if hub.thread != nil { posix.join(hub.thread) catch {} }
   for _ in 0..300 {
     if atomic.load_u32(&hub.active_conns, atomic.SeqCst) == 0 { break }

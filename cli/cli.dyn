@@ -28,6 +28,11 @@ fn find_flag(args: [][]const u8, flag: str, fallback: str) str {
   return fallback
 }
 
+// A port flag's value (1-65535), or 0 when it is not a port number.
+fn port_flag(args: [][]const u8, flag: str, fallback: str) u16 {
+  return parse.value<u16>(find_flag(args, flag, fallback)) catch 0
+}
+
 fn has_flag(args: [][]const u8, flag: str) bool {
   for a in args {
     if bytes.equal(a, flag) { return true }
@@ -229,9 +234,23 @@ fn print_command_usage(cmd: str) bool {
 }
 
 fn cmd_server(arena: *mem.Arena, args: [][]const u8) i32 {
-  port := parse.value<u16>(find_flag(args, "--port", "9200")) catch 9200
-  tport := parse.value<u16>(find_flag(args, "--tunnel-port", "9202")) catch 9202
+  port := port_flag(args, "--port", "9200")
+  tport := port_flag(args, "--tunnel-port", "9202")
+  if port == 0 || tport == 0 {
+    console.eprintln("error: --port and --tunnel-port must be port numbers (1-65535)")
+    return 2
+  }
+  // The API, tunnel and connector ports all listen on this one address.
   bind_addr := find_flag(args, "--bind", "127.0.0.1")
+  bind := core.parse_bind_addr(bind_addr) catch {
+    console.eprintln("error: --bind takes an IPv4 or IPv6 address (10.0.0.5, 0.0.0.0, ::1, [2001:db8::5], ::) or localhost, not '{}'", bind_addr)
+    return 2
+  }
+  core.bind_probe(&bind) catch {
+    console.eprintln("error: --bind {}: cannot listen on that address (no interface on this host has it?)", bind_addr)
+    return 2
+  }
+  bind_host := core.bind_url_host(arena, &bind)
   state_path := find_flag(args, "--state", ".door/gateway.db")
   cfg_file := find_flag(args, "--config", "")
   cport_i := parse.value<i64>(find_flag(args, "--connector-port", "9203")) catch -1
@@ -302,7 +321,7 @@ fn cmd_server(arena: *mem.Arena, args: [][]const u8) i32 {
     // The API (and its UI) speak TLS exactly when the gateway has a certificate.
     ui_scheme: str = "http"
     if tls_cert.len > 0 || tls_key.len > 0 { ui_scheme = "https" }
-    console.println("door admin token ready (ui={}://{}:{}/ui)", ui_scheme, bind_addr, port)
+    console.println("door admin token ready (ui={}://{}:{}/ui)", ui_scheme, bind_host, port)
   }
 
   cfg_roles: []core.RoleSpec
@@ -397,7 +416,11 @@ fn cmd_connect(arena: *mem.Arena, args: [][]const u8) i32 {
   tok := resolve_token(arena, args)
   cert := resolve_cert_b64(arena, args)
   reason := find_flag(args, "--reason", "cli connect")
-  lport := parse.value<u16>(find_flag(args, "--listen-port", "19222")) catch 19222
+  lport := port_flag(args, "--listen-port", "19222")
+  if lport == 0 {
+    console.eprintln("error: --listen-port must be a port number (1-65535)")
+    return 2
+  }
   want_udp := has_flag(args, "--udp")
   udp_idle := parse.value<i64>(find_flag(args, "--udp-idle", "60")) catch -1
   if udp_idle < 1 || udp_idle > core.MaxUdpIdleSecs {

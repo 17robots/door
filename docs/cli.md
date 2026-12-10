@@ -21,7 +21,7 @@
 ## Commands
 
 ```text
-door server   [--config door.dcf] [--admin-token TOK] [--bind 127.0.0.1|0.0.0.0] [--port 9200] [--tunnel-port 9202]
+door server   [--config door.dcf] [--admin-token TOK] [--bind ADDR] [--port 9200] [--tunnel-port 9202]
               [--connector-port 9203] [--connector-heartbeat 10] [--tls-cert C --tls-key K]
               [--dial-addr URL] [--audit-anchor FILE] [--dev] [--ui]
 door targets  list | add <name> <host:port> [--protocol P] [--roles R] [--require-approval] [--via c1,c2] | rm <name>
@@ -42,6 +42,7 @@ door schemas
 Every client command takes `--ca FILE` and `--pin sha256:HEX` (or `DOOR_CA` / `DOOR_PIN`) to verify an `https://` gateway; without them the system roots are used.
 
 - `door server --tls-cert C --tls-key K` serves the API, the tunnel port and the connector port over TLS (1.2 minimum; Linux builds only) and prints the certificate's public-key pin. Every URL it prints at startup (`ui=`, `listening on`) is `https://` then. Without TLS, binding to a non-loopback address prints a warning.
+- `door server --bind` is the one address the API, tunnel and connector ports listen on: `127.0.0.1` (the default), `localhost`, any IPv4 address, `0.0.0.0` for all of them, or an IPv6 address, bare or in brackets (`::1`, `[2001:db8::5]`, `::` for all). A host name, a zone id (`fe80::1%eth0`) or an address no interface on the host has exits `2` before anything starts, and the startup lines print the address as bound (`localhost` as `127.0.0.1`, IPv6 in brackets). `--port`, `--tunnel-port` and `door connect --listen-port` take port numbers (1 to 65535); anything else exits `2` too.
 - `door server --connector-port` (default 9203, `0` disables) is where connectors link in; `--connector-heartbeat` (1 to 300 s, default 10) sets the heartbeat, and a connector silent for three heartbeats is marked disconnected.
 - `door server --audit-anchor FILE` mirrors the audit checkpoint into `FILE` (see [JIT & auditing](jit-and-auditing.md#tamper-evident-sha-256-audit-chain)).
 - `door connector ...`: tokens, `run`, allowlists, client tunnels, roles and exit codes are described in [Connectors](connectors.md).

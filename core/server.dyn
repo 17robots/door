@@ -8,9 +8,11 @@ use json "heap/encoding/json"
 use "heap/mem"
 use "heap/strings"
 use "std/console"
+use "std/net"
 use "std/net/http"
 use "std/net/http/evented"
 use "std/net/socket"
+use "std/process/signal"
 use "std/sync"
 use "std/thread/posix"
 
@@ -1049,13 +1051,32 @@ fn door_dispatch(res: *http.Response, req: *const http.Request, table: *http.Rou
   try http.dispatch(table, res, req)
 }
 
-fn is_loopback_bind(bind: str) bool {
-  return bytes.equal(bind, "127.0.0.1") || bytes.equal(bind, "localhost") || bytes.starts_with(bind, "127.")
+// Serves the API on an IPv6 address until SIGINT or SIGTERM. evented.serve takes only IPv4, so
+// this is its one-listener path (the one it takes itself where SO_REUSEPORT cannot balance).
+fn serve_api_ipv6(arena: *mem.Arena, workers: []evented.Worker, bind: *const BindAddr, port: u16,
+  config: evented.Config, router: *http.Router<DoorServerState>) !io.IoErr {
+  signals := try signal.watch(signal.Set{ interrupt: true, terminate: true })
+  defer signal.close(&signals)
+  listener := try bind_listen(bind, port, 1024)
+  defer net.listener_close(&listener)
+  try evented.start(arena, workers, &listener, config, door_dispatch, router)
+  _ = signal.wait(&signals) catch err {
+    evented.stop(workers)
+    evented.join(workers) catch {}
+    fail err
+  }
+  evented.stop(workers)
+  try evented.join(workers)
 }
 
 pub fn serve_door(store: *DoorStore, cfg: *const DoorServerConfig) !io.IoErr {
   t_arena := mem.arena_alloc(0)
   defer mem.arena_release(t_arena)
+  bind := parse_bind_addr(cfg.bind_addr) catch {
+    console.eprintln("error: --bind '{}' is not an IP address", cfg.bind_addr)
+    fail .InvalidInput
+  }
+  host := bind_url_host(t_arena, &bind)
   st := DoorServerState{
     store: store,
     tunnel_port: cfg.tunnel_port,
@@ -1086,9 +1107,9 @@ pub fn serve_door(store: *DoorStore, cfg: *const DoorServerConfig) !io.IoErr {
   defer {
     if tls_ctx != nil { tls_server_ctx_release(&tls_ctx) }
   }
-  if !st.tls_on && !is_loopback_bind(cfg.bind_addr) {
+  if !st.tls_on && !bind_is_loopback(&bind) {
     console.eprintln("")
-    console.eprintln("WARNING: door is serving the API, tunnel and connector ports WITHOUT TLS on {}.", cfg.bind_addr)
+    console.eprintln("WARNING: door is serving the API, tunnel and connector ports WITHOUT TLS on {}.", host)
     console.eprintln("WARNING: tokens, grants and session bytes cross the network in clear text.")
     console.eprintln("WARNING: pass --tls-cert and --tls-key for anything reachable beyond this host.")
     console.eprintln("")
@@ -1096,13 +1117,16 @@ pub fn serve_door(store: *DoorStore, cfg: *const DoorServerConfig) !io.IoErr {
 
   if cfg.connector_port > 0 {
     hub := start_connector_hub(store, &st.lock, cfg.bind_addr, cfg.connector_port, tls_ctx, cfg.connector_heartbeat_secs) catch {
-      console.eprintln("error: cannot listen on connector port {}", cfg.connector_port)
+      console.eprintln("error: cannot listen on {}:{} (the connector port)", host, cfg.connector_port)
       fail .InvalidInput
     }
     st.hub = hub
   }
   defer stop_connector_hub(st.hub)
-  ts := try start_tunnel_server_with(t_arena, store, &st.lock, cfg.bind_addr, cfg.tunnel_port, tls_ctx, st.hub)
+  ts := start_tunnel_server_with(t_arena, store, &st.lock, cfg.bind_addr, cfg.tunnel_port, tls_ctx, st.hub) catch err {
+    console.eprintln("error: cannot listen on {}:{} (the tunnel port)", host, cfg.tunnel_port)
+    fail err
+  }
   defer stop_tunnel_server(ts)
   st.tunnel = ts
   // Connector client sessions are served by the tunnel server; detach it before it stops.
@@ -1133,16 +1157,24 @@ pub fn serve_door(store: *DoorStore, cfg: *const DoorServerConfig) !io.IoErr {
   }
   defer api_tls_release(&api_tls)
 
-  addr := socket.ipv4(127, 0, 0, 1, cfg.port)
-  if bytes.equal(cfg.bind_addr, "0.0.0.0") { addr = socket.ipv4(0, 0, 0, 0, cfg.port) }
   workers: [4]evented.Worker
   srv_arena := mem.arena_alloc(evented.storage_size(ecfg, workers.len) + 4 * mem.MiB)
   defer mem.arena_release(srv_arena)
-  console.println("door gateway listening on {}://{}:{} (tunnel=:{}, connectors=:{}, tls={}, ui={})", scheme, cfg.bind_addr, cfg.port, cfg.tunnel_port, cfg.connector_port, st.tls_on, cfg.enable_ui)
+  console.println("door gateway listening on {}://{}:{} (tunnel=:{}, connectors=:{}, tls={}, ui={})", scheme, host, cfg.port, cfg.tunnel_port, cfg.connector_port, st.tls_on, cfg.enable_ui)
   if st.tls_on {
     pin := tls_server_ctx_pin(t_arena, tls_ctx)
     if pin.len > 0 { console.println("door: TLS certificate public-key pin (for --pin / DOOR_PIN): {}", pin) }
   }
   if router.failed { fail router.failure }
-  try evented.serve(srv_arena, workers[..], addr, ecfg, door_dispatch, &router)
+  if bind.ipv6 {
+    serve_api_ipv6(srv_arena, workers[..], &bind, cfg.port, ecfg, &router) catch err {
+      console.eprintln("error: cannot serve the API on {}:{}", host, cfg.port)
+      fail err
+    }
+    return
+  }
+  evented.serve(srv_arena, workers[..], bind_ipv4(&bind, cfg.port), ecfg, door_dispatch, &router) catch err {
+    console.eprintln("error: cannot serve the API on {}:{}", host, cfg.port)
+    fail err
+  }
 }

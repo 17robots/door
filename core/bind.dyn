@@ -1,0 +1,116 @@
+// `door server --bind`: the one address the API, tunnel and connector ports listen on.
+
+use "core/bytes"
+use "core/io"
+use "heap/mem"
+use "heap/strings"
+use "std/net"
+use dns "std/net/dns"
+use "std/net/socket"
+
+/// A parsed --bind address: an IPv4 or an IPv6 literal.
+pub struct BindAddr {
+  ipv6: bool,
+  /// 4 (IPv4) or 16 (IPv6) bytes in network order.
+  ip: socket.Ip,
+}
+
+/// Parses `localhost` (127.0.0.1), an IPv4 literal (`10.0.0.5`, `0.0.0.0`) or an IPv6 literal,
+/// bare or in brackets (`::`, `::1`, `[2001:db8::5]`). Host names, zone ids (`fe80::1%eth0`)
+/// and anything else fail.
+pub fn parse_bind_addr(text: str) BindAddr! {
+  b := BindAddr{}
+  if bytes.equal(text, "localhost") {
+    b.ip.bytes[0] = 127
+    b.ip.bytes[3] = 1
+    b.ip.length = 4
+    return b
+  }
+  if bytes.contains(text, "%") { fail }
+  if bytes.contains(text, ":") {
+    v6 := try dns.parse_ipv6_literal(text)
+    b.ipv6 = true
+    for i in 0..16 { b.ip.bytes[i] = v6.bytes[i] }
+    b.ip.length = 16
+    return b
+  }
+  v4 := try dns.parse_ipv4_literal(text)
+  b.ip.bytes[0] = v4.a
+  b.ip.bytes[1] = v4.b
+  b.ip.bytes[2] = v4.c
+  b.ip.bytes[3] = v4.d
+  b.ip.length = 4
+  return b
+}
+
+/// 0.0.0.0 or ::, every address of the host.
+pub fn bind_is_wildcard(b: *const BindAddr) bool {
+  for i in 0..b.ip.length {
+    if b.ip.bytes[i] != 0 { return false }
+  }
+  return true
+}
+
+/// 127.0.0.0/8 or ::1.
+pub fn bind_is_loopback(b: *const BindAddr) bool {
+  if !b.ipv6 { return b.ip.bytes[0] == 127 }
+  for i in 0..15 {
+    if b.ip.bytes[i] != 0 { return false }
+  }
+  return b.ip.bytes[15] == 1
+}
+
+/// The address as a URL host: `10.0.0.5`, `[::1]` (IPv6 in RFC 5952 form).
+pub fn bind_url_host(arena: *mem.Arena, b: *const BindAddr) str {
+  buf: [64]u8
+  t := socket.ip_text(buf[..], b.ip)
+  if b.ipv6 { return strings.format(arena, "[{}]", t) }
+  return strings.clone(arena, t)
+}
+
+/// The IPv4 socket address of an IPv4 bind.
+pub fn bind_ipv4(b: *const BindAddr, port: u16) socket.Ipv4Address {
+  return socket.ipv4(b.ip.bytes[0], b.ip.bytes[1], b.ip.bytes[2], b.ip.bytes[3], port)
+}
+
+fn bind_ipv6(b: *const BindAddr, port: u16) socket.Ipv6Address {
+  raw: [16]u8
+  for i in 0..16 { raw[i] = b.ip.bytes[i] }
+  return socket.ipv6(raw, port, 0)
+}
+
+/// Listens on `b` at `port` (0: a free port).
+pub fn bind_listen(b: *const BindAddr, port: u16, backlog: usize) net.Listener!io.IoErr {
+  if b.ipv6 {
+    a6 := bind_ipv6(b, port)
+    return try net.listen_tcp_ipv6(&a6, backlog)
+  }
+  a4 := bind_ipv4(b, port)
+  return try net.listen_tcp_ipv4(&a4, backlog)
+}
+
+/// Fails when `b` cannot be listened on at all (no interface has it, or it is not permitted),
+/// before anything else starts.
+pub fn bind_probe(b: *const BindAddr) !io.IoErr {
+  l := try bind_listen(b, 0, 1)
+  net.listener_close(&l)
+}
+
+/// Connects to `b` at `port` and closes at once, to wake a thread blocked in accept. A wildcard
+/// address is reached through loopback.
+pub fn bind_wake(b: *const BindAddr, port: u16) {
+  empty_c := net.Connection{}
+  w := empty_c
+  if b.ipv6 {
+    raw: [16]u8
+    for i in 0..16 { raw[i] = b.ip.bytes[i] }
+    if bind_is_wildcard(b) { raw[15] = 1 }
+    a6 := socket.ipv6(raw, port, 0)
+    w = net.connect_tcp_ipv6(&a6) catch empty_c
+  } else {
+    a4 := bind_ipv4(b, port)
+    if bind_is_wildcard(b) { a4 = socket.ipv4(127, 0, 0, 1, port) }
+    w = net.connect_tcp_ipv4(&a4) catch empty_c
+  }
+  if w.descriptor > 0 { net.connection_close(&w) }
+}

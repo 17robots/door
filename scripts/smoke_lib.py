@@ -142,6 +142,15 @@ def cmd_fake_gateway(port, capture):
 
 # --- clients ----------------------------------------------------------------------------------
 
+def cmd_can_connect(host, port):
+    """Prints yes when a TCP connection to HOST:PORT is accepted, else no."""
+    try:
+        socket.create_connection((host, int(port)), timeout=5).close()
+        print("yes")
+    except OSError:
+        print("no")
+
+
 def cmd_send(port, msg):
     """One TCP connection to 127.0.0.1:PORT: prints the reply ("" when refused or reset)."""
     resp = b""

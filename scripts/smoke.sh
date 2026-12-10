@@ -7,6 +7,7 @@
 #  4. JIT approvals                9. the audit chain and its checkpoints
 #  5. `door connect`              10. connectors over TLS (allowlists, UDP, failover, revocation)
 #                                 11. connector client tunnels
+#                                 12. --bind on one address (IPv4 and IPv6)
 set -euo pipefail
 # Name the line of any unexpected failure at the top level (set -e alone exits silently).
 trap 'echo "smoke: stopped at line $LINENO: $BASH_COMMAND" >&2' ERR
@@ -140,6 +141,21 @@ help_check help server
 # `door schemas` takes no arguments.
 in_helpdir schemas install
 [ "$EXIT_RC" = "2" ] || fail "door schemas install exited $EXIT_RC"
+# Listener options that are not usable are refused before anything starts: a --bind that is
+# not an IP address, has a zone id, or is on no interface of this host (192.0.2.1 is reserved
+# for documentation), and a port that is not a number.
+for bad in "--bind door.internal" "--bind 10.0.0.256" "--bind fe80::1%lo" "--bind 192.0.2.1" \
+  "--port abc" "--tunnel-port 0"; do
+  # shellcheck disable=SC2086
+  in_helpdir server --dev $bad
+  [ "$EXIT_RC" = "2" ] || fail "door server $bad exited $EXIT_RC: $(cat "$TMP/help.out")"
+  case "$bad" in
+    --bind*) grep -e '--bind' "$TMP/help.out" >/dev/null || fail "door server $bad: $(cat "$TMP/help.out")" ;;
+  esac
+done
+in_helpdir connect echo-open --listen-port nope
+[ "$EXIT_RC" = "2" ] || fail "door connect --listen-port nope exited $EXIT_RC"
+grep 'must be a port number' "$TMP/help.out" >/dev/null || fail "door connect --listen-port nope: $(cat "$TMP/help.out")"
 
 # ============================================================================================
 # 2. Backends shared by every section: a TCP echo, a TCP hold (sends READY, then keeps the
@@ -907,5 +923,38 @@ all(w in {a["action"] for a in d["audit"]} for w in ("connector_roles", "session
 door audit --verify | grep '"ok":true' >/dev/null
 stop_server
 unset DOOR_CA
+
+# ============================================================================================
+# 12. --bind: the API, tunnel and connector ports listen on exactly the address given (and not
+#     on another one), and the startup lines print that address.
+# bind_check BIND URL_HOST OTHER_HOST NAME: a dev gateway started with --bind BIND.
+bind_check() {
+  local bind="$1" urlhost="$2" other="$3" log="$TMP/bind-$4.log" p
+  free_ports B_PORT B_TUN B_CONN
+  "$BIN" server --dev --bind "$bind" --port "$B_PORT" --tunnel-port "$B_TUN" --connector-port "$B_CONN" \
+    --state "$TMP/bind-$4.db" >"$log" 2>&1 &
+  SERVER_PID=$!
+  wait_until curl -fsS -g "http://${urlhost}:${B_PORT}/v1/health" || fail "--bind $bind: no gateway: $(cat "$log")"
+  grep -F "door gateway listening on http://${urlhost}:${B_PORT} " "$log" >/dev/null || fail "--bind $bind: $(cat "$log")"
+  grep -F "(ui=http://${urlhost}:${B_PORT}/ui)" "$log" >/dev/null || fail "--bind $bind: $(cat "$log")"
+  if grep 'WITHOUT TLS' "$log" >/dev/null; then fail "--bind $bind: a loopback address drew the no-TLS warning"; fi
+  for p in "$B_PORT" "$B_TUN" "$B_CONN"; do
+    [ "$(lib can-connect "$bind" "$p")" = "yes" ] || fail "--bind $bind: nothing listens on port $p"
+    [ "$(lib can-connect "$other" "$p")" = "no" ] || fail "--bind $bind: port $p also answers on $other"
+  done
+  stop_server
+}
+# 127.0.0.2 is not 127.0.0.1 but Linux routes all of 127/8 on lo; macOS has only 127.0.0.1 on
+# lo0 unless it is aliased.
+if python3 -c 'import socket; socket.socket().bind(("127.0.0.2", 0))' 2>/dev/null; then
+  bind_check 127.0.0.2 127.0.0.2 127.0.0.1 v4
+else
+  echo "note: 127.0.0.2 cannot be bound here (macOS without an lo0 alias); skipped the --bind 127.0.0.2 check" >&2
+fi
+if [ "$HAVE_V6" = "1" ]; then
+  bind_check ::1 '[::1]' 127.0.0.1 v6
+else
+  echo "note: no IPv6 loopback; skipped the --bind ::1 check" >&2
+fi
 
 echo "ALL SMOKE CHECKS PASSED ($("$BIN" version))"

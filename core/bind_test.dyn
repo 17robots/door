@@ -1,0 +1,85 @@
+// `door server --bind`: parsing, and listeners that really sit on the address given.
+
+use "core/bytes"
+use "heap/mem"
+use "std/net"
+use "std/net/socket"
+use "std/sync"
+use "std/testing"
+
+fn bind_host_of(arena: *mem.Arena, text: str) str {
+  b := parse_bind_addr(text) catch { return "<invalid>" }
+  return bind_url_host(arena, &b)
+}
+
+// The parsed address, or an empty one (0.0.0.0) when it does not parse.
+fn bind_or_empty(text: str) BindAddr {
+  b := parse_bind_addr(text) catch { return BindAddr{} }
+  return b
+}
+
+fn bind_valid(text: str) bool {
+  _ = parse_bind_addr(text) catch { return false }
+  return true
+}
+
+fn test_bind_addr_parsing() {
+  arena := mem.arena_alloc(0)
+  defer mem.arena_release(arena)
+
+  testing.expect(bytes.equal(bind_host_of(arena, "127.0.0.1"), "127.0.0.1"), "default")
+  testing.expect(bytes.equal(bind_host_of(arena, "localhost"), "127.0.0.1"), "localhost is 127.0.0.1")
+  testing.expect(bytes.equal(bind_host_of(arena, "10.20.30.40"), "10.20.30.40"), "any IPv4 address")
+  testing.expect(bytes.equal(bind_host_of(arena, "0.0.0.0"), "0.0.0.0"), "IPv4 wildcard")
+  testing.expect(bytes.equal(bind_host_of(arena, "::"), "[::]"), "IPv6 wildcard")
+  testing.expect(bytes.equal(bind_host_of(arena, "::1"), "[::1]"), "IPv6 loopback")
+  testing.expect(bytes.equal(bind_host_of(arena, "[2001:DB8:0:0::5]"), "[2001:db8::5]"), "bracketed, printed in RFC 5952 form")
+
+  bad: [9]str = ["", "door.internal", "10.0.0", "10.0.0.256", "10.0.0.5:9200", "fe80::1%eth0", "::1::2", "[::1", "1.2.3.4.5"]
+  for t in bad { testing.expect(!bind_valid(t), t) }
+
+  lo := bind_or_empty("127.9.9.9")
+  testing.expect(bind_is_loopback(&lo) && !bind_is_wildcard(&lo), "127/8 is loopback")
+  lo6 := bind_or_empty("[::1]")
+  testing.expect(lo6.ipv6 && bind_is_loopback(&lo6), "::1 is loopback")
+  any6 := bind_or_empty("::")
+  testing.expect(bind_is_wildcard(&any6) && !bind_is_loopback(&any6), ":: is every address")
+  pub4 := bind_or_empty("192.0.2.7")
+  testing.expect(!bind_is_loopback(&pub4) && !bind_is_wildcard(&pub4), "a routable address is neither")
+}
+
+// The tunnel server and the connector hub listen on the address given, and stop cleanly (their
+// accept loops are woken through that address). ::1 is used when the host has IPv6 loopback.
+fn test_bind_listeners_use_the_given_address() {
+  arena := mem.arena_alloc(0)
+  defer mem.arena_release(arena)
+  store := open_mem_store(arena)
+  defer close_door_store(&store)
+  slock := sync.mutex()
+
+  ts := start_tunnel_server(arena, &store, &slock, "localhost", 0) catch {
+    testing.expect(false, "tunnel server on localhost")
+    return
+  }
+  a := socket.Address{}
+  socket.local_address(ts.listener.descriptor, &a) catch {}
+  ip := socket.address_ip(&a)
+  testing.expect(ip.length == 4 && ip.bytes[0] == 127 && ip.bytes[3] == 1 && ip.port == ts.port, "tunnel listens on 127.0.0.1")
+  stop_tunnel_server(ts)
+
+  six := bind_or_empty("::1")
+  bind_probe(&six) catch { return }
+  hub := start_connector_hub(&store, &slock, "::1", 0, nil, 1) catch {
+    testing.expect(false, "connector hub on ::1")
+    return
+  }
+  socket.local_address(hub.listener.descriptor, &a) catch {}
+  ip6 := socket.address_ip(&a)
+  testing.expect(ip6.length == 16 && ip6.bytes[15] == 1 && ip6.port == hub.port, "hub listens on ::1")
+  addr6 := socket.ipv6(ip6.bytes, hub.port, 0)
+  empty_c := net.Connection{}
+  c := net.connect_tcp_ipv6(&addr6) catch empty_c
+  testing.expect(c.descriptor > 0, "the hub accepts on ::1")
+  if c.descriptor > 0 { net.connection_close(&c) }
+  stop_connector_hub(hub)
+}

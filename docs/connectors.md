@@ -367,6 +367,7 @@ tunnels appear as sessions of `connector:<name>`.
 - An open waits up to 10 seconds for a connector before trying the next one.
 - UDP sessions carry datagrams of at most 16384 bytes; the connector drops larger ones in either
   direction.
-- `--bind` takes `127.0.0.1` (default) or `0.0.0.0`; all three ports use the same address.
+- `--bind` takes one IPv4 or IPv6 address (default `127.0.0.1`; `0.0.0.0` or `::` for every
+  address); all three ports listen on it.
 - macOS builds of door verify TLS with door's built-in TLS 1.3 client: they cannot serve TLS,
   and `--pin` / `DOOR_PIN` is not supported there (use `--ca`). Run gateways on Linux.
