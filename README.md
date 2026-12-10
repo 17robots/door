@@ -4,8 +4,8 @@
 
 Part of the [`17robots`](https://github.com/17robots) pure-Dyn infrastructure platform:
 - [`dcf`](https://github.com/17robots/dcf) — Configuration language (HCL replacement)
-- [`draw`](https://github.com/17robots/draw) — Infrastructure as Code (Terraform replacement)
-- [`dam`](https://github.com/17robots/dam) — Machine & container image builder (Packer replacement)
+- [`dam`](https://github.com/17robots/dam) — Infrastructure as Code (Terraform / OpenTofu replacement)
+- [`draw`](https://github.com/17robots/draw) — Machine & container image builder (Packer / Dockerfile replacement)
 - [`desk`](https://github.com/17robots/desk) — Container & service orchestrator (Nomad / Kubernetes replacement)
 - [`dial`](https://github.com/17robots/dial) — Secrets Manager, Transit KMS, Internal PKI CA & Personal Password/2FA Vault (Vault + Doppler + SOPS + Vaultwarden replacement)
 - **`door`** — Zero-Trust Access Gateway for SSH, PostgreSQL, Redis, HTTP & raw TCP (Boundary / Teleport replacement)
