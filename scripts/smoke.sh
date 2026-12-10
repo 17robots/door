@@ -8,6 +8,8 @@
 #  5. `door connect`              10. connectors over TLS (allowlists, UDP, failover, revocation)
 #                                 11. connector client tunnels
 set -euo pipefail
+# Name the line of any unexpected failure at the top level (set -e alone exits silently).
+trap 'echo "smoke: stopped at line $LINENO: $BASH_COMMAND" >&2' ERR
 
 BIN="${1:-./build/door}"
 BIN="$(realpath "$BIN")"
@@ -78,12 +80,20 @@ stop_server() {
 # fails on an HTTP error. api_s does not.
 api() { api_s "$1" "$2" "${3:-}" "${4:-}" -f; }
 api_s() {
-  local body="${3:-}"
-  ccurl -sS -X "$1" "${DOOR_ADDR}$2" -H "X-Door-Token: ${4:-$DOOR_TOKEN}" -H 'Content-Type: application/json' \
-    ${body:+-d "$body"} "${@:5}"
+  local method="$1" path="$2" body="${3:-}" token="${4:-$DOOR_TOKEN}"
+  shift 2
+  if [ $# -ge 2 ]; then shift 2; else shift $#; fi
+  # ${1+"$@"}: macOS bash 3.2 expands an empty "${@:5}" to one empty argument (a stray URL).
+  ccurl -sS -X "$method" "${DOOR_ADDR}$path" -H "X-Door-Token: ${token}" -H 'Content-Type: application/json' \
+    ${body:+-d "$body"} ${1+"$@"}
 }
-# http_code METHOD PATH TOKEN [BODY]: print only the HTTP status code.
-http_code() { api_s "$1" "$2" "${4:-}" "$3" -o /dev/null -w '%{http_code}'; }
+# expect_code CODE METHOD PATH TOKEN [BODY]: the call must answer CODE; otherwise fail with what
+# it did answer.
+expect_code() {
+  local out
+  out="$(api_s "$2" "$3" "${5:-}" "$4" -w '\n%{http_code}')" || true
+  [ "$(printf '%s\n' "$out" | tail -n1)" = "$1" ] || fail "$2 $3: expected HTTP $1, got: $out"
+}
 
 # ============================================================================================
 # 1. --help / -h on every subcommand prints its usage, exits 0 and has no side effects: it
@@ -190,19 +200,21 @@ echo "$TARGETS" | grep "prod-db" >/dev/null
 BOB_JSON="$(door token create --subject bob --roles dba --ttl 600)"
 BOB_TOK="$(jget "$BOB_JSON" token)"
 [ -n "$BOB_TOK" ]
-[ "$(http_code POST /v1/sessions/authorize "$BOB_TOK" '{"target":"echo-open","reason":"unauthorized"}')" = "403" ]
-
+expect_code 403 POST /v1/sessions/authorize "$BOB_TOK" '{"target":"echo-open","reason":"unauthorized"}'
 # A config target without allowed_roles is admin-only.
 api GET /v1/targets | jassert '
 (lambda t: t["allowed_roles"] == "admin" and t["source"] == "config")(
   [t for t in d["targets"] if t["name"] == "no-roles"][0])'
-[ "$(http_code POST /v1/sessions/authorize "$BOB_TOK" '{"target":"no-roles","reason":"x"}')" = "403" ]
-
+expect_code 403 POST /v1/sessions/authorize "$BOB_TOK" '{"target":"no-roles","reason":"x"}'
 # ============================================================================================
 # 4. JIT break-glass on prod-db: bob's request is pending (202) until an admin approves it.
 # jit_request REASON [TOKEN]: file a JIT request on prod-db; prints its id.
 jit_request() {
-  jget "$(api_s POST /v1/sessions/authorize "{\"target\":\"${3:-prod-db}\",\"reason\":\"$1\"}" "${2:-$BOB_TOK}")" request_id
+  local resp id
+  resp="$(api_s POST /v1/sessions/authorize "{\"target\":\"${3:-prod-db}\",\"reason\":\"$1\"}" "${2:-$BOB_TOK}" -w '\n%{http_code}')"
+  id="$(jget "$(printf '%s\n' "$resp" | sed '$d')" request_id)"
+  [ -n "$id" ] || fail "JIT request '$1' got no request id: $resp"
+  printf '%s\n' "$id"
 }
 JIT_RESP="$(api_s POST /v1/sessions/authorize '{"target":"prod-db","reason":"INC-42 schema hotfix"}' "$BOB_TOK" -w '\n%{http_code}')"
 [ "$(echo "$JIT_RESP" | tail -n1)" = "202" ]
@@ -210,9 +222,8 @@ REQ_ID="$(jget "$(echo "$JIT_RESP" | sed '$d')" request_id)"
 [ -n "$REQ_ID" ]
 
 # Unknown request ids are a 404 for both approve and deny.
-[ "$(http_code POST /v1/requests/req_nope/approve "$DOOR_TOKEN" '{}')" = "404" ]
-[ "$(http_code POST /v1/requests/req_nope/deny "$DOOR_TOKEN" '{}')" = "404" ]
-
+expect_code 404 POST /v1/requests/req_nope/approve "$DOOR_TOKEN" '{}'
+expect_code 404 POST /v1/requests/req_nope/deny "$DOOR_TOKEN" '{}'
 # While pending, bob sees the request but no grant.
 PENDING="$(api GET "/v1/requests/${REQ_ID}" "" "$BOB_TOK")"
 [ "$(jget "$PENDING" status)" = "pending" ]
@@ -226,7 +237,7 @@ SID="$(jget "$AUTH_JSON" session_id)"
 [ -n "$SID" ]
 
 # Approving again is a 409 and mints no second session.
-[ "$(http_code POST "/v1/requests/${REQ_ID}/approve" "$DOOR_TOKEN" '{}')" = "409" ]
+expect_code 409 POST "/v1/requests/${REQ_ID}/approve" "$DOOR_TOKEN" '{}'
 api GET /v1/sessions | jassert 'sum(1 for s in d["sessions"] if s["target_name"] == "prod-db") == 1'
 
 # The admin's view carries no grant; another token with bob's subject cannot collect it; the
@@ -234,7 +245,7 @@ api GET /v1/sessions | jassert 'sum(1 for s in d["sessions"] if s["target_name"]
 [ -z "$(jget "$(api GET "/v1/requests/${REQ_ID}")" grant_token)" ]
 BOB2_TOK="$(jget "$(door token create --subject bob --roles dba --ttl 600)" token)"
 [ -n "$BOB2_TOK" ]
-[ "$(http_code GET "/v1/requests/${REQ_ID}" "$BOB2_TOK")" = "403" ]
+expect_code 403 GET "/v1/requests/${REQ_ID}" "$BOB2_TOK"
 PICKUP="$(api GET "/v1/requests/${REQ_ID}" "" "$BOB_TOK")"
 [ "$(jget "$PICKUP" status)" = "approved" ]
 [ "$(jget "$PICKUP" session_id)" = "$SID" ]
@@ -246,10 +257,9 @@ PICKUP2="$(api GET "/v1/requests/${REQ_ID}" "" "$BOB_TOK")"
 
 # Denying a pending request works once; a second deny, or a later approve, is a 409.
 DENY_REQ="$(jit_request "to be denied")"
-[ "$(http_code POST "/v1/requests/${DENY_REQ}/deny" "$DOOR_TOKEN" '{}')" = "200" ]
-[ "$(http_code POST "/v1/requests/${DENY_REQ}/deny" "$DOOR_TOKEN" '{}')" = "409" ]
-[ "$(http_code POST "/v1/requests/${DENY_REQ}/approve" "$DOOR_TOKEN" '{}')" = "409" ]
-
+expect_code 200 POST "/v1/requests/${DENY_REQ}/deny" "$DOOR_TOKEN" '{}'
+expect_code 409 POST "/v1/requests/${DENY_REQ}/deny" "$DOOR_TOKEN" '{}'
+expect_code 409 POST "/v1/requests/${DENY_REQ}/approve" "$DOOR_TOKEN" '{}'
 # Denying an already-approved request revokes its session, so its grant no longer works.
 REV_REQ="$(jit_request "approve then revoke")"
 REV_SID="$(jget "$(door requests approve "$REV_REQ")" session_id)"
@@ -267,11 +277,11 @@ temp_jit() {
 temp_jit dba | grep '"ok":true' >/dev/null
 GONE_REQ="$(jit_request x "$BOB_TOK" temp-jit)"
 door targets rm temp-jit >/dev/null
-[ "$(http_code POST "/v1/requests/${GONE_REQ}/approve" "$DOOR_TOKEN" '{}')" = "404" ]
+expect_code 404 POST "/v1/requests/${GONE_REQ}/approve" "$DOOR_TOKEN" '{}'
 temp_jit dba >/dev/null
 RBAC_REQ="$(jit_request x "$BOB_TOK" temp-jit)"
 temp_jit sre >/dev/null
-[ "$(http_code POST "/v1/requests/${RBAC_REQ}/approve" "$DOOR_TOKEN" '{}')" = "403" ]
+expect_code 403 POST "/v1/requests/${RBAC_REQ}/approve" "$DOOR_TOKEN" '{}'
 door targets rm temp-jit >/dev/null
 
 # ============================================================================================
@@ -339,8 +349,8 @@ api GET /v1/sessions | jassert '[s for s in d["sessions"] if s["id"] == A[0]][0]
 
 # Recordings and the session, request and audit lists are scoped to the caller.
 HSID="$(jget "$(api POST /v1/sessions/authorize '{"target":"hold-ssh","reason":"admin session"}')" session_id)"
-[ "$(http_code GET "/v1/sessions/${HSID}/recording" "$BOB_TOK")" = "403" ]
-[ "$(http_code GET "/v1/sessions/${SID}/recording" "$BOB_TOK")" = "200" ]
+expect_code 403 GET "/v1/sessions/${HSID}/recording" "$BOB_TOK"
+expect_code 200 GET "/v1/sessions/${SID}/recording" "$BOB_TOK"
 api GET /v1/sessions "" "$BOB_TOK" | jassert '
 d["sessions"] and all(s["subject"] == "bob" for s in d["sessions"])
 and A[0] in [s["id"] for s in d["sessions"]] and A[1] not in [s["id"] for s in d["sessions"]]' "$SID" "$HSID"
@@ -359,25 +369,24 @@ curl -fsS "${DOOR_ADDR}/ui" | grep "door" >/dev/null
 # ============================================================================================
 # 7. Tokens: TTLs are validated and field types are strict (400, never a silent default);
 #    revocation works through the CLI and the API.
-[ "$(http_code POST /v1/tokens "$DOOR_TOKEN" '{"subject":"x","roles":"dba","ttl_secs":-1}')" = "400" ]
-[ "$(http_code POST /v1/tokens "$DOOR_TOKEN" '{"subject":"x","roles":"dba","ttl_secs":0}')" = "400" ]
-[ "$(http_code POST /v1/tokens "$DOOR_TOKEN" '{"subject":"x","roles":"dba","ttl_secs":9223372036854775807}')" = "400" ]
-[ "$(http_code POST /v1/tokens "$DOOR_TOKEN" '{"subject":"x","roles":"dba","ttl_secs":"10"}')" = "400" ]
-[ "$(http_code POST /v1/tokens "$DOOR_TOKEN" '{"subject":"x","roles":"dba","ttl_secs":1.5}')" = "400" ]
-[ "$(http_code POST /v1/targets "$DOOR_TOKEN" '{"name":"bad","address":"127.0.0.1:1","max_session_secs":9223372036854775807}')" = "400" ]
-[ "$(http_code POST /v1/targets "$DOOR_TOKEN" '{"name":"bad","address":"127.0.0.1:1","max_session_secs":-5}')" = "400" ]
-[ "$(http_code POST /v1/targets "$DOOR_TOKEN" '{"name":"bad","address":"127.0.0.1:1","require_approval":"true"}')" = "400" ]
-[ "$(http_code POST /v1/sessions/authorize "$DOOR_TOKEN" '{"target":["echo-open"]}')" = "400" ]
+expect_code 400 POST /v1/tokens "$DOOR_TOKEN" '{"subject":"x","roles":"dba","ttl_secs":-1}'
+expect_code 400 POST /v1/tokens "$DOOR_TOKEN" '{"subject":"x","roles":"dba","ttl_secs":0}'
+expect_code 400 POST /v1/tokens "$DOOR_TOKEN" '{"subject":"x","roles":"dba","ttl_secs":9223372036854775807}'
+expect_code 400 POST /v1/tokens "$DOOR_TOKEN" '{"subject":"x","roles":"dba","ttl_secs":"10"}'
+expect_code 400 POST /v1/tokens "$DOOR_TOKEN" '{"subject":"x","roles":"dba","ttl_secs":1.5}'
+expect_code 400 POST /v1/targets "$DOOR_TOKEN" '{"name":"bad","address":"127.0.0.1:1","max_session_secs":9223372036854775807}'
+expect_code 400 POST /v1/targets "$DOOR_TOKEN" '{"name":"bad","address":"127.0.0.1:1","max_session_secs":-5}'
+expect_code 400 POST /v1/targets "$DOOR_TOKEN" '{"name":"bad","address":"127.0.0.1:1","require_approval":"true"}'
+expect_code 400 POST /v1/sessions/authorize "$DOOR_TOKEN" '{"target":["echo-open"]}'
 [ "$(jget "$(api POST /v1/tokens '{"subject":"svc","roles":"dba","no_expiry":true}')" expires_at)" = "0" ]
 if door token create --subject x --ttl -5 >/dev/null 2>&1; then fail "negative --ttl accepted"; fi
 
 BOB_ID="$(jget "$BOB_JSON" id)"
 door token revoke "$BOB_ID" | grep '"revoked":true' >/dev/null
-[ "$(http_code GET /v1/sessions "$BOB_TOK")" = "401" ]
+expect_code 401 GET /v1/sessions "$BOB_TOK"
 door token list | grep "\"id\":\"${BOB_ID}\"[^}]*\"revoked\":true" >/dev/null
 if door token revoke dtok_missing >/dev/null 2>&1; then fail "revoking unknown token succeeded"; fi
-[ "$(http_code POST /v1/tokens/dtok_missing/revoke "$DOOR_TOKEN" '{}')" = "404" ]
-
+expect_code 404 POST /v1/tokens/dtok_missing/revoke "$DOOR_TOKEN" '{}'
 # ============================================================================================
 # 8. Restarts on the same state DB.
 #    Without --dev, the well-known dev admin token is refused as --admin-token (exit 2).
@@ -411,7 +420,7 @@ start_nondev() {
 export DOOR_ADDR="http://127.0.0.1:${PORT2}"
 start_nondev
 grep 'revoked the well-known --dev admin token' "$TMP/server2.log" >/dev/null
-[ "$(http_code GET /v1/targets door-dev-admin)" = "401" ]
+expect_code 401 GET /v1/targets door-dev-admin
 export DOOR_TOKEN="$ADMIN2"
 TARGETS2="$(door targets list)"
 if echo "$TARGETS2" | grep '"hold-ssh"' >/dev/null; then fail "removed config target still present"; fi
@@ -481,10 +490,10 @@ start_admin() {
 start_admin smoke-admin-1
 wait_health "$DOOR_ADDR"
 [ -s "$TMP/anchor/fresh.anchor" ]
-[ "$(http_code GET /v1/whoami smoke-admin-1)" = "200" ]
+expect_code 200 GET /v1/whoami smoke-admin-1
 DOOR_TOKEN=smoke-admin-1 door audit --verify | grep '"ok":true' >/dev/null
-[ "$(http_code POST /v1/tokens/admin/revoke "$DOOR_TOKEN" '{}')" = "200" ]
-[ "$(http_code GET /v1/whoami smoke-admin-1)" = "401" ]
+expect_code 200 POST /v1/tokens/admin/revoke "$DOOR_TOKEN" '{}'
+expect_code 401 GET /v1/whoami smoke-admin-1
 stop_server
 start_admin smoke-admin-1
 wait_exit "$SERVER_PID"
@@ -493,8 +502,8 @@ SERVER_PID=""
 grep 'the configured admin token was revoked; set a new --admin-token / DOOR_ADMIN_TOKEN' "$TMP/server3.log" >/dev/null
 start_admin smoke-admin-2
 wait_health "$DOOR_ADDR"
-[ "$(http_code GET /v1/whoami smoke-admin-2)" = "200" ]
-[ "$(http_code GET /v1/whoami smoke-admin-1)" = "401" ]
+expect_code 200 GET /v1/whoami smoke-admin-2
+expect_code 401 GET /v1/whoami smoke-admin-1
 stop_server
 
 # ============================================================================================
