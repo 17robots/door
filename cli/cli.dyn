@@ -18,6 +18,10 @@ use kit "../deps/kit"
 use dcf "../deps/dcf"
 use schemas "../schemas"
 
+// The first door release with a signed SHA256SUMS.txt: self-update refuses it and every
+// later release unless SHA256SUMS.txt.minisig verifies against kit's release keys.
+const SelfUpdateMinSigned: str = "0.8.1"
+
 
 fn find_flag(args: [][]const u8, flag: str, fallback: str) str {
   i: usize = 0
@@ -101,7 +105,7 @@ pub fn run(arena: *mem.Arena, args: [][]const u8) i32 {
     return 0
   }
   if bytes.equal(cmd, "self-update") {
-    return kit.run_self_update(arena, "17robots/door", "door", core.door_version(), rest, "Restart running door servers to pick up the new binary.")
+    return kit.run_self_update(arena, "17robots/door", "door", core.door_version(), SelfUpdateMinSigned, rest, "Restart running door servers to pick up the new binary.")
   }
   if bytes.equal(cmd, "server") { return cmd_server(arena, rest) }
   if bytes.equal(cmd, "targets") { return cmd_targets(arena, rest) }
