@@ -2,193 +2,106 @@
 // Usage: door-site ROOT OUTPUT
 
 use "core/bytes"
-use "core/io"
-use "heap/container/array"
-use "heap/mem"
-use "heap/path"
-use "heap/strings"
-use "std/console"
-use "std/fs"
-use "std/process"
+use kitsite "../deps/kit/site"
 
-const MaxPageBytes: usize = 4 << 20
-const Assets: [3][]const u8 = ["site.css", "site.js", "favicon.svg"]
+const Tagline: []const u8 = "DCF-native Zero-Trust Identity-Aware Access Gateway for SSH, PostgreSQL, Redis, HTTP & TCP — Ed25519 Dial certs, JIT approvals, live kill-switch, and audited session recordings."
 
-fn make_dirs(scratch: *mem.Arena, base: []const u8, rel: []const u8) !io.IoErr {
-  dir := path.dirname(rel)
-  if dir.len == 0 || bytes.equal(dir, ".") { return }
-  current := base
-  parts := bytes.splitter(dir, "/")
-  for bytes.next(&parts) {
-    part := parts.item
-    if part.len == 0 { continue }
-    current = path.join(scratch, current, part)
-    try fs.make_directory(current)
-  }
-}
+const Logo: []const u8 = "<svg class=\"logo\" viewBox=\"0 0 32 32\" aria-hidden=\"true\"><rect width=\"32\" height=\"32\" rx=\"6\"/><path d=\"M10 25V8a2 2 0 0 1 2-2h8a2 2 0 0 1 2 2v17M7 25h18\"/><circle cx=\"18.5\" cy=\"16\" r=\"1.4\"/></svg>"
 
-fn first_line(text: []const u8) []const u8 {
-  line := bytes.trim(text[..(bytes.find_byte(text, '\n') catch text.len)])
-  if bytes.starts_with(line, "# ") { line = line[2..] }
-  return line
-}
+const HeroDoorSample: []const u8 = "// Declarative Zero-Trust targets & JIT break-glass policy (door.dcf)\nname = \"homelab-gateway\"\n\ntargets {\n  \"trackr-db\" {\n    protocol = \"postgres\"\n    address = \"10.20.0.21:5432\"\n    max_session_secs = 1800\n    require_approval = true\n    record_session = true\n    allowed_roles = [\"dba\", \"admin\"]\n  }\n  \"nas-1\" {\n    protocol = \"ssh\"\n    address = \"10.20.0.40:22\"\n    require_approval = true\n    record_session = true\n    allowed_roles = [\"admin\"]\n  }\n}\n"
 
-fn load_version(keep: *mem.Arena, scratch: *mem.Arena, root: []const u8) []const u8 {
-  mark := mem.arena_mark(scratch)
-  defer mem.arena_rewind(scratch, mark)
-  text := fs.read_all(scratch, path.join(scratch, root, "core/VERSION"), MaxPageBytes) catch {
-    return "0.1.0"
-  }
-  ver := bytes.trim(text)
-  if ver.len > 0 && ver[0] == 'v' { ver = ver[1..] }
-  if ver.len == 0 { return "0.1.0" }
-  return strings.clone(keep, ver)
-}
+const HeroCertSample: []const u8 = "// Short-lived Ed25519 access cert minted by Dial — zero static SSH keys!\n// $ door server --dial-addr http://10.20.0.10:8200 --config door.dcf\n// $ door connect trackr-db --listen-port 15432 --cert alice.cert.json\n\n{\n  type = \"dial-access-cert-v1\"\n  subject = \"alice\"\n  targets = [\"trackr-db\"]\n  ttl_secs = 300\n}\n"
 
-fn read_pages(keep: *mem.Arena, scratch: *mem.Arena, root: []const u8) []Page!io.IoErr {
-  pages := array.make_borrowing<Page>(keep)
-  listing := try fs.read_all(keep, path.join(keep, root, "site/nav.txt"), MaxPageBytes)
-  group: []const u8 = ""
-  lines := bytes.splitter(listing, "\n")
-  for bytes.next(&lines) {
-    line := lines.item
-    if bytes.trim(line).len == 0 || bytes.starts_with(line, "//") { continue }
-    if line[0] != ' ' {
-      group = bytes.trim(line)
-      continue
-    }
-    entry := bytes.trim(line)
-    gap := bytes.find(entry, "  ") catch entry.len
-    source := entry[..gap]
-    label := bytes.trim(entry[gap..])
+fn render_home(o: *kitsite.Out, site: *const kitsite.Site) {
+  kitsite.head(o, "", "Door — Zero-Trust Identity-Aware Access Gateway", Tagline)
+  kitsite.raw(o, "<body class=\"home\">\n")
+  kitsite.top_bar(o, site.cfg, "", "", false)
+  kitsite.raw(o, "<main id=\"dcf-content\">\n")
 
-    mark := mem.arena_mark(scratch)
-    text := try fs.read_all(scratch, path.join(scratch, root, source), MaxPageBytes)
-    title := strings.clone(keep, first_line(text))
-    mem.arena_rewind(scratch, mark)
+  kitsite.raw(o, "<section class=\"band band-hero\">\n<div class=\"band-inner hero\">\n<div class=\"pitch\">\n<a class=\"release-pill\" href=\"docs/getting-started.html\"><span class=\"dot\" aria-hidden=\"true\"></span><span>v")
+  kitsite.text(o, site.version)
+  kitsite.raw(o, "</span><span class=\"sep\" aria-hidden=\"true\">&#183;</span><span>Dial Ed25519 certs, JIT break-glass &amp; live kill-switch &#8594;</span></a>\n<h1>Door</h1>\n<p class=\"lead\">")
+  kitsite.text(o, Tagline)
+  kitsite.raw(o, "</p>\n<p class=\"actions\"><a class=\"button primary\" href=\"docs/getting-started.html\">Get Started</a><a class=\"button\" href=\"docs/targets-and-rbac.html\">Targets &amp; RBAC</a><a class=\"button\" href=\"docs/cli.html\">CLI Reference</a></p>\n")
+  kitsite.raw(o, "<div class=\"hero-install\">\n<div class=\"install-box\"><span class=\"prompt\" aria-hidden=\"true\">$</span><code id=\"door-install-cmd\">mise use -g github:17robots/door@")
+  kitsite.text(o, site.version)
+  kitsite.raw(o, "</code><button type=\"button\" class=\"install-copy\" data-copy-target=\"door-install-cmd\" aria-label=\"Copy install command\">Copy</button></div>\n<p class=\"install-meta\">293 KB single native binary &#183; Embedded Web Console (/ui) &#183; Full-duplex audited TCP proxy</p>\n</div>\n</div>\n")
 
-    if label.len == 0 { label = title }
-    array.push(&pages, Page{
-      source: source,
-      output: output_path(keep, source),
-      section: page_section(group),
-      group: group,
-      label: label,
-      title: title,
-    })
-  }
-  return pages.items
-}
+  kitsite.raw(o, "<div class=\"hero-code\">\n<div class=\"hero-window\">\n<div class=\"hero-chrome\"><span class=\"dots\" aria-hidden=\"true\"><i></i><i></i><i></i></span><div class=\"hero-tabs\" role=\"tablist\" aria-label=\"Door examples\"><button type=\"button\" role=\"tab\" aria-selected=\"true\" class=\"hero-tab active\" data-tab=\"door\">door.dcf</button><button type=\"button\" role=\"tab\" aria-selected=\"false\" class=\"hero-tab\" data-tab=\"cert\">dial cert</button></div><span class=\"chrome-tag\">Zero-Trust</span></div>\n")
+  kitsite.raw(o, "<div class=\"hero-pane\" data-pane=\"door\"><div class=\"code\" data-lang=\"dcf\"><pre><code>")
+  kitsite.highlight_dcf(o, bytes.trim_right(HeroDoorSample))
+  kitsite.raw(o, "</code></pre></div></div>\n")
+  kitsite.raw(o, "<div class=\"hero-pane\" data-pane=\"cert\" hidden><div class=\"code\" data-lang=\"dcf\"><pre><code>")
+  kitsite.highlight_dcf(o, bytes.trim_right(HeroCertSample))
+  kitsite.raw(o, "</code></pre></div></div>\n")
+  kitsite.raw(o, "<div class=\"hero-term\"><span class=\"t-prompt\">$</span> <span class=\"t-cmd\">door connect trackr-db --listen-port 15432</span><span class=\"t-out\">tunnel ready on 127.0.0.1:15432 · recording ON</span></div>\n</div>\n</div>\n</div>\n")
 
-fn build_page(site: *Site, keep: *mem.Arena, scratch: *mem.Arena, index: usize) !io.IoErr {
-  mark := mem.arena_mark(scratch)
-  defer mem.arena_rewind(scratch, mark)
-  page := site.pages[index]
-  source := try fs.read_all(scratch, path.join(scratch, site.root, page.source), MaxPageBytes)
-  r := Render{
-    site: site,
-    page: index,
-    keep: keep,
-    scratch: scratch,
-    headings: array.make_borrowing<Heading>(scratch),
-    ids: array.make_in<[]const u8>(scratch),
-  }
-  add_entry(&r, "", page.title)
-  body := out(scratch)
-  markdown(&r, &body, source)
-  html := out(scratch)
-  page_frame(&r, &html, written(&body))
-  try make_dirs(scratch, site.output, page.output)
-  try fs.write_all(path.join(scratch, site.output, page.output), written(&html))
-}
+  kitsite.raw(o, "<div class=\"band-inner\">\n<div class=\"stats-bar\">\n")
+  kitsite.raw(o, "<div class=\"stat\"><span class=\"stat-n\">Ed25519</span><span class=\"stat-l\">Auto-Trusted Dial PKI Access Certs</span></div>\n")
+  kitsite.raw(o, "<div class=\"stat\"><span class=\"stat-n\">JIT</span><span class=\"stat-l\">Break-Glass Peer Approval Gate</span></div>\n")
+  kitsite.raw(o, "<div class=\"stat\"><span class=\"stat-n\">KILL</span><span class=\"stat-l\">1-Click Live Session Termination</span></div>\n")
+  kitsite.raw(o, "<div class=\"stat\"><span class=\"stat-n\">SHA-256</span><span class=\"stat-l\">Tamper-Evident Audit Chain &amp; Transcripts</span></div>\n")
+  kitsite.raw(o, "</div>\n</div>\n</section>\n")
 
-fn build_home(site: *Site, scratch: *mem.Arena) !io.IoErr {
-  mark := mem.arena_mark(scratch)
-  defer mem.arena_rewind(scratch, mark)
-  html := out(scratch)
-  home(&html, site)
-  try fs.write_all(path.join(scratch, site.output, "index.html"), written(&html))
-}
+  kitsite.raw(o, "<section class=\"band band-why\">\n<div class=\"band-inner\">\n<h2 class=\"band-title\">Why Door?</h2>\n<div class=\"why-grid\">\n")
+  kitsite.raw(o, "<div class=\"why-card\"><span class=\"why-num\">01</span><h3>Zero Exposed Private Ports</h3><p>Keep SSH, PostgreSQL, Redis, and your NAS completely isolated inside private VLANs. Clients authenticate to Door and get single-use, time-bounded local tunnels.</p></div>\n")
+  kitsite.raw(o, "<div class=\"why-card\"><span class=\"why-num\">02</span><h3>Cryptographic Dial Certs &amp; JIT</h3><p>Pass <code>--dial-addr</code> and Door automatically trusts Dial's Ed25519 Root CA. Require peer approval on production databases and NAS hosts before any socket opens.</p></div>\n")
+  kitsite.raw(o, "<div class=\"why-card\"><span class=\"why-num\">03</span><h3>Full Visibility &amp; Instant Kill-Switch</h3><p>Watch active sessions in the embedded Web Console at <code>/ui</code>, sever any live TCP tunnel immediately, inspect recorded transcripts, and verify the SHA-256 audit chain.</p></div>\n")
+  kitsite.raw(o, "</div>\n</div>\n</section>\n")
 
-fn build_search(site: *Site, scratch: *mem.Arena) !io.IoErr {
-  mark := mem.arena_mark(scratch)
-  defer mem.arena_rewind(scratch, mark)
-  o := out(scratch)
-  raw(&o, "{\"pages\":[")
-  for index in 0..site.pages.len {
-    page := site.pages[index]
-    if index != 0 { raw(&o, ",\n") }
-    raw(&o, "[")
-    json_string(&o, page.label)
-    raw(&o, ",")
-    json_string(&o, page.output)
-    raw(&o, ",")
-    json_string(&o, page.group)
-    raw(&o, "]")
-  }
-  raw(&o, "],\n\"entries\":[")
-  for index in 0..site.entries.items.len {
-    entry := site.entries.items[index]
-    if index != 0 { raw(&o, ",\n") }
-    raw(&o, "[")
-    number(&o, entry.page)
-    raw(&o, ",")
-    json_string(&o, entry.anchor)
-    raw(&o, ",")
-    json_string(&o, entry.title)
-    raw(&o, ",")
-    json_string(&o, entry.excerpt)
-    raw(&o, "]")
-  }
-  raw(&o, "]}\n")
-  try fs.write_all(path.join(scratch, site.output, "search.json"), written(&o))
-}
+  kitsite.raw(o, "<section class=\"band band-build\">\n<div class=\"band-inner\">\n<h2 class=\"band-title\">Built for Homelabs &amp; Production Edges</h2>\n<p class=\"band-sub\">One 293 KB pure-Dyn binary replacing HashiCorp Boundary, Teleport, and static SSH bastions.</p>\n<div class=\"domain-grid\">\n")
+  kitsite.feature_card(o, "docs/targets-and-rbac.html", "Declarative Targets & RBAC", "Define SSH, Postgres, HTTP, TCP & UDP targets in `door.dcf` with role scoping, revocable tokens, and Dial Ed25519 cert verification.", "Targets & RBAC")
+  kitsite.feature_card(o, "docs/jit-and-auditing.html", "JIT Break-Glass & Recordings", "Enforce peer review before opening sensitive tunnels, capture printable session transcripts, and terminate active connections live.", "JIT & Auditing")
+  kitsite.feature_card(o, "docs/cli.html", "CLI & REST API Reference", "Every CLI command, wire protocol detail, and HTTP endpoint for scripting and CI/CD automation.", "CLI Reference")
+  kitsite.feature_card(o, "security.html", "Zero-Trust Security Model", "Single-use SHA-256 hashed grants, replay rejection, Ed25519 verification, and tamper-evident audit chains.", "Security Policy")
+  kitsite.raw(o, "</div>\n</div>\n</section>\n")
 
-fn copy_assets(site: *const Site, scratch: *mem.Arena) !io.IoErr {
-  mark := mem.arena_mark(scratch)
-  defer mem.arena_rewind(scratch, mark)
-  buffer := mem.push_bytes(scratch, 64 * mem.KiB)
-  for name in Assets {
-    from := path.join(scratch, site.root, path.join(scratch, "site/assets", name))
-    _ = try fs.copy_file(from, path.join(scratch, site.output, name), buffer)
-  }
-}
+  kitsite.raw(o, "<section class=\"band band-ecosystem\">\n<div class=\"band-inner\">\n<h2 class=\"band-title\">The 17robots Stack</h2>\n<p class=\"band-sub\">Six single-binary pure-Dyn tools sharing one typed config language — zero YAML, zero HCL, zero runtimes.</p>\n<div class=\"eco-grid\">\n")
+  kitsite.eco_card(o, "https://17robots.github.io/dcf/", "Config", "DCF", "Typed configuration language with schemas, units, use/extend composition, and a built-in LSP.", "dcf check · dcf lsp")
+  kitsite.eco_card(o, "https://17robots.github.io/dam/", "IaC", "Dam", "Declarative Infrastructure as Code with bare-metal SSH/nftables/NFS provisioning & cloud plugins.", "dam plan · dam apply")
+  kitsite.eco_card(o, "https://17robots.github.io/desk/", "Orchestrator", "Desk", "Multi-node container & workload orchestrator with CSI volumes, GPUs, Web Console & KMS.", "desk apply · desk ui")
+  kitsite.eco_card(o, "https://17robots.github.io/dial/", "Secrets", "Dial", "Secrets Manager, Vault-compatible Transit KMS, Internal Ed25519 PKI CA & Personal 2FA Vault.", "dial run · dial pki")
+  kitsite.raw(o, "</div>\n</div>\n</section>\n")
 
-fn report(where: []const u8, err: io.IoErr) i32 {
-  console.eprintln("door-site: {}: {}", where, err)
-  return 1
+  kitsite.raw(o, "</main>\n<div class=\"band-foot\"><div class=\"band-inner\">\n<div class=\"foot-grid\">\n")
+  kitsite.raw(o, "<div class=\"foot-brand\"><div class=\"brand\">")
+  kitsite.raw(o, Logo)
+  kitsite.raw(o, "<span>Door</span></div><p>Pure-Dyn Zero-Trust Access Gateway (v")
+  kitsite.text(o, site.version)
+  kitsite.raw(o, "). Built in Dyn with zero runtime dependencies.</p></div>\n")
+  kitsite.raw(o, "<div class=\"foot-col\"><h4>Guide</h4><ul><li><a href=\"docs/getting-started.html\">Getting started</a></li><li><a href=\"docs/targets-and-rbac.html\">Targets, RBAC &amp; Dial certs</a></li><li><a href=\"docs/jit-and-auditing.html\">JIT, recordings &amp; kill-switch</a></li></ul></div>\n")
+  kitsite.raw(o, "<div class=\"foot-col\"><h4>Reference</h4><ul><li><a href=\"docs/cli.html\">CLI &amp; API reference</a></li><li><a href=\"security.html\">Security &amp; cryptography</a></li></ul></div>\n")
+  kitsite.raw(o, "<div class=\"foot-col\"><h4>17robots</h4><ul><li><a href=\"https://17robots.github.io/dyn/\">Dyn Language</a></li><li><a href=\"https://17robots.github.io/dcf/\">DCF Config</a></li><li><a href=\"https://17robots.github.io/dam/\">Dam IaC</a></li><li><a href=\"https://17robots.github.io/desk/\">Desk Orchestrator</a></li><li><a href=\"https://17robots.github.io/dial/\">Dial Secrets</a></li></ul></div>\n")
+  kitsite.raw(o, "</div>\n</div></div>\n</body>\n</html>\n")
 }
 
 fn main() i32 {
-  program := process.start()
-  if program.args.len != 3 {
-    console.eprintln("usage: door-site ROOT OUTPUT")
-    return 2
+  top_tabs: [4]kitsite.NavLink = [
+    kitsite.NavLink{ href: "docs/getting-started.html#install", label: "Install", section: "" },
+    kitsite.NavLink{ href: "docs/getting-started.html", label: "Guide", section: "guide" },
+    kitsite.NavLink{ href: "docs/jit-and-auditing.html", label: "JIT & Audit", section: "" },
+    kitsite.NavLink{ href: "docs/cli.html", label: "Reference", section: "reference" },
+  ]
+  side_links: [4]kitsite.NavLink = [
+    kitsite.NavLink{ href: "https://17robots.github.io/dcf/", label: "DCF Config", section: "" },
+    kitsite.NavLink{ href: "https://17robots.github.io/dam/", label: "Dam IaC", section: "" },
+    kitsite.NavLink{ href: "https://17robots.github.io/desk/", label: "Desk Orchestrator", section: "" },
+    kitsite.NavLink{ href: "https://17robots.github.io/dial/", label: "Dial Secrets", section: "" },
+  ]
+  path_overrides: [1]kitsite.PathRule = [
+    kitsite.PathRule{ source: "SECURITY.md", output: "security.html" },
+  ]
+  cfg := kitsite.Config{
+    tool: "door",
+    brand: "Door",
+    repository: "https://github.com/17robots/door",
+    tagline: Tagline,
+    logo_svg: Logo,
+    search_placeholder: "Search Door docs...",
+    default_version: "0.1.0",
+    top_tabs: top_tabs[..],
+    side_links: side_links[..],
+    path_overrides: path_overrides[..],
   }
-  root := program.args[1]
-  output := program.args[2]
-  keep := program.arena
-  scratch := mem.arena_alloc(0)
-  defer mem.arena_release(scratch)
-
-  version := load_version(keep, scratch, root)
-  pages := read_pages(keep, scratch, root) catch err { return report("site/nav.txt", err) }
-  site := Site{
-    root: root,
-    output: output,
-    version: version,
-    pages: pages,
-    entries: array.make_borrowing<Entry>(keep),
-  }
-  fs.make_directory(output) catch err { return report(output, err) }
-  docs_dir := path.join(keep, output, "docs")
-  fs.make_directory(docs_dir) catch err { return report(docs_dir, err) }
-  for index in 0..pages.len {
-    build_page(&site, keep, scratch, index) catch err { return report(pages[index].source, err) }
-  }
-  build_home(&site, scratch) catch err { return report("index.html", err) }
-  build_search(&site, scratch) catch err { return report("search.json", err) }
-  copy_assets(&site, scratch) catch err { return report("site/assets", err) }
-  console.println("Door v{}: {} pages, {} search entries -> {}", version, pages.len + 1, site.entries.items.len, output)
-  return 0
+  return kitsite.run(&cfg, render_home)
 }

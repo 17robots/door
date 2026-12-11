@@ -1,0 +1,75 @@
+//@schema $deck/deck.schema.dcf
+// Task recipes for door (replaces justfile). Run `deck list` to see available recipes.
+
+shell = [bash, "-euo", pipefail, "-c"]
+default = verify
+
+vars {
+  dyn { env = DYN, default = "mise exec -- dyn" }
+  dcf { env = DCF, default = "mise exec -- dcf" }
+}
+
+recipes {
+  deps {
+    doc = "Fetch Dyn dependencies"
+    sh = "{{dyn}} get"
+  }
+
+  check {
+    doc = "Typecheck door for host and macOS arm64"
+    steps {
+      host  { sh = "{{dyn}} check ." }
+      macos { sh = "{{dyn}} check . --target aarch64-macos" }
+    }
+  }
+
+  vet {
+    doc = "Run static analysis on door"
+    sh = "{{dyn}} vet ."
+  }
+
+  test {
+    doc = "Run unit tests"
+    sh = "{{dyn}} test core"
+  }
+
+  schemas {
+    doc = "Validate the DCF config schema"
+    sh = "{{dcf}} schema schemas/config.schema.dcf"
+  }
+
+  build {
+    doc = "Build debug binary into build/door"
+    sh = "mkdir -p build && {{dyn}} build . --output build/door"
+  }
+
+  release {
+    doc = "Build optimized release binary into build/door"
+    sh = "mkdir -p build && {{dyn}} build . --release --output build/door"
+  }
+
+  fmt {
+    doc = "Format all Dyn sources"
+    sh = "{{dyn}} fmt ."
+  }
+
+  site {
+    doc = "Build the static documentation site into build/site"
+    sh = """
+      mkdir -p build
+      {{dyn}} build site --release --output build/door-site
+      ./build/door-site . build/site
+    """
+  }
+
+  smoke {
+    doc = "Run live end-to-end suite against the release binary"
+    deps = [release]
+    cmd = ["./scripts/smoke.sh", "./build/door"]
+  }
+
+  verify {
+    doc = "Run vet, unit tests, release build, and live smoke suite"
+    deps = [vet, test, smoke]
+  }
+}

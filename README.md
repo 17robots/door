@@ -33,7 +33,7 @@ Then follow [Getting started](docs/getting-started.md). Every command, environme
 ## Build & Verify
 
 ```bash
-just verify    # vet, unit tests, release build, scripts/smoke.sh
+deck run verify    # vet, unit tests, release build, scripts/smoke.sh
 ```
 
 ## Verifying a release

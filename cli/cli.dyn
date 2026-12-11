@@ -15,7 +15,6 @@ use "std/process"
 use "std/time"
 use core "../core"
 use kit "../deps/kit"
-use dcf "../deps/dcf"
 use schemas "../schemas"
 
 // The first door release with a signed SHA256SUMS.txt: self-update refuses it and every
@@ -85,7 +84,7 @@ pub fn run(arena: *mem.Arena, args: [][]const u8) i32 {
   // `--help` / `-h` on any subcommand prints its usage and exits before any side effect
   // (no state DB, no listener, no gateway call). self-update has its own --help.
   if bytes.equal(cmd, "help") && rest.len > 0 && print_command_usage(rest[0]) { return 0 }
-  if wants_help(rest) && !bytes.equal(cmd, "self-update") && print_command_usage(cmd) { return 0 }
+  if wants_help(rest) && !bytes.equal(cmd, "self-update") && !bytes.equal(cmd, "schemas") && print_command_usage(cmd) { return 0 }
   // A peer that vanishes mid-write (OpenSSL writes with plain send) must be an error, not a signal.
   core.ignore_sigpipe()
   // How every client command checks the gateway's TLS certificate (https:// servers).
@@ -115,13 +114,7 @@ pub fn run(arena: *mem.Arena, args: [][]const u8) i32 {
   if bytes.equal(cmd, "token") { return cmd_token(arena, rest) }
   if bytes.equal(cmd, "connector") { return cmd_connector(arena, rest) }
   if bytes.equal(cmd, "audit") { return cmd_audit(arena, rest) }
-  if bytes.equal(cmd, "schemas") {
-    if rest.len > 0 {
-      console.eprintln("usage: door schemas")
-      return 2
-    }
-    return cmd_schemas(arena)
-  }
+  if bytes.equal(cmd, "schemas") { return cmd_schemas(arena, rest) }
   if bytes.equal(cmd, "validate") { return cmd_validate(arena, rest) }
 
   console.eprintln("error: unknown command '{}'", cmd)
@@ -143,7 +136,7 @@ fn print_usage() {
   console.println("  door token    create [--subject S] [--roles R] [--ttl SECS|--no-expiry] | list | revoke <id>")
   console.println("  door audit    [--verify] | reanchor --confirm <head_hash>")
   console.println("  door validate <door.dcf>")
-  console.println("  door schemas")
+  console.println("  door schemas  [DIR]")
   console.println("  door self-update [VERSION] [--check] [--force]")
   console.println("")
   console.println("Client TLS (https:// gateways): --ca FILE | DOOR_CA, --pin sha256:HEX | DOOR_PIN (default: system roots)")
@@ -223,7 +216,7 @@ fn print_command_usage(cmd: str) bool {
     return true
   }
   if bytes.equal(cmd, "schemas") {
-    console.println("usage: door schemas   (writes the DCF schema under $HOME/.door/schemas)")
+    console.println("usage: door schemas [DIR]   (writes the DCF schema under $HOME/.door/schemas or DIR)")
     return true
   }
   if bytes.equal(cmd, "version") || bytes.equal(cmd, "--version") {
@@ -1087,65 +1080,11 @@ fn cmd_audit(arena: *mem.Arena, args: [][]const u8) i32 {
 }
 
 
-fn register_dcf_prefix(arena: *mem.Arena, prefix_name: str, schema_dir: str) {
-  empty_e: []u8
-  xdg := process.environment(arena, "XDG_CONFIG_HOME") catch empty_e
-  reg_dir: str = ""
-  if xdg.len > 0 {
-    reg_dir = strings.format(arena, "{}/dcf", xdg)
-  } else {
-    home := process.environment(arena, "HOME") catch empty_e
-    if home.len == 0 { return }
-    reg_dir = strings.format(arena, "{}/.config/dcf", home)
-  }
-  _ = fs.make_directory_all(reg_dir) catch {}
-  reg := strings.format(arena, "{}/prefixes.dcf", reg_dir)
-  b := strings.Builder{ arena: arena }
-  strings.push(&b, "// Schema prefixes for dcf check & dcf lsp (usage: //@schema $<name>/<schema>)\n")
-  wrote := false
-  if fs.exists(reg) {
-    src := fs.read_all(arena, reg, 256 * mem.KiB) catch empty_e
-    if src.len > 0 {
-      problem: dcf.Problem
-      _ = problem
-      tree := dcf.parse_tree(arena, src, &problem) catch nil
-      if tree != nil && dcf.kind(tree) == .Table {
-        m := tree.first
-        for m != nil {
-          if dcf.kind(m) == .String && m.key.len > 0 {
-            if bytes.equal(m.key, prefix_name) {
-              strings.push(&b, strings.format(arena, "{} = \"{}\"\n", prefix_name, schema_dir))
-              wrote = true
-            } else {
-              strings.push(&b, strings.format(arena, "{} = \"{}\"\n", m.key, m.text))
-            }
-          }
-          m = m.next
-        }
-      }
-    }
-  }
-  if !wrote {
-    strings.push(&b, strings.format(arena, "{} = \"{}\"\n", prefix_name, schema_dir))
-  }
-  _ = fs.write_all(reg, strings.bytes(&b)) catch {}
-}
-
-fn cmd_schemas(arena: *mem.Arena) i32 {
-  empty_h: []u8
-  home := process.environment(arena, "HOME") catch empty_h
-  dir: str = ".door/schemas"
-  if home.len > 0 { dir = strings.format(arena, "{}/.door/schemas", home) }
-  _ = fs.make_directory_all(dir) catch {}
-  _ = fs.write_all(strings.format(arena, "{}/config.schema.dcf", dir), schemas.ConfigSchemaSrc) catch {
-    console.eprintln("error: failed to write schema in '{}'", dir)
-    return 1
-  }
-  _ = fs.write_all(strings.format(arena, "{}/.version", dir), core.door_version()) catch {}
-  register_dcf_prefix(arena, "door", dir)
-  console.println("installed DCF schemas for dcf lsp -> $door/config")
-  console.println("add at top of door.dcf: //@schema $door/config")
-  return 0
+fn cmd_schemas(arena: *mem.Arena, args: [][]const u8) i32 {
+  files: [1]kit.SchemaFile = [
+    kit.SchemaFile{ rel_path: "config.schema.dcf", content: schemas.ConfigSchemaSrc },
+  ]
+  return kit.run_schemas_cmd(arena, "door", core.door_version(), "config", "", files[..], args)
 }
 
 fn cmd_validate(arena: *mem.Arena, args: [][]const u8) i32 {

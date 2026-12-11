@@ -138,9 +138,11 @@ help_check connector run --gateway 127.0.0.1:1 --insecure-dev --help
 help_check targets add x 127.0.0.1:1 -h
 help_check connect echo-open --listen-port "$H_LISTEN" --help
 help_check help server
-# `door schemas` takes no arguments.
-in_helpdir schemas install
-[ "$EXIT_RC" = "2" ] || fail "door schemas install exited $EXIT_RC"
+# `door schemas` rejects unknown flags and extra positional args without writing anything.
+in_helpdir schemas --bogus
+[ "$EXIT_RC" = "2" ] || fail "door schemas --bogus exited $EXIT_RC"
+in_helpdir schemas dir1 dir2
+[ "$EXIT_RC" = "2" ] || fail "door schemas dir1 dir2 exited $EXIT_RC"
 # Listener options that are not usable are refused before anything starts: a --bind that is
 # not an IP address, has a zone id, or is on no interface of this host (192.0.2.1 is reserved
 # for documentation), and a port that is not a number.

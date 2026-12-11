@@ -18,7 +18,7 @@ Or build from source with `dyn`:
 ```bash
 git clone https://github.com/17robots/door
 cd door
-just release
+deck run release
 ```
 
 ## Quick Start
