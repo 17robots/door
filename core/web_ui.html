@@ -1,358 +1,1635 @@
 <!DOCTYPE html>
-<html lang="en">
+<html lang="en" data-app="door">
 <head>
 <meta charset="utf-8" />
 <meta name="viewport" content="width=device-width,initial-scale=1" />
-<title>Door — Zero-Trust Identity-Aware Access Gateway</title>
+<title>door — Zero-Trust Identity-Aware Access Gateway</title>
+<link rel="stylesheet" href="/ui/style.css" />
 <style>
-  :root {
-    --bg: #0b0f17; --panel: #121826; --panel2: #182032; --border: #263147;
-    --text: #e6edf7; --muted: #8fa0bc; --accent: #58a6ff; --green: #3fb950;
-    --red: #f85149; --amber: #d29922; --purple: #a371f7; --term: #070a10;
-    --mono: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
-  }
-  * { box-sizing: border-box; }
-  body { margin: 0; font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; background: var(--bg); color: var(--text); }
-  header { display: flex; align-items: center; justify-content: space-between; padding: 14px 24px; background: var(--panel); border-bottom: 1px solid var(--border); position: sticky; top: 0; z-index: 10; }
-  .brand { display: flex; align-items: center; gap: 10px; font-weight: 700; font-size: 16px; }
-  .badge { font-size: 11px; padding: 2px 8px; border-radius: 99px; font-weight: 600; background: #1e2d4a; color: var(--accent); border: 1px solid #2b4470; display: inline-block; }
-  .badge.ok { background: #132c1d; color: var(--green); border-color: #215736; }
-  .badge.err { background: #361618; color: var(--red); border-color: #6b2429; }
-  .badge.warn { background: #33270d; color: var(--amber); border-color: #644b15; }
-  nav { display: flex; gap: 6px; padding: 10px 24px; background: var(--panel); border-bottom: 1px solid var(--border); flex-wrap: wrap; }
-  nav button { background: transparent; color: var(--muted); border: 1px solid transparent; padding: 7px 14px; border-radius: 7px; cursor: pointer; font-weight: 600; font-size: 13px; }
-  nav button.active { background: var(--panel2); color: var(--text); border-color: var(--border); }
-  main { max-width: 1360px; margin: 22px auto; padding: 0 24px 60px; }
-  .card { background: var(--panel); border: 1px solid var(--border); border-radius: 10px; padding: 16px 18px; margin-bottom: 16px; }
-  .card h3 { margin: 0 0 10px; font-size: 12px; text-transform: uppercase; letter-spacing: 0.6px; color: var(--muted); }
-  table { width: 100%; border-collapse: collapse; background: var(--panel); border: 1px solid var(--border); border-radius: 10px; overflow: hidden; margin-bottom: 18px; }
-  th, td { text-align: left; padding: 10px 14px; border-bottom: 1px solid var(--border); font-size: 13px; }
-  th { background: var(--panel2); color: var(--muted); font-size: 11px; text-transform: uppercase; }
-  tr:last-child td { border-bottom: none; }
-  .row { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; }
-  .mono { font-family: var(--mono); font-size: 12px; }
-  .sub { font-size: 12px; color: var(--muted); }
-  input, select { background: var(--bg); color: var(--text); border: 1px solid var(--border); padding: 8px 11px; border-radius: 7px; font-size: 13px; }
-  .btn { background: var(--panel2); color: var(--text); border: 1px solid var(--border); padding: 6px 11px; border-radius: 6px; cursor: pointer; font-size: 12px; font-weight: 600; }
-  .btn:hover { border-color: var(--accent); color: var(--accent); }
-  .btn.primary { background: #1f6feb; border-color: #388bfd; color: #fff; }
-  .btn.success { background: #1c6b35; border-color: #2ea043; color: #fff; }
-  .btn.danger { border-color: #6b2429; color: var(--red); }
-  .hidden { display: none !important; }
-  .box { max-width: 440px; margin: 80px auto; background: var(--panel); border: 1px solid var(--border); border-radius: 12px; padding: 26px; }
-  pre { background: var(--term); border: 1px solid var(--border); border-radius: 8px; padding: 12px; overflow: auto; font-family: var(--mono); font-size: 12px; max-height: 280px; white-space: pre-wrap; }
-  .toast { position: fixed; bottom: 20px; right: 20px; background: var(--panel2); border: 1px solid var(--border); padding: 11px 16px; border-radius: 8px; font-size: 13px; z-index: 99; }
+  .filter-bar { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+  .filter-bar input[type="text"], .filter-bar select { padding: 5px 9px; font-size: 12.5px; }
+  .seg { display: inline-flex; border: 1px solid var(--k-line-strong); border-radius: var(--k-radius-sm); overflow: hidden; }
+  .seg button { border: none; border-right: 1px solid var(--k-line); background: var(--k-raised); color: var(--k-fg-soft); padding: 4px 10px; font: inherit; font-size: 12px; font-weight: 600; cursor: pointer; }
+  .seg button:last-child { border-right: none; }
+  .seg button.active { background: var(--k-accent-soft); color: var(--k-fg); }
+  .role-pills { display: flex; flex-wrap: wrap; gap: 4px; }
+  .hash-cell { cursor: pointer; color: var(--k-accent); }
+  .hash-cell:hover { text-decoration: underline; }
+  .user-meta { display: flex; flex-direction: column; gap: 3px; min-width: 0; }
+  .user-sub { font-weight: 700; color: var(--k-fg); font-family: var(--k-mono); font-size: 12px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .secret-block { display: flex; flex-direction: column; gap: 8px; width: 100%; }
+  .secret-row { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+  .secret-val { flex: 1; min-width: 220px; background: var(--k-code); border: 1px solid var(--k-line); border-radius: var(--k-radius-sm); padding: 7px 10px; font-family: var(--k-mono); font-size: 12px; word-break: break-all; }
+  .inline-panel { border-color: var(--k-accent-line); }
 </style>
+<script>
+(function () {
+  try {
+    var t = localStorage.getItem("door_theme") || localStorage.getItem("kit_theme");
+    if (t === "dark" || t === "light" || t === "warm") document.documentElement.setAttribute("data-theme", t);
+  } catch (_) {}
+})();
+</script>
 </head>
 <body>
-<header>
-  <div class="brand">
-    <span>DOOR</span>
-    <span class="badge">Zero-Trust Access Gateway v0.1</span>
-    <span id="hdr-tunnel" class="badge ok hidden">tunnel</span>
-  </div>
-  <div class="row">
-    <button id="btn-refresh" class="btn hidden" onclick="refreshAll()">Refresh</button>
-    <button id="btn-logout" class="btn danger hidden" onclick="logout()">Sign out</button>
-  </div>
-</header>
 
-<div id="view-login" class="box">
-  <h2 style="margin:0 0 8px;">Sign in to Door Gateway</h2>
-  <p class="sub" style="margin:0 0 16px;">Enter a Door bearer token (<code>drt1...</code> or admin token).</p>
-  <div class="row" style="flex-direction:column;align-items:stretch;gap:10px;">
-    <input id="inp-token" type="password" placeholder="Door token..." onkeydown="if(event.key==='Enter')login()" />
-    <button class="btn primary" onclick="login()">Connect</button>
-    <div id="login-err" class="sub" style="color:var(--red)"></div>
+<!-- Login View -->
+<div id="view-login" class="auth-wrap">
+  <div class="auth-box">
+    <div class="brand-row" style="padding:0 0 14px;margin-bottom:16px;">
+      <div class="brand-left">
+        <span class="brand-mark">do</span>
+        <span>door</span>
+      </div>
+      <span id="login-ver" class="ver">gateway</span>
+    </div>
+    <h2>Sign in to door</h2>
+    <p>Enter a Door bearer token (<code>drt1...</code> or bootstrap admin token) to access the zero-trust control plane.</p>
+    <form id="form-login" class="stack">
+      <label class="field">
+        <span>Bearer Token</span>
+        <input id="inp-token" type="password" autocomplete="off" placeholder="drt1..." required />
+      </label>
+      <button type="submit" class="btn primary">Connect to Gateway</button>
+      <div id="login-err" class="error hidden"></div>
+    </form>
+    <div class="row" style="justify-content:space-between;margin-top:18px;padding-top:12px;border-top:1px solid var(--k-line);">
+      <span id="login-health" class="faint">Checking gateway…</span>
+      <div class="theme-row" style="width:156px;">
+        <button type="button" data-theme-set="dark">Dark</button>
+        <button type="button" data-theme-set="light">Light</button>
+        <button type="button" data-theme-set="warm">Warm</button>
+      </div>
+    </div>
   </div>
 </div>
 
-<div id="view-app" class="hidden">
-  <nav>
-    <button class="active" data-tab="targets" onclick="switchTab('targets')">Targets</button>
-    <button data-tab="sessions" onclick="switchTab('sessions')">Live Sessions &amp; Recordings</button>
-    <button data-tab="requests" onclick="switchTab('requests')">JIT Approvals</button>
-    <button data-tab="connectors" onclick="switchTab('connectors')">Connectors</button>
-    <button data-tab="audit" onclick="switchTab('audit')">Tokens &amp; Audit</button>
-  </nav>
-  <main>
-    <section id="tab-targets">
-      <div class="card">
-        <h3>Register Zero-Trust Target</h3>
-        <div class="row">
-          <input id="t-name" placeholder="Name (e.g. prod-db)" />
-          <select id="t-proto"><option>tcp</option><option>ssh</option><option>postgres</option><option>redis</option><option>http</option><option>udp</option><option>tcp+udp</option></select>
-          <input id="t-addr" placeholder="Private Address (10.0.1.20:5432)" style="min-width:220px;" />
-          <input id="t-roles" placeholder="Allowed roles (admin,dba)" value="admin" />
-          <input id="t-via" placeholder="Via connectors (optional: edge-a,edge-b)" />
-          <label class="sub"><input id="t-appr" type="checkbox" /> JIT Approval</label>
-          <button class="btn primary" onclick="addTarget()">Save Target</button>
+<!-- Main App Shell -->
+<div id="view-app" class="shell hidden">
+  <aside class="sidebar">
+    <div>
+      <div class="brand-row">
+        <div class="brand-left">
+          <span class="brand-mark">do</span>
+          <span>door</span>
         </div>
+        <span id="sb-ver" class="ver">…</span>
       </div>
-      <table>
-        <thead><tr><th>Target</th><th>Protocol</th><th>Private Address</th><th>Allowed Roles</th><th>JIT / Recording</th><th>Connect Command</th><th>Actions</th></tr></thead>
-        <tbody id="tbl-targets"></tbody>
-      </table>
-    </section>
 
-    <section id="tab-sessions" class="hidden">
-      <div id="rec-card" class="card hidden">
-        <div class="row" style="justify-content:space-between;margin-bottom:8px;">
-          <h3 id="rec-title" style="margin:0;">Session Recording</h3>
-          <button class="btn" onclick="document.getElementById('rec-card').classList.add('hidden')">Close</button>
+      <div class="nav-group">
+        <div class="nav-label">Access</div>
+        <button type="button" class="nav-item active" data-tab="targets">
+          <span>Targets</span>
+          <span id="cnt-targets" class="nav-count">0</span>
+        </button>
+        <button type="button" class="nav-item" data-tab="requests">
+          <span>JIT Approvals</span>
+          <span id="cnt-requests" class="nav-count">0</span>
+        </button>
+        <button type="button" class="nav-item" data-tab="connectors">
+          <span>Connectors</span>
+          <span id="cnt-connectors" class="nav-count">0</span>
+        </button>
+      </div>
+
+      <div class="nav-group" style="margin-top:8px;">
+        <div class="nav-label">Observability &amp; Auth</div>
+        <button type="button" class="nav-item" data-tab="sessions">
+          <span>Sessions</span>
+          <span id="cnt-sessions" class="nav-count">0</span>
+        </button>
+        <button type="button" class="nav-item" data-tab="audit">
+          <span>Tokens &amp; Audit</span>
+          <span id="cnt-tokens" class="nav-count">0</span>
+        </button>
+      </div>
+    </div>
+
+    <div class="sidebar-foot">
+      <div class="theme-row">
+        <button type="button" data-theme-set="dark">Dark</button>
+        <button type="button" data-theme-set="light">Light</button>
+        <button type="button" data-theme-set="warm">Warm</button>
+      </div>
+      <div class="user-box">
+        <div class="user-meta">
+          <span id="who-subject" class="user-sub">—</span>
+          <div id="who-roles" class="role-pills"></div>
         </div>
-        <pre id="rec-body"></pre>
+        <button type="button" class="btn sm danger" data-act="logout">Sign out</button>
       </div>
-      <table>
-        <thead><tr><th>Session ID</th><th>Subject</th><th>Target</th><th>Status</th><th>Traffic (In / Out)</th><th>Started</th><th>Actions</th></tr></thead>
-        <tbody id="tbl-sessions"></tbody>
-      </table>
-    </section>
+    </div>
+  </aside>
 
-    <section id="tab-requests" class="hidden">
-      <table>
-        <thead><tr><th>Request ID</th><th>Subject</th><th>Target</th><th>Reason</th><th>Status</th><th>Reviewer</th><th>Actions</th></tr></thead>
-        <tbody id="tbl-requests"></tbody>
-      </table>
-    </section>
+  <div class="content">
+    <header class="topbar">
+      <div class="topbar-title">
+        <h1 id="page-title">Targets</h1>
+        <span id="hdr-status" class="badge ok">connected</span>
+      </div>
+      <div class="topbar-actions">
+        <span id="hdr-updated" class="faint"></span>
+        <button type="button" class="btn sm" data-act="refresh">Refresh</button>
+      </div>
+    </header>
 
-    <section id="tab-connectors" class="hidden">
-      <div class="card">
-        <h3>Create Connector</h3>
-        <div class="sub">A connector runs inside a private network and dials out to this gateway, so targets with <span class="mono">via</span> need no inbound port. Its token is shown once.</div>
-        <div class="row" style="margin-top:8px;">
-          <input id="c-name" placeholder="Name (e.g. vpc-a)" />
-          <button class="btn primary" onclick="createConnector()">Create &amp; Show Token</button>
+    <main class="body">
+      <!-- TAB 1: TARGETS -->
+      <section id="tab-targets" class="stack">
+        <div class="stats">
+          <div class="stat-card"><div class="stat-k">Registered Targets</div><div id="st-t-total" class="stat-v">0</div></div>
+          <div class="stat-card"><div class="stat-k">JIT-Gated</div><div id="st-t-jit" class="stat-v">0</div></div>
+          <div class="stat-card"><div class="stat-k">Via Connectors</div><div id="st-t-via" class="stat-v">0</div></div>
+          <div class="stat-card"><div class="stat-k">Session Recorded</div><div id="st-t-rec" class="stat-v">0</div></div>
         </div>
-        <pre id="c-out" class="hidden" style="margin-top:10px;"></pre>
-      </div>
-      <table>
-        <thead><tr><th>Connector</th><th>Status</th><th>Last Seen</th><th>Version</th><th>Remote Address</th><th>Client Tunnels</th><th>Source</th><th>Actions</th></tr></thead>
-        <tbody id="tbl-connectors"></tbody>
-      </table>
-    </section>
 
-    <section id="tab-audit" class="hidden">
-      <div class="card">
-        <h3>Mint Scoped Door Token</h3>
-        <div class="row">
-          <input id="tk-sub" placeholder="Subject (e.g. bob)" />
-          <input id="tk-roles" placeholder="Roles (dba,sre)" value="dba" />
-          <input id="tk-ttl" type="number" value="86400" style="width:120px;" />
-          <button class="btn primary" onclick="mintToken()">Mint Token</button>
+        <!-- Inline Authorize / Request Access Panel -->
+        <div id="authz-card" class="card inline-panel hidden">
+          <div class="card-hd">
+            <h3 id="authz-heading">Request / Authorize Access</h3>
+            <button type="button" class="btn sm" data-act="authz-close">Close</button>
+          </div>
+          <div class="card-bd stack">
+            <form id="form-authz" class="row">
+              <input id="authz-target" type="hidden" />
+              <label class="field" style="flex:1;min-width:240px;">
+                <span>Reason (optional — recorded in audit &amp; JIT requests)</span>
+                <input id="authz-reason" type="text" placeholder="e.g. Investigating incident #412" />
+              </label>
+              <button type="submit" class="btn primary" style="align-self:flex-end;">Authorize / Request</button>
+            </form>
+            <div id="authz-result" class="hidden"></div>
+          </div>
         </div>
-        <pre id="tk-out" class="hidden" style="margin-top:10px;"></pre>
-      </div>
-      <div class="row" style="justify-content:space-between;margin-bottom:10px;">
-        <h3 style="margin:0;font-size:14px;">SHA-256 Tamper-Evident Audit Chain</h3>
-        <button class="btn primary" onclick="verifyAudit()">Verify Audit Chain</button>
-      </div>
-      <div id="audit-banner" class="card hidden"></div>
-      <table>
-        <thead><tr><th>ID</th><th>Subject</th><th>Action</th><th>Target</th><th>Outcome</th><th>Detail</th><th>Entry Hash</th></tr></thead>
-        <tbody id="tbl-audit"></tbody>
-      </table>
-    </section>
-  </main>
+
+        <!-- Register / Update Target Form (Admin) -->
+        <div id="target-form-card" class="card">
+          <div class="card-hd">
+            <h3 id="t-form-title">Register / Update Target</h3>
+            <button type="button" id="btn-t-reset" class="btn sm hidden" data-act="target-reset">Cancel Edit</button>
+          </div>
+          <div class="card-bd">
+            <form id="form-target" class="stack">
+              <div class="form-grid">
+                <label class="field">
+                  <span>Target Name *</span>
+                  <input id="t-name" type="text" placeholder="prod-db" required />
+                </label>
+                <label class="field">
+                  <span>Protocol</span>
+                  <select id="t-proto">
+                    <option value="tcp">tcp</option>
+                    <option value="ssh">ssh</option>
+                    <option value="postgres">postgres</option>
+                    <option value="redis">redis</option>
+                    <option value="http">http</option>
+                    <option value="udp">udp</option>
+                    <option value="tcp+udp">tcp+udp</option>
+                  </select>
+                </label>
+                <label class="field">
+                  <span>Private Address *</span>
+                  <input id="t-addr" type="text" placeholder="10.0.1.20:5432" required />
+                </label>
+                <label class="field">
+                  <span>Description</span>
+                  <input id="t-desc" type="text" placeholder="Primary production database" />
+                </label>
+                <label class="field">
+                  <span>Allowed Roles (CSV)</span>
+                  <input id="t-roles" type="text" value="admin" placeholder="admin,dba" />
+                </label>
+                <label class="field">
+                  <span>Via Connectors (CSV, optional)</span>
+                  <input id="t-via" type="text" placeholder="edge-a,edge-b" />
+                </label>
+                <label class="field">
+                  <span>Max Session (secs)</span>
+                  <input id="t-max-secs" type="number" min="1" value="3600" />
+                </label>
+              </div>
+              <div class="row" style="justify-content:space-between;margin-top:4px;">
+                <div class="row" style="gap:16px;">
+                  <label class="check-lbl"><input id="t-appr" type="checkbox" /> Require JIT Approval</label>
+                  <label class="check-lbl"><input id="t-rec" type="checkbox" checked /> Record Session</label>
+                </div>
+                <div class="row">
+                  <button type="button" class="btn sm" data-act="target-reset">Clear</button>
+                  <button type="submit" id="btn-t-save" class="btn primary">Save Target</button>
+                </div>
+              </div>
+            </form>
+          </div>
+        </div>
+
+        <div class="card">
+          <div class="card-hd">
+            <h3>Targets</h3>
+            <div class="filter-bar">
+              <input id="t-search" type="text" placeholder="Filter name, address, role, via…" style="min-width:220px;" />
+              <span id="t-filter-count" class="badge">0</span>
+            </div>
+          </div>
+          <div class="table-wrap">
+            <table>
+              <thead>
+                <tr>
+                  <th>Target</th>
+                  <th>Protocol</th>
+                  <th>Private Address</th>
+                  <th>Allowed Roles</th>
+                  <th>Policy</th>
+                  <th>Connect Command</th>
+                  <th>Actions</th>
+                </tr>
+              </thead>
+              <tbody id="tbl-targets"></tbody>
+            </table>
+          </div>
+        </div>
+      </section>
+
+      <!-- TAB 2: JIT APPROVALS -->
+      <section id="tab-requests" class="stack hidden">
+        <div id="req-pending-banner" class="banner hidden"></div>
+
+        <!-- Individual Request Inspector -->
+        <div id="req-detail-card" class="card inline-panel hidden">
+          <div class="card-hd">
+            <h3 id="req-detail-title">Request Details</h3>
+            <button type="button" class="btn sm" data-act="req-detail-close">Close</button>
+          </div>
+          <div id="req-detail-body" class="card-bd stack"></div>
+        </div>
+
+        <div class="card">
+          <div class="card-hd">
+            <h3>JIT Access Requests</h3>
+            <div class="filter-bar">
+              <div class="seg" id="req-filter-seg">
+                <button type="button" class="active" data-req-filter="all">All</button>
+                <button type="button" data-req-filter="pending">Pending</button>
+                <button type="button" data-req-filter="approved">Approved</button>
+                <button type="button" data-req-filter="closed">Denied / Revoked</button>
+              </div>
+            </div>
+          </div>
+          <div class="table-wrap">
+            <table>
+              <thead>
+                <tr>
+                  <th>Request ID</th>
+                  <th>Subject</th>
+                  <th>Target</th>
+                  <th>Reason</th>
+                  <th>Status</th>
+                  <th>Reviewer</th>
+                  <th>Created / Decided</th>
+                  <th>Actions</th>
+                </tr>
+              </thead>
+              <tbody id="tbl-requests"></tbody>
+            </table>
+          </div>
+        </div>
+      </section>
+
+      <!-- TAB 3: CONNECTORS -->
+      <section id="tab-connectors" class="stack hidden">
+        <div class="stats">
+          <div class="stat-card"><div class="stat-k">Online</div><div id="st-c-online" class="stat-v">0</div></div>
+          <div class="stat-card"><div class="stat-k">Offline</div><div id="st-c-offline" class="stat-v">0</div></div>
+          <div class="stat-card"><div class="stat-k">Revoked</div><div id="st-c-revoked" class="stat-v">0</div></div>
+          <div class="stat-card"><div class="stat-k">Total Connectors</div><div id="st-c-total" class="stat-v">0</div></div>
+        </div>
+
+        <!-- Minted Connector Token Banner (shown once) -->
+        <div id="c-token-banner" class="banner accent hidden">
+          <div class="secret-block">
+            <div class="row" style="justify-content:space-between;">
+              <div>
+                <div class="banner-title" id="c-token-title">Connector Token Minted (shown once)</div>
+                <div class="banner-sub">Store this token securely — it cannot be retrieved again after dismissing.</div>
+              </div>
+              <button type="button" class="btn sm" data-act="c-banner-close">Dismiss</button>
+            </div>
+            <div class="secret-row">
+              <div id="c-token-val" class="secret-val"></div>
+              <button type="button" class="btn sm primary" data-act="copy-el" data-el="c-token-val">Copy Token</button>
+            </div>
+            <div class="faint">Run inside the private network:</div>
+            <div class="secret-row">
+              <div id="c-cmd-val" class="secret-val"></div>
+              <button type="button" class="btn sm" data-act="copy-el" data-el="c-cmd-val">Copy Command</button>
+            </div>
+          </div>
+        </div>
+
+        <!-- Edit Connector Roles Panel -->
+        <div id="c-roles-card" class="card inline-panel hidden">
+          <div class="card-hd">
+            <h3 id="c-roles-title">Edit Connector Roles</h3>
+            <button type="button" class="btn sm" data-act="c-roles-close">Close</button>
+          </div>
+          <div class="card-bd">
+            <form id="form-c-roles" class="row">
+              <input id="c-roles-name" type="hidden" />
+              <label class="field" style="flex:1;min-width:240px;">
+                <span>Client Tunnel Roles (comma-separated; leave empty to remove all roles)</span>
+                <input id="c-roles-input" type="text" placeholder="siem-shipper,metrics" />
+              </label>
+              <button type="submit" class="btn primary" style="align-self:flex-end;">Save Roles</button>
+            </form>
+          </div>
+        </div>
+
+        <!-- Create Connector Form (Admin) -->
+        <div id="conn-form-card" class="card">
+          <div class="card-hd"><h3>Create Connector</h3></div>
+          <div class="card-bd stack">
+            <div class="sub" style="margin-top:0;">A connector runs inside a private network and dials out to this gateway so targets using <code>via</code> need no inbound port.</div>
+            <form id="form-connector" class="form-grid">
+              <label class="field">
+                <span>Connector Name *</span>
+                <input id="c-name" type="text" placeholder="vpc-prod" required />
+              </label>
+              <label class="field">
+                <span>Description (optional)</span>
+                <input id="c-desc" type="text" placeholder="AWS us-east-1 private subnet" />
+              </label>
+              <label class="field">
+                <span>Client Tunnel Roles (optional, CSV)</span>
+                <input id="c-roles" type="text" placeholder="siem-shipper" />
+              </label>
+              <div>
+                <button type="submit" class="btn primary">Create &amp; Mint Token</button>
+              </div>
+            </form>
+          </div>
+        </div>
+
+        <div class="card">
+          <div class="card-hd"><h3>Registered Connectors</h3></div>
+          <div class="table-wrap">
+            <table>
+              <thead>
+                <tr>
+                  <th>Connector</th>
+                  <th>Status</th>
+                  <th>Version</th>
+                  <th>Remote Addr</th>
+                  <th>Last Seen</th>
+                  <th>Roles / Client Limit</th>
+                  <th>Source</th>
+                  <th>Actions</th>
+                </tr>
+              </thead>
+              <tbody id="tbl-connectors"></tbody>
+            </table>
+          </div>
+        </div>
+      </section>
+
+      <!-- TAB 4: LIVE SESSIONS & RECORDINGS -->
+      <section id="tab-sessions" class="stack hidden">
+        <div class="stats">
+          <div class="stat-card"><div class="stat-k">Active Sessions</div><div id="st-s-active" class="stat-v">0</div></div>
+          <div class="stat-card"><div class="stat-k">Authorized</div><div id="st-s-authz" class="stat-v">0</div></div>
+          <div class="stat-card"><div class="stat-k">Closed / Terminated</div><div id="st-s-closed" class="stat-v">0</div></div>
+          <div class="stat-card"><div class="stat-k">Total Traffic</div><div id="st-s-bytes" class="stat-v">0 B</div></div>
+        </div>
+
+        <!-- Inline Session Recording Viewer -->
+        <div id="rec-card" class="card inline-panel hidden">
+          <div class="card-hd">
+            <h3 id="rec-title">Session Recording</h3>
+            <div class="row">
+              <span id="rec-meta" class="badge"></span>
+              <button type="button" class="btn sm" data-act="copy-el" data-el="rec-body">Copy</button>
+              <button type="button" class="btn sm" data-act="rec-close">Close</button>
+            </div>
+          </div>
+          <div class="card-bd">
+            <pre id="rec-body"></pre>
+          </div>
+        </div>
+
+        <div class="card">
+          <div class="card-hd">
+            <h3>Sessions</h3>
+            <div class="filter-bar">
+              <div class="seg" id="sess-filter-seg">
+                <button type="button" class="active" data-sess-filter="all">All</button>
+                <button type="button" data-sess-filter="live">Active / Authorized</button>
+                <button type="button" data-sess-filter="closed">Closed / Terminated</button>
+              </div>
+              <input id="s-search" type="text" placeholder="Filter subject, target, id…" style="min-width:190px;" />
+            </div>
+          </div>
+          <div class="table-wrap">
+            <table>
+              <thead>
+                <tr>
+                  <th>Session ID</th>
+                  <th>Subject</th>
+                  <th>Target</th>
+                  <th>Status</th>
+                  <th>Traffic (In / Out)</th>
+                  <th>Started</th>
+                  <th>Actions</th>
+                </tr>
+              </thead>
+              <tbody id="tbl-sessions"></tbody>
+            </table>
+          </div>
+        </div>
+      </section>
+
+      <!-- TAB 5: TOKENS & AUDIT -->
+      <section id="tab-audit" class="stack hidden">
+        <!-- Minted Token Banner (shown once) -->
+        <div id="tk-banner" class="banner accent hidden">
+          <div class="secret-block">
+            <div class="row" style="justify-content:space-between;">
+              <div>
+                <div class="banner-title" id="tk-banner-title">Door Token Minted (shown once)</div>
+                <div class="banner-sub" id="tk-banner-sub">Copy this token now — only its SHA-256 hash is stored on the server.</div>
+              </div>
+              <button type="button" class="btn sm" data-act="tk-banner-close">Dismiss</button>
+            </div>
+            <div class="secret-row">
+              <div id="tk-banner-val" class="secret-val"></div>
+              <button type="button" class="btn sm primary" data-act="copy-el" data-el="tk-banner-val">Copy Token</button>
+            </div>
+          </div>
+        </div>
+
+        <!-- Mint Scoped Token Form (Admin) -->
+        <div id="token-form-card" class="card">
+          <div class="card-hd"><h3>Mint Scoped Door Token</h3></div>
+          <div class="card-bd">
+            <form id="form-token" class="stack">
+              <div class="form-grid">
+                <label class="field">
+                  <span>Subject *</span>
+                  <input id="tk-sub" type="text" placeholder="bob" required />
+                </label>
+                <label class="field">
+                  <span>Roles (CSV) *</span>
+                  <input id="tk-roles" type="text" value="dba" placeholder="dba,sre" required />
+                </label>
+                <label class="field">
+                  <span>TTL (seconds)</span>
+                  <input id="tk-ttl" type="number" min="1" value="86400" />
+                </label>
+                <div style="display:flex;align-items:center;gap:12px;padding-bottom:4px;">
+                  <label class="check-lbl"><input id="tk-no-exp" type="checkbox" /> No expiry</label>
+                  <button type="submit" class="btn primary">Mint Token</button>
+                </div>
+              </div>
+            </form>
+          </div>
+        </div>
+
+        <!-- Active Tokens Table -->
+        <div class="card">
+          <div class="card-hd">
+            <h3>Door Tokens</h3>
+            <span id="tk-count" class="badge">0</span>
+          </div>
+          <div class="table-wrap">
+            <table>
+              <thead>
+                <tr>
+                  <th>Token ID</th>
+                  <th>Subject</th>
+                  <th>Roles</th>
+                  <th>Expires</th>
+                  <th>Status</th>
+                  <th>Actions</th>
+                </tr>
+              </thead>
+              <tbody id="tbl-tokens"></tbody>
+            </table>
+          </div>
+        </div>
+
+        <!-- Tamper-Evident Audit Chain Banner -->
+        <div id="audit-banner" class="banner info">
+          <div>
+            <div class="banner-title" id="audit-banner-title">SHA-256 Tamper-Evident Audit Chain</div>
+            <div class="banner-sub" id="audit-banner-sub">Click "Verify Chain" to cryptographically validate every audit log entry and checkpoint.</div>
+          </div>
+          <div class="row">
+            <button type="button" class="btn sm primary" data-act="audit-verify">Verify Chain</button>
+            <button type="button" id="btn-audit-reanchor" class="btn sm danger" data-act="audit-reanchor-open">Re-anchor Chain</button>
+          </div>
+        </div>
+
+        <!-- Re-anchor Confirmation Panel -->
+        <div id="reanchor-card" class="card inline-panel hidden">
+          <div class="card-hd">
+            <h3>Confirm Audit Chain Re-anchor</h3>
+            <button type="button" class="btn sm" data-act="reanchor-close">Cancel</button>
+          </div>
+          <div class="card-bd stack">
+            <div class="sub" style="margin-top:0;">Re-anchoring accepts the current audit log head as trusted after investigating a checkpoint mismatch. An audit record of the re-anchor is appended.</div>
+            <form id="form-reanchor" class="row">
+              <label class="field" style="flex:1;min-width:280px;">
+                <span>Confirm Head Hash (from /v1/audit/verify)</span>
+                <input id="reanchor-hash" type="text" class="mono" placeholder="64-hex head_hash…" required />
+              </label>
+              <button type="submit" class="btn danger" style="align-self:flex-end;">Confirm Re-anchor</button>
+            </form>
+          </div>
+        </div>
+
+        <!-- Audit Log Table -->
+        <div class="card">
+          <div class="card-hd">
+            <h3>Audit Log</h3>
+            <div class="filter-bar">
+              <select id="aud-outcome">
+                <option value="all">All outcomes</option>
+                <option value="ok">ok</option>
+                <option value="denied">denied</option>
+                <option value="pending">pending</option>
+              </select>
+              <input id="aud-search" type="text" placeholder="Filter subject, action, target, detail…" style="min-width:220px;" />
+              <span id="aud-count" class="badge">0</span>
+            </div>
+          </div>
+          <div class="table-wrap">
+            <table>
+              <thead>
+                <tr>
+                  <th>ID</th>
+                  <th>Time</th>
+                  <th>Subject</th>
+                  <th>Action</th>
+                  <th>Target</th>
+                  <th>Outcome</th>
+                  <th>Detail</th>
+                  <th>Entry Hash</th>
+                </tr>
+              </thead>
+              <tbody id="tbl-audit"></tbody>
+            </table>
+          </div>
+        </div>
+      </section>
+    </main>
+  </div>
 </div>
 
 <div id="toast" class="toast hidden"></div>
 
 <script>
-let token = sessionStorage.getItem("door_token") || "";
-function esc(s) { return String(s ?? "").replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c])); }
-function fmtTime(ts) { return ts ? new Date(ts * 1000).toLocaleString() : "—"; }
-function toast(m) { const el = document.getElementById("toast"); el.textContent = m; el.classList.remove("hidden"); clearTimeout(el._t); el._t = setTimeout(() => el.classList.add("hidden"), 3500); }
-async function api(method, path, body) {
+"use strict";
+
+const TAB_TITLES = {
+  targets: "Targets",
+  requests: "JIT Approvals",
+  connectors: "Connectors",
+  sessions: "Live Sessions & Recordings",
+  audit: "Tokens & Audit",
+};
+
+const state = {
+  token: sessionStorage.getItem("door_token") || "",
+  tab: "targets",
+  health: null,
+  whoami: null,
+  targets: [],
+  sessions: [],
+  requests: [],
+  connectors: null,
+  tokens: null,
+  audit: [],
+  lastVerify: null,
+  targetSearch: "",
+  reqFilter: "all",
+  sessFilter: "all",
+  sessSearch: "",
+  audOutcome: "all",
+  audSearch: "",
+};
+
+function esc(s) {
+  return String(s ?? "").replace(/[&<>"']/g, function (c) {
+    return { "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c];
+  });
+}
+
+function fmtTime(ts) {
+  if (!ts) return "—";
+  try { return new Date(ts * 1000).toLocaleString(); } catch (_) { return String(ts); }
+}
+
+function fmtBytes(n) {
+  const v = Number(n) || 0;
+  if (v < 1024) return v + " B";
+  if (v < 1024 * 1024) return (v / 1024).toFixed(1) + " KiB";
+  if (v < 1024 * 1024 * 1024) return (v / (1024 * 1024)).toFixed(1) + " MiB";
+  return (v / (1024 * 1024 * 1024)).toFixed(2) + " GiB";
+}
+
+function fmtDuration(secs) {
+  const s = Number(secs) || 0;
+  if (s >= 3600 && s % 3600 === 0) return (s / 3600) + "h";
+  if (s >= 60 && s % 60 === 0) return (s / 60) + "m";
+  return s + "s";
+}
+
+function toast(msg) {
+  const el = document.getElementById("toast");
+  el.textContent = msg;
+  el.classList.remove("hidden");
+  clearTimeout(el._timer);
+  el._timer = setTimeout(function () { el.classList.add("hidden"); }, 3600);
+}
+
+async function copyText(text, label) {
+  try {
+    if (navigator.clipboard && navigator.clipboard.writeText) {
+      await navigator.clipboard.writeText(text);
+    } else {
+      const ta = document.createElement("textarea");
+      ta.value = text;
+      ta.style.position = "fixed";
+      ta.style.opacity = "0";
+      document.body.appendChild(ta);
+      ta.select();
+      document.execCommand("copy");
+      document.body.removeChild(ta);
+    }
+    toast(label ? "Copied " + label : "Copied to clipboard");
+  } catch (_) {
+    toast("Copy failed — select and copy manually");
+  }
+}
+
+function setTheme(theme) {
+  if (theme !== "dark" && theme !== "light" && theme !== "warm") return;
+  document.documentElement.setAttribute("data-theme", theme);
+  try {
+    localStorage.setItem("door_theme", theme);
+    localStorage.setItem("kit_theme", theme);
+  } catch (_) {}
+  syncThemeButtons();
+}
+
+function syncThemeButtons() {
+  const cur = document.documentElement.getAttribute("data-theme") ||
+    (window.matchMedia && window.matchMedia("(prefers-color-scheme: dark)").matches ? "dark" : "light");
+  document.querySelectorAll("[data-theme-set]").forEach(function (btn) {
+    btn.classList.toggle("active", btn.dataset.themeSet === cur);
+  });
+}
+
+async function apiRaw(method, path, body) {
   const headers = {};
-  if (token) headers["Authorization"] = "Bearer " + token;
-  const opts = { method, headers };
-  if (body !== undefined) { headers["Content-Type"] = "application/json"; opts.body = JSON.stringify(body); }
+  if (state.token) headers["Authorization"] = "Bearer " + state.token;
+  const opts = { method: method, headers: headers };
+  if (body !== undefined) {
+    headers["Content-Type"] = "application/json";
+    opts.body = JSON.stringify(body);
+  }
   const r = await fetch(path, opts);
   const txt = await r.text();
-  let d = null; try { d = JSON.parse(txt); } catch (_) { d = { raw: txt }; }
-  if (!r.ok) throw new Error((d && d.error) || ("HTTP " + r.status));
-  return d;
+  let data = null;
+  try { data = JSON.parse(txt); } catch (_) { data = { raw: txt }; }
+  return { ok: r.ok, status: r.status, data: data };
 }
-async function login() {
-  token = document.getElementById("inp-token").value.trim();
-  if (!token) return;
-  try { await api("GET", "/v1/targets"); sessionStorage.setItem("door_token", token); enterApp(); }
-  catch (e) { document.getElementById("login-err").textContent = "Auth failed: " + e.message; }
+
+async function api(method, path, body) {
+  const res = await apiRaw(method, path, body);
+  if (!res.ok) {
+    const err = new Error((res.data && res.data.error) || ("HTTP " + res.status));
+    err.status = res.status;
+    err.data = res.data;
+    throw err;
+  }
+  return res.data;
 }
+
+function isAdmin() {
+  return !!(state.whoami && state.whoami.admin);
+}
+
+function switchTab(name) {
+  if (!TAB_TITLES[name]) return;
+  state.tab = name;
+  document.getElementById("page-title").textContent = TAB_TITLES[name];
+  document.querySelectorAll(".nav-item[data-tab]").forEach(function (btn) {
+    btn.classList.toggle("active", btn.dataset.tab === name);
+  });
+  document.querySelectorAll("main > section").forEach(function (sec) {
+    sec.classList.toggle("hidden", sec.id !== "tab-" + name);
+  });
+}
+
+async function loadPublicHealth() {
+  try {
+    const h = await api("GET", "/v1/health");
+    state.health = h;
+    const ver = h.version ? "v" + h.version : "gateway";
+    document.getElementById("login-ver").textContent = ver;
+    const parts = ["tunnel :" + h.tunnel_port];
+    if (h.connector_port) parts.push("connectors :" + h.connector_port);
+    if (h.tls) parts.push("TLS");
+    if (h.dial_ca_configured) parts.push("Dial CA");
+    document.getElementById("login-health").textContent = "Online · " + parts.join(" · ");
+  } catch (_) {
+    document.getElementById("login-health").textContent = "Gateway unreachable";
+  }
+}
+
+async function doLogin(ev) {
+  ev.preventDefault();
+  const errEl = document.getElementById("login-err");
+  errEl.classList.add("hidden");
+  const tok = document.getElementById("inp-token").value.trim();
+  if (!tok) return;
+  state.token = tok;
+  try {
+    const who = await api("GET", "/v1/whoami");
+    state.whoami = who;
+    sessionStorage.setItem("door_token", tok);
+    document.getElementById("inp-token").value = "";
+    enterApp();
+  } catch (e) {
+    state.token = "";
+    errEl.textContent = "Authentication failed: " + e.message;
+    errEl.classList.remove("hidden");
+  }
+}
+
 function logout() {
-  sessionStorage.removeItem("door_token"); token = "";
+  sessionStorage.removeItem("door_token");
+  state.token = "";
+  state.whoami = null;
   document.getElementById("view-app").classList.add("hidden");
   document.getElementById("view-login").classList.remove("hidden");
-  document.getElementById("btn-refresh").classList.add("hidden");
-  document.getElementById("btn-logout").classList.add("hidden");
+  loadPublicHealth();
 }
+
 function enterApp() {
   document.getElementById("view-login").classList.add("hidden");
   document.getElementById("view-app").classList.remove("hidden");
-  document.getElementById("btn-refresh").classList.remove("hidden");
-  document.getElementById("btn-logout").classList.remove("hidden");
-  document.getElementById("hdr-tunnel").classList.remove("hidden");
+  switchTab(state.tab);
   refreshAll();
 }
-function switchTab(name) {
-  for (const b of document.querySelectorAll("nav button")) b.classList.toggle("active", b.dataset.tab === name);
-  for (const s of document.querySelectorAll("main > section")) s.classList.toggle("hidden", s.id !== "tab-" + name);
+
+function renderChrome() {
+  const h = state.health || {};
+  const ver = h.version ? "v" + h.version : "—";
+  document.getElementById("sb-ver").textContent = ver;
+
+  const statusParts = [];
+  if (h.tunnel_port) statusParts.push("tunnel :" + h.tunnel_port);
+  if (h.connector_port) statusParts.push("connectors :" + h.connector_port);
+  if (h.dial_ca_configured) statusParts.push("Dial CA");
+  if (h.tls) statusParts.push("TLS");
+  document.getElementById("hdr-status").textContent = statusParts.join(" · ") || "online";
+
+  const w = state.whoami;
+  if (w) {
+    document.getElementById("who-subject").textContent = w.subject || "—";
+    const roles = (w.roles || "").split(",").map(function (s) { return s.trim(); }).filter(Boolean);
+    const pills = roles.map(function (r) {
+      return '<span class="badge ' + (r === "admin" ? "accent" : "") + '">' + esc(r) + "</span>";
+    });
+    if (w.via_cert) pills.push('<span class="badge info">cert</span>');
+    document.getElementById("who-roles").innerHTML = pills.join("") || '<span class="faint">no roles</span>';
+  }
+
+  // Toggle admin-only creation panels
+  const admin = isAdmin();
+  document.getElementById("target-form-card").classList.toggle("hidden", !admin);
+  document.getElementById("conn-form-card").classList.toggle("hidden", !admin);
+  document.getElementById("token-form-card").classList.toggle("hidden", !admin);
+  document.getElementById("btn-audit-reanchor").classList.toggle("hidden", !admin);
+
+  // Sidebar badges
+  document.getElementById("cnt-targets").textContent = String(state.targets.length);
+  const pendingReqs = state.requests.filter(function (r) { return r.status === "pending"; }).length;
+  const reqCntEl = document.getElementById("cnt-requests");
+  reqCntEl.textContent = String(pendingReqs);
+  reqCntEl.classList.toggle("alert", pendingReqs > 0);
+
+  const connCntEl = document.getElementById("cnt-connectors");
+  if (Array.isArray(state.connectors)) {
+    const online = state.connectors.filter(function (c) { return c.status === "connected"; }).length;
+    connCntEl.textContent = online + "/" + state.connectors.length;
+  } else {
+    connCntEl.textContent = "—";
+  }
+
+  const activeSess = state.sessions.filter(function (s) { return s.status === "active"; }).length;
+  document.getElementById("cnt-sessions").textContent = String(activeSess);
+
+  const tokCntEl = document.getElementById("cnt-tokens");
+  if (Array.isArray(state.tokens)) {
+    const now = Math.floor(Date.now() / 1000);
+    const activeToks = state.tokens.filter(function (t) {
+      return !t.revoked && (!t.expires_at || t.expires_at > now);
+    }).length;
+    tokCntEl.textContent = String(activeToks);
+  } else {
+    tokCntEl.textContent = "—";
+  }
 }
-async function addTarget() {
-  const body = {
-    name: document.getElementById("t-name").value.trim(),
-    protocol: document.getElementById("t-proto").value,
-    address: document.getElementById("t-addr").value.trim(),
-    allowed_roles: document.getElementById("t-roles").value.trim(),
-    via: document.getElementById("t-via").value.trim(),
-    require_approval: document.getElementById("t-appr").checked,
-    record_session: true,
-  };
-  if (!body.name || !body.address) { toast("Name and address required"); return; }
-  await api("POST", "/v1/targets", body);
-  toast(`Saved target '${body.name}'`);
-  refreshAll();
+
+function renderTargets() {
+  const all = state.targets || [];
+  const q = state.targetSearch.trim().toLowerCase();
+  const filtered = q ? all.filter(function (t) {
+    return [t.name, t.protocol, t.address, t.description, t.allowed_roles, t.via, t.source]
+      .join(" ").toLowerCase().includes(q);
+  }) : all;
+
+  document.getElementById("st-t-total").textContent = String(all.length);
+  document.getElementById("st-t-jit").textContent = String(all.filter(function (t) { return t.require_approval; }).length);
+  document.getElementById("st-t-via").textContent = String(all.filter(function (t) { return !!(t.via && t.via.trim()); }).length);
+  document.getElementById("st-t-rec").textContent = String(all.filter(function (t) { return t.record_session; }).length);
+  document.getElementById("t-filter-count").textContent = filtered.length + " of " + all.length;
+
+  const dialFlag = state.health && state.health.dial_ca_configured ? " --via-dial" : "";
+  const admin = isAdmin();
+
+  document.getElementById("tbl-targets").innerHTML = filtered.map(function (t) {
+    const cmd = "door connect " + t.name + dialFlag;
+    const viaHtml = t.via ? '<div class="faint">via ' + esc(t.via.split(",").join(", ")) + "</div>" : "";
+    const descHtml = t.description ? '<div class="faint">' + esc(t.description) + "</div>" : "";
+    const srcBadge = t.source === "config" ? ' <span class="badge">config</span>' : "";
+    const rolesHtml = (t.allowed_roles || "*").split(",").map(function (r) {
+      return '<span class="badge">' + esc(r.trim()) + "</span>";
+    }).join(" ");
+    const policyHtml =
+      (t.require_approval ? '<span class="badge warn">JIT</span>' : '<span class="badge ok">direct</span>') +
+      (t.record_session ? ' <span class="badge info">rec</span>' : "") +
+      ' <span class="faint">' + esc(fmtDuration(t.max_session_secs || 3600)) + "</span>";
+
+    return "<tr>" +
+      '<td><div class="mono"><b>' + esc(t.name) + "</b>" + srcBadge + "</div>" + descHtml + "</td>" +
+      '<td><span class="badge">' + esc(t.protocol) + "</span></td>" +
+      '<td class="mono">' + esc(t.address) + viaHtml + "</td>" +
+      '<td><div class="role-pills">' + rolesHtml + "</div></td>" +
+      "<td>" + policyHtml + "</td>" +
+      '<td><button type="button" class="cmd-pill" title="Click to copy command" data-act="copy-val" data-val="' + esc(cmd) + '">' + esc(cmd) + "</button></td>" +
+      '<td><div class="row">' +
+        '<button type="button" class="btn sm primary" data-act="target-authz" data-name="' + esc(t.name) + '">Authorize</button>' +
+        (admin ? '<button type="button" class="btn sm" data-act="target-edit" data-name="' + esc(t.name) + '">Edit</button>' : "") +
+        (admin ? '<button type="button" class="btn sm danger" data-act="target-del" data-name="' + esc(t.name) + '">Delete</button>' : "") +
+      "</div></td>" +
+      "</tr>";
+  }).join("") || '<tr><td colspan="7" class="empty">No matching targets.</td></tr>';
 }
-async function delTarget(name) {
-  if (!confirm(`Remove target '${name}'?`)) return;
-  await api("POST", "/v1/targets/delete", { name });
-  refreshAll();
-}
-async function createConnector() {
-  const name = document.getElementById("c-name").value.trim();
-  if (!name) { toast("Connector name required"); return; }
-  const r = await api("POST", "/v1/connectors", { name });
-  const out = document.getElementById("c-out");
-  out.textContent = `Token for '${r.name}' (shown once):\n${r.token}\n\nOn a host inside the private network:\n  DOOR_CONNECTOR_TOKEN=<token> door connector run --gateway ${location.hostname}:<connector port> --allow <cidr:ports>`;
-  out.classList.remove("hidden");
-  refreshAll();
-}
-async function revokeConnector(name) {
-  if (!confirm(`Revoke connector '${name}'? Its link drops and its live sessions are cut.`)) return;
-  await api("POST", `/v1/connectors/${encodeURIComponent(name)}/revoke`, {});
-  toast(`Revoked connector '${name}'`);
-  refreshAll();
-}
-async function killSession(id) {
-  await api("POST", `/v1/sessions/${encodeURIComponent(id)}/terminate`, {});
-  toast(`Terminated session ${id}`);
-  refreshAll();
-}
-async function viewRecording(id) {
-  const r = await api("GET", `/v1/sessions/${encodeURIComponent(id)}/recording`);
-  document.getElementById("rec-title").textContent = `Recording — ${id}`;
-  document.getElementById("rec-body").textContent = r.recording || "(empty recording)";
-  document.getElementById("rec-card").classList.remove("hidden");
-}
-async function decideReq(id, act) {
-  await api("POST", `/v1/requests/${encodeURIComponent(id)}/${act}`, {});
-  toast(`Request ${id}: ${act}d`);
-  refreshAll();
-}
-async function mintToken() {
-  const r = await api("POST", "/v1/tokens", {
-    subject: document.getElementById("tk-sub").value.trim() || "user",
-    roles: document.getElementById("tk-roles").value.trim() || "viewer",
-    ttl_secs: parseInt(document.getElementById("tk-ttl").value, 10) || 86400,
+
+function renderRequests() {
+  const all = state.requests || [];
+  const pending = all.filter(function (r) { return r.status === "pending"; });
+  const banner = document.getElementById("req-pending-banner");
+
+  if (pending.length > 0) {
+    banner.className = "banner";
+    banner.innerHTML =
+      '<div><div class="banner-title">' + pending.length + " pending JIT approval request" + (pending.length === 1 ? "" : "s") + "</div>" +
+      '<div class="banner-sub">Review each request below to grant or deny time-limited access.</div></div>' +
+      '<button type="button" class="btn sm" data-req-filter="pending">Show Pending Only</button>';
+  } else {
+    banner.className = "banner ok";
+    banner.innerHTML =
+      '<div><div class="banner-title">No pending JIT requests</div>' +
+      '<div class="banner-sub">All break-glass access requests have been reviewed. History is preserved below.</div></div>';
+  }
+  banner.classList.remove("hidden");
+
+  const sorted = all.slice().sort(function (a, b) {
+    if (a.status === "pending" && b.status !== "pending") return -1;
+    if (a.status !== "pending" && b.status === "pending") return 1;
+    return (b.created_at || 0) - (a.created_at || 0);
   });
-  const pre = document.getElementById("tk-out");
-  pre.classList.remove("hidden");
-  pre.textContent = `Token (shown once): ${r.token}\nID: ${r.id} · Roles: ${r.roles}`;
+
+  const filtered = sorted.filter(function (r) {
+    if (state.reqFilter === "pending") return r.status === "pending";
+    if (state.reqFilter === "approved") return r.status === "approved";
+    if (state.reqFilter === "closed") return r.status !== "pending" && r.status !== "approved";
+    return true;
+  });
+
+  const admin = isAdmin();
+  document.getElementById("tbl-requests").innerHTML = filtered.map(function (r) {
+    const stCls = r.status === "approved" ? "ok" : (r.status === "pending" ? "warn" : "bad");
+    const times = '<div class="mono">' + esc(fmtTime(r.created_at)) + "</div>" +
+      (r.decided_at ? '<div class="faint">decided ' + esc(fmtTime(r.decided_at)) + "</div>" : "");
+    let acts = '<button type="button" class="btn sm" data-act="req-inspect" data-id="' + esc(r.id) + '">Inspect</button>';
+    if (admin && r.status === "pending") {
+      acts += '<button type="button" class="btn sm success" data-act="req-approve" data-id="' + esc(r.id) + '">Approve</button>';
+      acts += '<button type="button" class="btn sm danger" data-act="req-deny" data-id="' + esc(r.id) + '">Deny</button>';
+    } else if (admin && r.status === "approved") {
+      acts += '<button type="button" class="btn sm danger" data-act="req-deny" data-id="' + esc(r.id) + '">Revoke</button>';
+    }
+    return "<tr>" +
+      '<td class="mono"><b>' + esc(r.id) + "</b>" + (r.session_id ? '<div class="faint">' + esc(r.session_id) + "</div>" : "") + "</td>" +
+      '<td class="mono">' + esc(r.subject) + "</td>" +
+      '<td class="mono"><b>' + esc(r.target_name) + "</b></td>" +
+      '<td class="wrap">' + esc(r.reason || "—") + "</td>" +
+      '<td><span class="badge ' + stCls + '">' + esc(r.status) + "</span></td>" +
+      '<td class="mono">' + esc(r.reviewer || "—") + "</td>" +
+      "<td>" + times + "</td>" +
+      '<td><div class="row">' + acts + "</div></td>" +
+      "</tr>";
+  }).join("") || '<tr><td colspan="8" class="empty">No JIT access requests in this view.</td></tr>';
 }
-async function verifyAudit() {
-  const b = document.getElementById("audit-banner");
-  b.classList.remove("hidden");
-  try {
-    const r = await api("GET", "/v1/audit/verify");
-    b.innerHTML = `<span class="badge ok">CHAIN INTACT</span> &nbsp; <b>${r.checked}</b> entries verified · last id <b>${r.last_id}</b> · head <span class="mono">${esc(r.head_hash)}</span>`;
-  } catch (e) { b.innerHTML = `<span class="badge err">TAMPER DETECTED</span> &nbsp; ${esc(e.message)}`; }
+
+function renderConnectors() {
+  const list = state.connectors;
+  if (list === null) {
+    document.getElementById("st-c-online").textContent = "—";
+    document.getElementById("st-c-offline").textContent = "—";
+    document.getElementById("st-c-revoked").textContent = "—";
+    document.getElementById("st-c-total").textContent = "—";
+    document.getElementById("tbl-connectors").innerHTML = '<tr><td colspan="8" class="empty">Connectors are visible to admins only.</td></tr>';
+    return;
+  }
+  const online = list.filter(function (c) { return c.status === "connected"; }).length;
+  const revoked = list.filter(function (c) { return c.status === "revoked"; }).length;
+  const offline = list.length - online - revoked;
+  document.getElementById("st-c-online").textContent = String(online);
+  document.getElementById("st-c-offline").textContent = String(offline);
+  document.getElementById("st-c-revoked").textContent = String(revoked);
+  document.getElementById("st-c-total").textContent = String(list.length);
+
+  const admin = isAdmin();
+  document.getElementById("tbl-connectors").innerHTML = list.map(function (c) {
+    const cls = c.status === "connected" ? "ok" : (c.status === "revoked" ? "bad" : "warn");
+    const desc = c.description ? '<div class="faint">' + esc(c.description) + "</div>" : "";
+    const rolesCell = c.roles
+      ? '<div class="role-pills">' + c.roles.split(",").map(function (r) { return '<span class="badge">' + esc(r.trim()) + "</span>"; }).join("") + "</div>" +
+        '<div class="faint">' + esc(String(c.client_sessions || 0)) + "/" + esc(String(c.max_client_sessions || 0)) + " client sessions</div>"
+      : '<span class="faint">no roles</span><div class="faint">' + esc(String(c.client_sessions || 0)) + "/" + esc(String(c.max_client_sessions || 0)) + " limit</div>";
+
+    let acts = "";
+    if (admin) {
+      acts += '<button type="button" class="btn sm" data-act="conn-roles" data-name="' + esc(c.name) + '">Edit Roles</button>';
+      if (c.status !== "revoked" && c.status !== "no token") {
+        acts += '<button type="button" class="btn sm danger" data-act="conn-revoke" data-name="' + esc(c.name) + '">Revoke</button>';
+      }
+    }
+
+    return "<tr>" +
+      '<td><div class="mono"><b>' + esc(c.name) + "</b></div>" + desc + "</td>" +
+      '<td><span class="badge ' + cls + '">' + esc(c.status) + "</span></td>" +
+      '<td class="mono">' + esc(c.version || "—") + "</td>" +
+      '<td class="mono">' + esc(c.remote_addr || "—") + "</td>" +
+      '<td class="mono">' + esc(fmtTime(c.last_seen)) + "</td>" +
+      "<td>" + rolesCell + "</td>" +
+      '<td><span class="badge">' + esc(c.source || "api") + "</span></td>" +
+      '<td><div class="row">' + acts + "</div></td>" +
+      "</tr>";
+  }).join("") || '<tr><td colspan="8" class="empty">No connectors registered yet.</td></tr>';
 }
+
+function renderSessions() {
+  const all = state.sessions || [];
+  const active = all.filter(function (s) { return s.status === "active"; }).length;
+  const authz = all.filter(function (s) { return s.status === "authorized"; }).length;
+  const closed = all.length - active - authz;
+  const totalBytes = all.reduce(function (acc, s) { return acc + (Number(s.bytes_in) || 0) + (Number(s.bytes_out) || 0); }, 0);
+
+  document.getElementById("st-s-active").textContent = String(active);
+  document.getElementById("st-s-authz").textContent = String(authz);
+  document.getElementById("st-s-closed").textContent = String(closed);
+  document.getElementById("st-s-bytes").textContent = fmtBytes(totalBytes);
+
+  const q = state.sessSearch.trim().toLowerCase();
+  const filtered = all.filter(function (s) {
+    const live = s.status === "active" || s.status === "authorized";
+    if (state.sessFilter === "live" && !live) return false;
+    if (state.sessFilter === "closed" && live) return false;
+    if (q) {
+      return [s.id, s.subject, s.target_name, s.protocol, s.status, s.connector]
+        .join(" ").toLowerCase().includes(q);
+    }
+    return true;
+  });
+
+  const admin = isAdmin();
+  document.getElementById("tbl-sessions").innerHTML = filtered.map(function (s) {
+    const cls = s.status === "active" ? "ok" : (s.status === "terminated" ? "bad" : (s.status === "authorized" ? "warn" : ""));
+    const live = s.status === "active" || s.status === "authorized";
+    const subTime = s.ended_at ? '<div class="faint">ended ' + esc(fmtTime(s.ended_at)) + "</div>"
+      : (s.expires_at ? '<div class="faint">exp ' + esc(fmtTime(s.expires_at)) + "</div>" : "");
+    return "<tr>" +
+      '<td class="mono"><b>' + esc(s.id) + "</b></td>" +
+      '<td class="mono">' + esc(s.subject) + "</td>" +
+      '<td class="mono"><b>' + esc(s.target_name) + '</b> <span class="badge">' + esc(s.protocol) + "</span>" +
+        (s.connector ? '<div class="faint">via ' + esc(s.connector) + "</div>" : "") + "</td>" +
+      '<td><span class="badge ' + cls + '">' + esc(s.status) + "</span></td>" +
+      '<td class="mono">' + esc(fmtBytes(s.bytes_in)) + " / " + esc(fmtBytes(s.bytes_out)) + "</td>" +
+      '<td><div class="mono">' + esc(fmtTime(s.created_at)) + "</div>" + subTime + "</td>" +
+      '<td><div class="row">' +
+        (admin && live ? '<button type="button" class="btn sm danger" data-act="sess-kill" data-id="' + esc(s.id) + '">Terminate</button>' : "") +
+        '<button type="button" class="btn sm" data-act="sess-rec" data-id="' + esc(s.id) + '">Recording</button>' +
+      "</div></td>" +
+      "</tr>";
+  }).join("") || '<tr><td colspan="7" class="empty">No matching sessions.</td></tr>';
+}
+
+function renderTokens() {
+  const list = state.tokens;
+  const cntEl = document.getElementById("tk-count");
+  if (list === null) {
+    cntEl.textContent = "—";
+    document.getElementById("tbl-tokens").innerHTML = '<tr><td colspan="6" class="empty">Tokens are managed by admins only.</td></tr>';
+    return;
+  }
+  cntEl.textContent = String(list.length);
+  const now = Math.floor(Date.now() / 1000);
+  document.getElementById("tbl-tokens").innerHTML = list.map(function (t) {
+    const expired = !t.revoked && t.expires_at > 0 && t.expires_at <= now;
+    const stCls = t.revoked ? "bad" : (expired ? "warn" : "ok");
+    const stLbl = t.revoked ? "revoked" : (expired ? "expired" : "active");
+    const rolesHtml = (t.roles || "").split(",").filter(Boolean).map(function (r) {
+      return '<span class="badge">' + esc(r.trim()) + "</span>";
+    }).join(" ");
+    return "<tr>" +
+      '<td class="mono"><b>' + esc(t.id) + "</b></td>" +
+      '<td class="mono">' + esc(t.subject) + "</td>" +
+      '<td><div class="role-pills">' + (rolesHtml || '<span class="faint">—</span>') + "</div></td>" +
+      '<td class="mono">' + (t.expires_at === 0 ? "Never" : esc(fmtTime(t.expires_at))) + "</td>" +
+      '<td><span class="badge ' + stCls + '">' + stLbl + "</span></td>" +
+      "<td>" + (!t.revoked ? '<button type="button" class="btn sm danger" data-act="tok-revoke" data-id="' + esc(t.id) + '">Revoke</button>' : '<span class="faint">—</span>') + "</td>" +
+      "</tr>";
+  }).join("") || '<tr><td colspan="6" class="empty">No tokens found.</td></tr>';
+}
+
+function renderAudit() {
+  const all = state.audit || [];
+  const q = state.audSearch.trim().toLowerCase();
+  const outF = state.audOutcome;
+  const filtered = all.filter(function (a) {
+    if (outF !== "all" && a.outcome !== outF) return false;
+    if (q) {
+      return [a.id, a.subject, a.action, a.target, a.outcome, a.detail, a.entry_hash]
+        .join(" ").toLowerCase().includes(q);
+    }
+    return true;
+  });
+
+  document.getElementById("aud-count").textContent = filtered.length + " of " + all.length;
+  document.getElementById("tbl-audit").innerHTML = filtered.map(function (a) {
+    const cls = a.outcome === "ok" ? "ok" : (a.outcome === "pending" ? "warn" : "bad");
+    const fullHash = a.entry_hash || "";
+    const shortHash = fullHash ? fullHash.slice(0, 14) + "…" : "—";
+    return "<tr>" +
+      '<td class="mono">#' + esc(a.id) + "</td>" +
+      '<td class="mono">' + esc(fmtTime(a.created_at)) + "</td>" +
+      '<td class="mono">' + esc(a.subject) + "</td>" +
+      '<td class="mono"><b>' + esc(a.action) + "</b></td>" +
+      '<td class="mono">' + esc(a.target) + "</td>" +
+      '<td><span class="badge ' + cls + '">' + esc(a.outcome) + "</span></td>" +
+      '<td class="wrap">' + esc(a.detail) + "</td>" +
+      '<td class="mono"><span class="hash-cell" title="Click to copy full SHA-256 hash" data-act="copy-val" data-val="' + esc(fullHash) + '">' + esc(shortHash) + '</span> <span class="faint">v' + esc(a.hash_version || 1) + "</span></td>" +
+      "</tr>";
+  }).join("") || '<tr><td colspan="8" class="empty">No matching audit entries.</td></tr>';
+}
+
 async function refreshAll() {
-  if (!token) return;
+  if (!state.token) return;
   try {
-    const [h, tgts, sess, reqs, aud] = await Promise.all([
+    const [h, who, tgts, sess, reqs, aud] = await Promise.all([
       api("GET", "/v1/health"),
+      api("GET", "/v1/whoami"),
       api("GET", "/v1/targets"),
       api("GET", "/v1/sessions"),
       api("GET", "/v1/requests"),
       api("GET", "/v1/audit"),
     ]);
-    const tlsNote = h.tls ? " · TLS" : "";
-    const connNote = h.connector_port ? ` · connectors :${h.connector_port}` : "";
-    document.getElementById("hdr-tunnel").textContent = (h.dial_ca_configured ? `tunnel :${h.tunnel_port} · Dial CA ✓` : `tunnel :${h.tunnel_port}`) + connNote + tlsNote;
-    const dialFlag = h.dial_ca_configured ? " --via-dial" : "";
-    document.getElementById("tbl-targets").innerHTML = (tgts.targets || []).map(t => {
-      const cmd = `door connect ${t.name}${dialFlag}`;
-      return `<tr>
-      <td class="mono"><b>${esc(t.name)}</b></td>
-      <td><span class="badge">${esc(t.protocol)}</span></td>
-      <td class="mono">${esc(t.address)}${t.via ? `<div class="sub">via ${esc(t.via.split(",").join(", "))}</div>` : ''}</td>
-      <td class="mono">${esc(t.allowed_roles || '*')}</td>
-      <td>${t.require_approval ? '<span class="badge warn">JIT</span>' : '<span class="badge ok">direct</span>'} ${t.record_session ? '<span class="badge">rec</span>' : ''}</td>
-      <td class="mono" style="cursor:pointer;" title="Click to copy command" onclick="navigator.clipboard?.writeText('${esc(cmd)}').then(()=>toast('Copied: ${esc(cmd)}'))">${esc(cmd)}</td>
-      <td><button class="btn danger" onclick="delTarget('${esc(t.name)}')">Remove</button></td>
-    </tr>`;
-    }).join("") || `<tr><td colspan="7" class="sub">No targets registered.</td></tr>`;
+    state.health = h;
+    state.whoami = who;
+    state.targets = tgts.targets || [];
+    state.sessions = sess.sessions || [];
+    state.requests = reqs.requests || [];
+    state.audit = aud.audit || [];
 
-    document.getElementById("tbl-sessions").innerHTML = (sess.sessions || []).map(s => {
-      const cls = s.status === "active" ? "ok" : (s.status === "terminated" ? "err" : "warn");
-      return `<tr>
-        <td class="mono"><b>${esc(s.id)}</b></td>
-        <td class="mono">${esc(s.subject)}</td>
-        <td class="mono">${esc(s.target_name)}${s.connector ? `<div class="sub">via ${esc(s.connector)}</div>` : ''}</td>
-        <td><span class="badge ${cls}">${esc(s.status)}</span></td>
-        <td class="mono">${s.bytes_in} B / ${s.bytes_out} B</td>
-        <td class="mono">${fmtTime(s.created_at)}</td>
-        <td class="row">
-          ${s.status === "active" || s.status === "authorized" ? `<button class="btn danger" onclick="killSession('${esc(s.id)}')">Kill</button>` : ''}
-          <button class="btn" onclick="viewRecording('${esc(s.id)}')">Recording</button>
-        </td>
-      </tr>`;
-    }).join("") || `<tr><td colspan="7" class="sub">No sessions yet.</td></tr>`;
+    if (who.admin) {
+      const [conns, toks] = await Promise.all([
+        api("GET", "/v1/connectors").catch(function () { return null; }),
+        api("GET", "/v1/tokens").catch(function () { return null; }),
+      ]);
+      state.connectors = conns ? (conns.connectors || []) : null;
+      state.tokens = toks ? (toks.tokens || []) : null;
+    } else {
+      state.connectors = null;
+      state.tokens = null;
+    }
 
-    document.getElementById("tbl-requests").innerHTML = (reqs.requests || []).map(r => `<tr>
-      <td class="mono">${esc(r.id)}</td>
-      <td class="mono">${esc(r.subject)}</td>
-      <td class="mono"><b>${esc(r.target_name)}</b></td>
-      <td>${esc(r.reason)}</td>
-      <td><span class="badge ${r.status === 'approved' ? 'ok' : (r.status === 'pending' ? 'warn' : 'err')}">${esc(r.status)}</span></td>
-      <td class="mono">${esc(r.reviewer || '—')}</td>
-      <td class="row">
-        ${r.status === 'pending' ? `<button class="btn success" onclick="decideReq('${esc(r.id)}','approve')">Approve</button><button class="btn danger" onclick="decideReq('${esc(r.id)}','deny')">Deny</button>` : ''}
-      </td>
-    </tr>`).join("") || `<tr><td colspan="7" class="sub">No JIT approval requests.</td></tr>`;
-
-    // Connectors are admin-only; other tokens just see a note.
-    const conns = await api("GET", "/v1/connectors").catch(() => null);
-    document.getElementById("tbl-connectors").innerHTML = conns === null
-      ? `<tr><td colspan="8" class="sub">Connectors are visible to admins only.</td></tr>`
-      : ((conns.connectors || []).map(c => {
-        const cls = c.status === "connected" ? "ok" : (c.status === "revoked" ? "err" : "warn");
-        return `<tr>
-        <td class="mono"><b>${esc(c.name)}</b>${c.description ? `<div class="sub">${esc(c.description)}</div>` : ''}</td>
-        <td><span class="badge ${cls}">${esc(c.status)}</span></td>
-        <td class="mono">${fmtTime(c.last_seen)}</td>
-        <td class="mono">${esc(c.version || '—')}</td>
-        <td class="mono">${esc(c.remote_addr || '—')}</td>
-        <td class="mono">${c.roles ? `${esc(c.roles)}<div class="sub">${esc(String(c.client_sessions))}/${esc(String(c.max_client_sessions))} open</div>` : '<span class="sub">no roles</span>'}</td>
-        <td class="mono">${esc(c.source)}</td>
-        <td>${c.status !== "revoked" && c.status !== "no token" ? `<button class="btn danger" onclick="revokeConnector('${esc(c.name)}')">Revoke</button>` : ''}</td>
-      </tr>`;
-      }).join("") || `<tr><td colspan="8" class="sub">No connectors. Create one to reach private networks without inbound ports.</td></tr>`);
-
-    document.getElementById("tbl-audit").innerHTML = (aud.audit || []).map(a => `<tr>
-      <td class="mono">#${a.id}</td>
-      <td class="mono">${esc(a.subject)}</td>
-      <td class="mono">${esc(a.action)}</td>
-      <td class="mono">${esc(a.target)}</td>
-      <td><span class="badge ${a.outcome === 'ok' ? 'ok' : 'err'}">${esc(a.outcome)}</span></td>
-      <td>${esc(a.detail)}</td>
-      <td class="mono" style="color:var(--purple)">${esc((a.entry_hash || "").slice(0, 14))}…</td>
-    </tr>`).join("");
-  } catch (e) { toast("Refresh error: " + e.message); }
+    document.getElementById("hdr-updated").textContent = "Updated " + new Date().toLocaleTimeString();
+    renderChrome();
+    renderTargets();
+    renderRequests();
+    renderConnectors();
+    renderSessions();
+    renderTokens();
+    renderAudit();
+  } catch (e) {
+    if (e.status === 401) {
+      toast("Session expired — please sign in again");
+      logout();
+      return;
+    }
+    toast("Refresh failed: " + e.message);
+  }
 }
-if (token) enterApp();
+
+// --- Target Actions ---
+
+function resetTargetForm() {
+  document.getElementById("form-target").reset();
+  document.getElementById("t-roles").value = "admin";
+  document.getElementById("t-max-secs").value = "3600";
+  document.getElementById("t-rec").checked = true;
+  document.getElementById("t-appr").checked = false;
+  document.getElementById("t-form-title").textContent = "Register / Update Target";
+  document.getElementById("btn-t-save").textContent = "Save Target";
+  document.getElementById("btn-t-reset").classList.add("hidden");
+}
+
+function populateTargetForm(name) {
+  const t = state.targets.find(function (x) { return x.name === name; });
+  if (!t) return;
+  document.getElementById("t-name").value = t.name || "";
+  document.getElementById("t-proto").value = t.protocol || "tcp";
+  document.getElementById("t-addr").value = t.address || "";
+  document.getElementById("t-desc").value = t.description || "";
+  document.getElementById("t-roles").value = t.allowed_roles || "";
+  document.getElementById("t-via").value = t.via || "";
+  document.getElementById("t-max-secs").value = String(t.max_session_secs || 3600);
+  document.getElementById("t-appr").checked = !!t.require_approval;
+  document.getElementById("t-rec").checked = !!t.record_session;
+  document.getElementById("t-form-title").textContent = "Edit Target — " + t.name;
+  document.getElementById("btn-t-save").textContent = "Update Target";
+  document.getElementById("btn-t-reset").classList.remove("hidden");
+  document.getElementById("target-form-card").scrollIntoView({ behavior: "smooth", block: "nearest" });
+}
+
+async function saveTarget(ev) {
+  ev.preventDefault();
+  const maxSecs = parseInt(document.getElementById("t-max-secs").value, 10);
+  const body = {
+    name: document.getElementById("t-name").value.trim(),
+    protocol: document.getElementById("t-proto").value,
+    address: document.getElementById("t-addr").value.trim(),
+    description: document.getElementById("t-desc").value.trim(),
+    allowed_roles: document.getElementById("t-roles").value.trim(),
+    via: document.getElementById("t-via").value.trim(),
+    max_session_secs: Number.isFinite(maxSecs) && maxSecs > 0 ? maxSecs : 3600,
+    require_approval: document.getElementById("t-appr").checked,
+    record_session: document.getElementById("t-rec").checked,
+  };
+  if (!body.name || !body.address) {
+    toast("Target name and private address are required");
+    return;
+  }
+  try {
+    await api("POST", "/v1/targets", body);
+    toast("Saved target '" + body.name + "'");
+    resetTargetForm();
+    await refreshAll();
+  } catch (e) {
+    toast("Save target failed: " + e.message);
+  }
+}
+
+async function deleteTarget(name) {
+  if (!confirm("Delete target '" + name + "'?")) return;
+  try {
+    await api("POST", "/v1/targets/delete", { name: name });
+    toast("Deleted target '" + name + "'");
+    await refreshAll();
+  } catch (e) {
+    toast("Delete failed: " + e.message);
+  }
+}
+
+function openAuthzPanel(name) {
+  document.getElementById("authz-target").value = name;
+  document.getElementById("authz-heading").textContent = "Request / Authorize Access — " + name;
+  document.getElementById("authz-reason").value = "";
+  const resEl = document.getElementById("authz-result");
+  resEl.innerHTML = "";
+  resEl.classList.add("hidden");
+  const card = document.getElementById("authz-card");
+  card.classList.remove("hidden");
+  card.scrollIntoView({ behavior: "smooth", block: "nearest" });
+  document.getElementById("authz-reason").focus();
+}
+
+async function submitAuthorize(ev) {
+  ev.preventDefault();
+  const target = document.getElementById("authz-target").value.trim();
+  const reason = document.getElementById("authz-reason").value.trim();
+  const resEl = document.getElementById("authz-result");
+  if (!target) return;
+  try {
+    const r = await api("POST", "/v1/sessions/authorize", { target: target, reason: reason });
+    resEl.classList.remove("hidden");
+    if (r.pending_approval) {
+      resEl.innerHTML =
+        '<div class="banner">' +
+        '<div><div class="banner-title">JIT Approval Requested (' + esc(r.request_id) + ")</div>" +
+        '<div class="banner-sub">Target <code>' + esc(r.target) + "</code> requires break-glass approval before a tunnel grant is minted.</div></div>" +
+        '<button type="button" class="btn sm primary" data-act="goto-tab" data-tab="requests">View JIT Approvals</button>' +
+        "</div>";
+      toast("Created JIT request " + r.request_id);
+    } else if (r.authorized) {
+      resEl.innerHTML =
+        '<div class="banner ok"><div class="secret-block">' +
+        '<div class="banner-title">Session Authorized — ' + esc(r.session_id) + "</div>" +
+        '<div class="banner-sub">Protocol: <code>' + esc(r.protocol) + "</code> · Tunnel port: <code>:" + esc(r.tunnel_port) + "</code> · Expires: " + esc(fmtTime(r.expires_at)) + "</div>" +
+        '<div class="secret-row">' +
+          '<div id="authz-grant-val" class="secret-val">' + esc(r.grant_token) + "</div>" +
+          '<button type="button" class="btn sm primary" data-act="copy-el" data-el="authz-grant-val">Copy Grant</button>' +
+        "</div>" +
+        "</div></div>";
+      toast("Authorized session " + r.session_id);
+    }
+    await refreshAll();
+  } catch (e) {
+    resEl.classList.remove("hidden");
+    resEl.innerHTML = '<div class="banner bad"><div><div class="banner-title">Authorization Denied</div><div class="banner-sub">' + esc(e.message) + "</div></div></div>";
+  }
+}
+
+// --- JIT Request Actions ---
+
+async function inspectRequest(id) {
+  try {
+    const r = await api("GET", "/v1/requests/" + encodeURIComponent(id));
+    document.getElementById("req-detail-title").textContent = "Request Details — " + r.id;
+    const stCls = r.status === "approved" ? "ok" : (r.status === "pending" ? "warn" : "bad");
+    let extra = "";
+    if (r.grant_token) {
+      extra =
+        '<div class="banner ok"><div class="secret-block">' +
+        '<div class="banner-title">Single-Use Session Grant Collected (shown once)</div>' +
+        '<div class="banner-sub">Protocol: <code>' + esc(r.protocol) + "</code> · Tunnel port: <code>:" + esc(r.tunnel_port) + "</code> · Expires: " + esc(fmtTime(r.expires_at)) + "</div>" +
+        '<div class="secret-row">' +
+          '<div id="req-grant-val" class="secret-val">' + esc(r.grant_token) + "</div>" +
+          '<button type="button" class="btn sm primary" data-act="copy-el" data-el="req-grant-val">Copy Grant</button>' +
+        "</div></div></div>";
+    } else if (r.grant_picked_up) {
+      extra = '<div class="banner info"><div class="banner-sub">The single-use grant token for this approved request has already been collected.</div></div>';
+    }
+    document.getElementById("req-detail-body").innerHTML =
+      '<dl class="kv-dl">' +
+      "<dt>Request ID</dt><dd class=\"mono\">" + esc(r.id) + "</dd>" +
+      "<dt>Subject</dt><dd class=\"mono\">" + esc(r.subject) + "</dd>" +
+      "<dt>Target</dt><dd class=\"mono\"><b>" + esc(r.target_name) + "</b></dd>" +
+      "<dt>Status</dt><dd><span class=\"badge " + stCls + "\">" + esc(r.status) + "</span></dd>" +
+      "<dt>Reason</dt><dd>" + esc(r.reason || "—") + "</dd>" +
+      "<dt>Reviewer</dt><dd class=\"mono\">" + esc(r.reviewer || "—") + "</dd>" +
+      "<dt>Session ID</dt><dd class=\"mono\">" + esc(r.session_id || "—") + "</dd>" +
+      "<dt>Created</dt><dd class=\"mono\">" + esc(fmtTime(r.created_at)) + "</dd>" +
+      "<dt>Decided</dt><dd class=\"mono\">" + esc(fmtTime(r.decided_at)) + "</dd>" +
+      "</dl>" + extra;
+    const card = document.getElementById("req-detail-card");
+    card.classList.remove("hidden");
+    card.scrollIntoView({ behavior: "smooth", block: "nearest" });
+  } catch (e) {
+    toast("Inspect request failed: " + e.message);
+  }
+}
+
+async function decideRequest(id, action) {
+  try {
+    const r = await api("POST", "/v1/requests/" + encodeURIComponent(id) + "/" + action, {});
+    if (action === "approve") {
+      toast("Approved " + id + (r.session_id ? " (session " + r.session_id + ")" : ""));
+    } else {
+      toast(r.revoked_session ? "Revoked " + id + " & terminated " + r.revoked_session : "Denied " + id);
+    }
+    await refreshAll();
+  } catch (e) {
+    toast("Action failed: " + e.message);
+  }
+}
+
+// --- Connector Actions ---
+
+async function createConnector(ev) {
+  ev.preventDefault();
+  const name = document.getElementById("c-name").value.trim();
+  const desc = document.getElementById("c-desc").value.trim();
+  const roles = document.getElementById("c-roles").value.trim();
+  if (!name) {
+    toast("Connector name is required");
+    return;
+  }
+  const body = { name: name };
+  if (desc) body.description = desc;
+  if (roles) body.roles = roles;
+  try {
+    const r = await api("POST", "/v1/connectors", body);
+    const port = (state.health && state.health.connector_port) || 8444;
+    const host = location.hostname || "127.0.0.1";
+    const cmd = "DOOR_CONNECTOR_TOKEN=" + r.token + " door connector run --gateway " + host + ":" + port + " --allow 10.0.0.0/8:1-65535";
+    document.getElementById("c-token-title").textContent = "Connector '" + r.name + "' Token (shown once)";
+    document.getElementById("c-token-val").textContent = r.token;
+    document.getElementById("c-cmd-val").textContent = cmd;
+    document.getElementById("c-token-banner").classList.remove("hidden");
+    document.getElementById("form-connector").reset();
+    toast("Created connector '" + r.name + "'");
+    await refreshAll();
+  } catch (e) {
+    toast("Create connector failed: " + e.message);
+  }
+}
+
+function openConnectorRoles(name) {
+  const c = (state.connectors || []).find(function (x) { return x.name === name; });
+  if (!c) return;
+  document.getElementById("c-roles-name").value = c.name;
+  document.getElementById("c-roles-title").textContent = "Edit Roles — Connector " + c.name;
+  document.getElementById("c-roles-input").value = c.roles || "";
+  const card = document.getElementById("c-roles-card");
+  card.classList.remove("hidden");
+  card.scrollIntoView({ behavior: "smooth", block: "nearest" });
+  document.getElementById("c-roles-input").focus();
+}
+
+async function saveConnectorRoles(ev) {
+  ev.preventDefault();
+  const name = document.getElementById("c-roles-name").value.trim();
+  const roles = document.getElementById("c-roles-input").value.trim();
+  if (!name) return;
+  try {
+    const r = await api("POST", "/v1/connectors/" + encodeURIComponent(name) + "/roles", { roles: roles });
+    document.getElementById("c-roles-card").classList.add("hidden");
+    const cutNote = r.client_sessions_cut ? " (" + r.client_sessions_cut + " live client session(s) cut)" : "";
+    toast("Updated roles for '" + name + "'" + cutNote);
+    await refreshAll();
+  } catch (e) {
+    toast("Update roles failed: " + e.message);
+  }
+}
+
+async function revokeConnector(name) {
+  if (!confirm("Revoke connector '" + name + "'? Its link drops and live tunnels are cut immediately.")) return;
+  try {
+    const r = await api("POST", "/v1/connectors/" + encodeURIComponent(name) + "/revoke", {});
+    toast("Revoked '" + name + "' (" + (r.tunnels_cut || 0) + " tunnels cut)");
+    await refreshAll();
+  } catch (e) {
+    toast("Revoke failed: " + e.message);
+  }
+}
+
+// --- Session Actions ---
+
+async function killSession(id) {
+  if (!confirm("Terminate live session '" + id + "'?")) return;
+  try {
+    await api("POST", "/v1/sessions/" + encodeURIComponent(id) + "/terminate", {});
+    toast("Terminated session " + id);
+    await refreshAll();
+  } catch (e) {
+    toast("Terminate failed: " + e.message);
+  }
+}
+
+async function viewRecording(id) {
+  try {
+    const r = await api("GET", "/v1/sessions/" + encodeURIComponent(id) + "/recording");
+    document.getElementById("rec-title").textContent = "Session Recording — " + r.id + " (" + r.target + ")";
+    document.getElementById("rec-meta").textContent = fmtBytes(r.bytes_in) + " in / " + fmtBytes(r.bytes_out) + " out";
+    document.getElementById("rec-body").textContent = r.recording || "(empty recording)";
+    const card = document.getElementById("rec-card");
+    card.classList.remove("hidden");
+    card.scrollIntoView({ behavior: "smooth", block: "nearest" });
+  } catch (e) {
+    toast("Load recording failed: " + e.message);
+  }
+}
+
+// --- Token & Audit Actions ---
+
+async function mintToken(ev) {
+  ev.preventDefault();
+  const subject = document.getElementById("tk-sub").value.trim();
+  const roles = document.getElementById("tk-roles").value.trim();
+  const noExpiry = document.getElementById("tk-no-exp").checked;
+  if (!subject || !roles) {
+    toast("Subject and roles are required");
+    return;
+  }
+  const body = { subject: subject, roles: roles };
+  if (noExpiry) {
+    body.no_expiry = true;
+  } else {
+    const ttl = parseInt(document.getElementById("tk-ttl").value, 10);
+    if (!Number.isFinite(ttl) || ttl <= 0) {
+      toast("TTL must be a positive integer (or select No expiry)");
+      return;
+    }
+    body.ttl_secs = ttl;
+  }
+  try {
+    const r = await api("POST", "/v1/tokens", body);
+    document.getElementById("tk-banner-title").textContent = "Minted Token " + r.id + " for '" + r.subject + "' (shown once)";
+    document.getElementById("tk-banner-sub").textContent = "Roles: " + r.roles + " · Expires: " + (r.expires_at === 0 ? "Never" : fmtTime(r.expires_at));
+    document.getElementById("tk-banner-val").textContent = r.token;
+    document.getElementById("tk-banner").classList.remove("hidden");
+    document.getElementById("tk-sub").value = "";
+    toast("Minted token " + r.id);
+    await refreshAll();
+  } catch (e) {
+    toast("Mint token failed: " + e.message);
+  }
+}
+
+async function revokeToken(id) {
+  if (!confirm("Revoke token '" + id + "'? Any caller using it will immediately lose access.")) return;
+  try {
+    await api("POST", "/v1/tokens/" + encodeURIComponent(id) + "/revoke", {});
+    toast("Revoked token " + id);
+    await refreshAll();
+  } catch (e) {
+    toast("Revoke token failed: " + e.message);
+  }
+}
+
+async function verifyAudit() {
+  const banner = document.getElementById("audit-banner");
+  const titleEl = document.getElementById("audit-banner-title");
+  const subEl = document.getElementById("audit-banner-sub");
+  try {
+    const res = await apiRaw("GET", "/v1/audit/verify");
+    const d = res.data || {};
+    state.lastVerify = d;
+    if (res.ok && d.ok) {
+      banner.className = "banner ok";
+      titleEl.textContent = "Audit Chain Intact — " + (d.checked || 0) + " entries verified";
+      subEl.innerHTML = "Last ID: <b>#" + esc(d.last_id) + "</b> · Head: <code>" + esc(d.head_hash || "—") + "</code>" +
+        (d.checkpoint ? " · Checkpoint: <code>" + esc(d.checkpoint) + "</code>" : "");
+      toast("Audit chain verified OK");
+    } else {
+      banner.className = "banner bad";
+      titleEl.textContent = "Audit Chain Verification Failed" + (d.broken_id ? " at Entry #" + d.broken_id : "");
+      subEl.innerHTML = esc(d.error || ("HTTP " + res.status)) +
+        (d.head_hash ? " · Head: <code>" + esc(d.head_hash) + "</code>" : "") +
+        (d.checkpoint ? " · Checkpoint: <code>" + esc(d.checkpoint) + "</code>" : "");
+      toast("Audit verification failed");
+    }
+    return d;
+  } catch (e) {
+    banner.className = "banner bad";
+    titleEl.textContent = "Audit Chain Verification Error";
+    subEl.textContent = e.message;
+    return null;
+  }
+}
+
+async function openReanchorPanel() {
+  let head = state.lastVerify && state.lastVerify.head_hash;
+  if (!head) {
+    const d = await verifyAudit();
+    head = d && d.head_hash;
+  }
+  document.getElementById("reanchor-hash").value = head || "";
+  const card = document.getElementById("reanchor-card");
+  card.classList.remove("hidden");
+  card.scrollIntoView({ behavior: "smooth", block: "nearest" });
+}
+
+async function submitReanchor(ev) {
+  ev.preventDefault();
+  const hash = document.getElementById("reanchor-hash").value.trim();
+  if (!hash) {
+    toast("confirm_head_hash is required");
+    return;
+  }
+  if (!confirm("Re-anchor the tamper-evident audit checkpoint to head hash:\n" + hash + "\n\nProceed only after investigating any mismatch.")) return;
+  try {
+    const r = await api("POST", "/v1/audit/reanchor", { confirm_head_hash: hash });
+    document.getElementById("reanchor-card").classList.add("hidden");
+    toast("Re-anchored audit chain at #" + r.last_id);
+    await verifyAudit();
+    await refreshAll();
+  } catch (e) {
+    toast("Re-anchor failed: " + e.message);
+  }
+}
+
+// --- Event Wiring ---
+
+document.getElementById("form-login").addEventListener("submit", doLogin);
+document.getElementById("form-target").addEventListener("submit", saveTarget);
+document.getElementById("form-authz").addEventListener("submit", submitAuthorize);
+document.getElementById("form-connector").addEventListener("submit", createConnector);
+document.getElementById("form-c-roles").addEventListener("submit", saveConnectorRoles);
+document.getElementById("form-token").addEventListener("submit", mintToken);
+document.getElementById("form-reanchor").addEventListener("submit", submitReanchor);
+
+document.getElementById("tk-no-exp").addEventListener("change", function (ev) {
+  const ttlInput = document.getElementById("tk-ttl");
+  ttlInput.disabled = ev.target.checked;
+});
+
+document.getElementById("t-search").addEventListener("input", function (ev) {
+  state.targetSearch = ev.target.value;
+  renderTargets();
+});
+
+document.getElementById("s-search").addEventListener("input", function (ev) {
+  state.sessSearch = ev.target.value;
+  renderSessions();
+});
+
+document.getElementById("aud-search").addEventListener("input", function (ev) {
+  state.audSearch = ev.target.value;
+  renderAudit();
+});
+
+document.getElementById("aud-outcome").addEventListener("change", function (ev) {
+  state.audOutcome = ev.target.value;
+  renderAudit();
+});
+
+document.addEventListener("click", function (ev) {
+  const themeBtn = ev.target.closest("[data-theme-set]");
+  if (themeBtn) {
+    setTheme(themeBtn.dataset.themeSet);
+    return;
+  }
+
+  const tabBtn = ev.target.closest(".nav-item[data-tab]");
+  if (tabBtn) {
+    switchTab(tabBtn.dataset.tab);
+    return;
+  }
+
+  const reqF = ev.target.closest("[data-req-filter]");
+  if (reqF) {
+    state.reqFilter = reqF.dataset.reqFilter;
+    document.querySelectorAll("#req-filter-seg button").forEach(function (b) {
+      b.classList.toggle("active", b.dataset.reqFilter === state.reqFilter);
+    });
+    renderRequests();
+    return;
+  }
+
+  const sessF = ev.target.closest("[data-sess-filter]");
+  if (sessF) {
+    state.sessFilter = sessF.dataset.sessFilter;
+    document.querySelectorAll("#sess-filter-seg button").forEach(function (b) {
+      b.classList.toggle("active", b.dataset.sessFilter === state.sessFilter);
+    });
+    renderSessions();
+    return;
+  }
+
+  const actEl = ev.target.closest("[data-act]");
+  if (!actEl) return;
+  const act = actEl.dataset.act;
+
+  if (act === "refresh") refreshAll();
+  else if (act === "logout") logout();
+  else if (act === "goto-tab") switchTab(actEl.dataset.tab);
+  else if (act === "copy-val") copyText(actEl.dataset.val || "", "value");
+  else if (act === "copy-el") {
+    const el = document.getElementById(actEl.dataset.el);
+    if (el) copyText(el.textContent || "", "value");
+  }
+  else if (act === "target-reset") resetTargetForm();
+  else if (act === "target-edit") populateTargetForm(actEl.dataset.name);
+  else if (act === "target-del") deleteTarget(actEl.dataset.name);
+  else if (act === "target-authz") openAuthzPanel(actEl.dataset.name);
+  else if (act === "authz-close") document.getElementById("authz-card").classList.add("hidden");
+  else if (act === "req-inspect") inspectRequest(actEl.dataset.id);
+  else if (act === "req-detail-close") document.getElementById("req-detail-card").classList.add("hidden");
+  else if (act === "req-approve") decideRequest(actEl.dataset.id, "approve");
+  else if (act === "req-deny") decideRequest(actEl.dataset.id, "deny");
+  else if (act === "c-banner-close") document.getElementById("c-token-banner").classList.add("hidden");
+  else if (act === "conn-roles") openConnectorRoles(actEl.dataset.name);
+  else if (act === "c-roles-close") document.getElementById("c-roles-card").classList.add("hidden");
+  else if (act === "conn-revoke") revokeConnector(actEl.dataset.name);
+  else if (act === "sess-kill") killSession(actEl.dataset.id);
+  else if (act === "sess-rec") viewRecording(actEl.dataset.id);
+  else if (act === "rec-close") document.getElementById("rec-card").classList.add("hidden");
+  else if (act === "tk-banner-close") document.getElementById("tk-banner").classList.add("hidden");
+  else if (act === "tok-revoke") revokeToken(actEl.dataset.id);
+  else if (act === "audit-verify") verifyAudit();
+  else if (act === "audit-reanchor-open") openReanchorPanel();
+  else if (act === "reanchor-close") document.getElementById("reanchor-card").classList.add("hidden");
+});
+
+syncThemeButtons();
+loadPublicHealth();
+if (state.token) enterApp();
 </script>
 </body>
 </html>

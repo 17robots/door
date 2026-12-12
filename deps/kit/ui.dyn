@@ -1,0 +1,10 @@
+// Shared embedded web console design system (`kit/ui`) for dial, door, desk, and deck.
+// Served at `/ui/style.css` by every server portal so all four apps share one cohesive
+// Dark / Light / Warm look with per-tool accents and zero external dependencies.
+
+const ConsoleCssSrc: []const u8 = #load("console.css")
+
+/// Returns the shared console stylesheet bytes (`text/css; charset=utf-8`).
+pub fn console_css() []const u8 {
+  return ConsoleCssSrc
+}

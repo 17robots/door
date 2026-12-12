@@ -689,6 +689,15 @@ pub fn set_connector_roles(store: *const DoorStore, name: str, roles: str) bool!
   return sq.changes(store.db) > 0
 }
 
+pub fn set_connector_description(store: *const DoorStore, name: str, description: str) bool!io.IoErr {
+  prep := try sq.prepare(store.db, "UPDATE connectors SET description = ? WHERE name = ?")
+  defer sq.finalize(&prep.statement)
+  try sq.bind_text(&prep.statement, 1, description)
+  try sq.bind_text(&prep.statement, 2, name)
+  _ = try sq.step(&prep.statement)
+  return sq.changes(store.db) > 0
+}
+
 pub fn get_connector(arena: *mem.Arena, store: *const DoorStore, name: str) ConnectorRecord!io.IoErr {
   q := try sq.prepare(store.db, strings.format(arena, "SELECT {} FROM connectors WHERE name = ?", ConnectorCols))
   defer sq.finalize(&q.statement)

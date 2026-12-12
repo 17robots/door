@@ -99,6 +99,7 @@ fn d_connector_create(res: *http.Response, req: *const http.Request, st: *DoorSe
   if parsed == nil { return }
   c := BodyCheck{ arena: arena }
   name := bc_str(&c, parsed, "name", "")
+  description := bc_str(&c, parsed, "description", "")
   roles := bc_roles(&c, parsed, "roles", "")
   if c.error.len > 0 {
     try send_json(res, 400, json_err(arena, c.error))
@@ -125,6 +126,9 @@ fn d_connector_create(res: *http.Response, req: *const http.Request, st: *DoorSe
   }
   if issued {
     detail: str = "token issued"
+    if bc_present(parsed, "description") {
+      _ = set_connector_description(st.store, name, description) catch false
+    }
     if bc_present(parsed, "roles") {
       _ = set_connector_roles(st.store, name, roles) catch false
       detail = strings.format(arena, "token issued roles={}", roles)

@@ -1,0 +1,12 @@
+use "core/bytes"
+use "std/testing"
+
+fn test_console_css_embedded() {
+  css := console_css()
+  testing.expect(css.len > 4000, "shared console.css is embedded")
+  testing.expect(bytes.contains(css, "data-app=\"dial\""), "dial accent present")
+  testing.expect(bytes.contains(css, "data-app=\"door\""), "door accent present")
+  testing.expect(bytes.contains(css, "data-app=\"desk\""), "desk accent present")
+  testing.expect(bytes.contains(css, "data-app=\"deck\""), "deck accent present")
+  testing.expect(bytes.contains(css, "data-theme=\"warm\""), "warm theme present")
+}

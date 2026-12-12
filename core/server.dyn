@@ -15,6 +15,7 @@ use "std/net/socket"
 use "std/process/signal"
 use "std/sync"
 use "std/thread/posix"
+use kit "../deps/kit"
 
 pub struct DoorServerConfig {
   bind_addr: str,
@@ -60,9 +61,10 @@ struct DoorServerState {
   lock: sync.Mutex,
 }
 
-door_routes: [26]http.Route<DoorServerState> = [
+door_routes: [27]http.Route<DoorServerState> = [
   http.get("/ui", d_web_ui),
   http.get("/ui/", d_web_ui),
+  http.get("/ui/style.css", d_web_ui_css),
   http.get("/v1/health", d_health),
   http.get("/metrics", d_metrics),
   http.get("/v1/targets", d_targets_list),
@@ -268,9 +270,20 @@ fn d_web_ui(res: *http.Response, _req: *const http.Request, st: *DoorServerState
     http.Header{ name: "X-Content-Type-Options", value: "nosniff" },
     http.Header{ name: "X-Frame-Options", value: "DENY" },
     http.Header{ name: "Referrer-Policy", value: "no-referrer" },
-    http.Header{ name: "Content-Security-Policy", value: "default-src 'self'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; connect-src 'self'; frame-ancestors 'none'" },
+    http.Header{ name: "Content-Security-Policy", value: "default-src 'self'; script-src 'unsafe-inline'; style-src 'self' 'unsafe-inline'; connect-src 'self'; frame-ancestors 'none'" },
   ]
   try http.respond(res, DoorWebUiHtml, http.ResponseOptions{ status: 200, content_type: "text/html; charset=utf-8", headers: hdrs[..] })
+}
+
+fn d_web_ui_css(res: *http.Response, _req: *const http.Request, st: *DoorServerState) !io.IoErr {
+  if !st.enable_ui {
+    try http.respond(res, "Door Web UI disabled (pass --ui)\n", http.ResponseOptions{ status: 404, content_type: "text/plain" })
+    return
+  }
+  hdrs: [1]http.Header = [
+    http.Header{ name: "X-Content-Type-Options", value: "nosniff" },
+  ]
+  try http.respond(res, kit.console_css(), http.ResponseOptions{ status: 200, content_type: "text/css; charset=utf-8", headers: hdrs[..] })
 }
 
 fn d_health(res: *http.Response, _req: *const http.Request, st: *DoorServerState) !io.IoErr {
@@ -280,7 +293,7 @@ fn d_health(res: *http.Response, _req: *const http.Request, st: *DoorServerState
   if st.dial_ca_pubkey.len > 0 { has_ca = "true" }
   tls_s: str = "false"
   if st.tls_on { tls_s = "true" }
-  try send_json(res, 200, strings.format(arena, "{{\"status\":\"ok\",\"tunnel_port\":{},\"connector_port\":{},\"tls\":{},\"dial_ca_configured\":{}}}", st.tunnel_port, st.connector_port, tls_s, has_ca))
+  try send_json(res, 200, strings.format(arena, "{{\"status\":\"ok\",\"version\":{},\"tunnel_port\":{},\"connector_port\":{},\"tls\":{},\"dial_ca_configured\":{}}}", json.write_string(arena, door_version()), st.tunnel_port, st.connector_port, tls_s, has_ca))
 }
 
 fn d_whoami(res: *http.Response, req: *const http.Request, st: *DoorServerState) !io.IoErr {
