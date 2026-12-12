@@ -80,6 +80,7 @@ fn tls_roundtrip(arena: *mem.Arena, port: u16, opts: *const ClientTlsOpts, host:
 }
 
 fn test_tls_trust_ca_and_pins() {
+  ignore_sigpipe()
   arena := mem.arena_alloc(0)
   defer mem.arena_release(arena)
   paths := temp_pem_paths(arena)
@@ -207,6 +208,7 @@ fn spawn_tls_agent(arena: *mem.Arena, r: *TlsAgentRunner, gw_port: u16, token: s
 }
 
 fn test_connector_tls_link_and_plain_gateway_refusal() {
+  ignore_sigpipe()
   arena := mem.arena_alloc(0)
   defer mem.arena_release(arena)
   paths := temp_pem_paths(arena)

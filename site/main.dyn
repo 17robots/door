@@ -50,7 +50,7 @@ fn render_home(o: *kitsite.Out, site: *const kitsite.Site) {
   kitsite.raw(o, "</div>\n</div>\n</section>\n")
 
   kitsite.raw(o, "<section class=\"band band-build\">\n<div class=\"band-inner\">\n<h2 class=\"band-title\">Built for Homelabs &amp; Production Edges</h2>\n<p class=\"band-sub\">One 293 KB pure-Dyn binary replacing HashiCorp Boundary, Teleport, and static SSH bastions.</p>\n<div class=\"domain-grid\">\n")
-  kitsite.feature_card(o, "docs/targets-and-rbac.html", "Declarative Targets & RBAC", "Define SSH, Postgres, HTTP, TCP & UDP targets in `door.dcf` with role scoping, revocable tokens, and Dial Ed25519 cert verification.", "Targets & RBAC")
+  kitsite.feature_card(o, "docs/targets-and-rbac.html", "Declarative Targets & RBAC", "Define SSH, Postgres, HTTP, TCP & UDP targets in door.dcf with role scoping, revocable tokens, and Dial Ed25519 cert verification.", "Targets & RBAC")
   kitsite.feature_card(o, "docs/jit-and-auditing.html", "JIT Break-Glass & Recordings", "Enforce peer review before opening sensitive tunnels, capture printable session transcripts, and terminate active connections live.", "JIT & Auditing")
   kitsite.feature_card(o, "docs/cli.html", "CLI & REST API Reference", "Every CLI command, wire protocol detail, and HTTP endpoint for scripting and CI/CD automation.", "CLI Reference")
   kitsite.feature_card(o, "security.html", "Zero-Trust Security Model", "Single-use SHA-256 hashed grants, replay rejection, Ed25519 verification, and tamper-evident audit chains.", "Security Policy")
@@ -61,6 +61,8 @@ fn render_home(o: *kitsite.Out, site: *const kitsite.Site) {
   kitsite.eco_card(o, "https://17robots.github.io/dam/", "IaC", "Dam", "Declarative Infrastructure as Code with bare-metal SSH/nftables/NFS provisioning & cloud plugins.", "dam plan · dam apply")
   kitsite.eco_card(o, "https://17robots.github.io/desk/", "Orchestrator", "Desk", "Multi-node container & workload orchestrator with CSI volumes, GPUs, Web Console & KMS.", "desk apply · desk ui")
   kitsite.eco_card(o, "https://17robots.github.io/dial/", "Secrets", "Dial", "Secrets Manager, Vault-compatible Transit KMS, Internal Ed25519 PKI CA & Personal 2FA Vault.", "dial run · dial pki")
+  kitsite.eco_card(o, "https://17robots.github.io/draw/", "Images", "Draw", "Declarative OCI container & golden VM image baker with content-addressed caching and Ed25519 signing.", "draw build · draw verify")
+  kitsite.eco_card(o, "https://17robots.github.io/deck/", "Pipelines", "Deck", "Local recipe runner and server-side gated pipelines with non-bypassable approvals and audit chains.", "deck run · deck server")
   kitsite.raw(o, "</div>\n</div>\n</section>\n")
 
   kitsite.raw(o, "</main>\n<div class=\"band-foot\"><div class=\"band-inner\">\n<div class=\"foot-grid\">\n")
@@ -71,7 +73,7 @@ fn render_home(o: *kitsite.Out, site: *const kitsite.Site) {
   kitsite.raw(o, "). Built in Dyn with zero runtime dependencies.</p></div>\n")
   kitsite.raw(o, "<div class=\"foot-col\"><h4>Guide</h4><ul><li><a href=\"docs/getting-started.html\">Getting started</a></li><li><a href=\"docs/targets-and-rbac.html\">Targets, RBAC &amp; Dial certs</a></li><li><a href=\"docs/jit-and-auditing.html\">JIT, recordings &amp; kill-switch</a></li></ul></div>\n")
   kitsite.raw(o, "<div class=\"foot-col\"><h4>Reference</h4><ul><li><a href=\"docs/cli.html\">CLI &amp; API reference</a></li><li><a href=\"security.html\">Security &amp; cryptography</a></li></ul></div>\n")
-  kitsite.raw(o, "<div class=\"foot-col\"><h4>17robots</h4><ul><li><a href=\"https://17robots.github.io/dyn/\">Dyn Language</a></li><li><a href=\"https://17robots.github.io/dcf/\">DCF Config</a></li><li><a href=\"https://17robots.github.io/dam/\">Dam IaC</a></li><li><a href=\"https://17robots.github.io/desk/\">Desk Orchestrator</a></li><li><a href=\"https://17robots.github.io/dial/\">Dial Secrets</a></li></ul></div>\n")
+  kitsite.raw(o, "<div class=\"foot-col\"><h4>17robots</h4><ul><li><a href=\"https://17robots.github.io/\">All 17robots Tools</a></li><li><a href=\"https://17robots.github.io/dyn/\">Dyn Language</a></li><li><a href=\"https://17robots.github.io/dcf/\">DCF Config</a></li><li><a href=\"https://17robots.github.io/dam/\">Dam IaC</a></li><li><a href=\"https://17robots.github.io/desk/\">Desk Orchestrator</a></li><li><a href=\"https://17robots.github.io/dial/\">Dial Secrets</a></li></ul></div>\n")
   kitsite.raw(o, "</div>\n</div></div>\n</body>\n</html>\n")
 }
 
@@ -82,7 +84,8 @@ fn main() i32 {
     kitsite.NavLink{ href: "docs/jit-and-auditing.html", label: "JIT & Audit", section: "" },
     kitsite.NavLink{ href: "docs/cli.html", label: "Reference", section: "reference" },
   ]
-  side_links: [4]kitsite.NavLink = [
+  side_links: [5]kitsite.NavLink = [
+    kitsite.NavLink{ href: "https://17robots.github.io/", label: "17robots Hub", section: "" },
     kitsite.NavLink{ href: "https://17robots.github.io/dcf/", label: "DCF Config", section: "" },
     kitsite.NavLink{ href: "https://17robots.github.io/dam/", label: "Dam IaC", section: "" },
     kitsite.NavLink{ href: "https://17robots.github.io/desk/", label: "Desk Orchestrator", section: "" },

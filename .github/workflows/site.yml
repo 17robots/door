@@ -10,6 +10,8 @@ on:
       - 'docs/**'
       - 'SECURITY.md'
       - 'cli/cli.dyn'
+      - 'deps/kit/site/**'
+      - 'tests/site.py'
       - '.github/workflows/site.yml'
   release:
     types: [published]
@@ -27,7 +29,7 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     env:
-      DYN_VERSION: 0.1.0-preview.72
+      DYN_VERSION: 0.1.0-preview.73
     steps:
       - uses: actions/checkout@v7
 
@@ -41,6 +43,9 @@ jobs:
           tar -xzf "$RUNNER_TEMP/dyn-$DYN_VERSION-linux-x86_64-glibc2.39.tar.gz" \
             -C "$RUNNER_TEMP/dyn" --strip-components 1
           echo "$RUNNER_TEMP/dyn/bin" >> "$GITHUB_PATH"
+
+      - name: Validate site
+        run: python3 tests/site.py
 
       - name: Build site
         run: |
