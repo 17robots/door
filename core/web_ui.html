@@ -21,6 +21,13 @@
   .secret-row { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
   .secret-val { flex: 1; min-width: 220px; background: var(--k-code); border: 1px solid var(--k-line); border-radius: var(--k-radius-sm); padding: 7px 10px; font-family: var(--k-mono); font-size: 12px; word-break: break-all; }
   .inline-panel { border-color: var(--k-accent-line); }
+  .topbar-head { display: flex; flex-direction: column; gap: 2px; min-width: 0; }
+  .page-sub { margin: 0; font-size: 12.5px; color: var(--k-fg-soft); }
+  .empty-state { display: flex; flex-direction: column; align-items: center; gap: 6px; padding: 8px 12px; max-width: 480px; margin: 0 auto; }
+  .empty-title { font-weight: 700; font-size: 13.5px; color: var(--k-fg); }
+  .empty-sub { font-size: 12.5px; color: var(--k-fg-soft); line-height: 1.5; }
+  details.panel > summary .panel-caret::before { content: "▸ "; font-size: 11px; color: var(--k-fg-faint); }
+  details.panel[open] > summary .panel-caret::before { content: "▾ "; }
 </style>
 <script>
 (function () {
@@ -44,7 +51,7 @@
       <span id="login-ver" class="ver">gateway</span>
     </div>
     <h2>Sign in to door</h2>
-    <p>Enter a Door bearer token (<code>drt1...</code> or bootstrap admin token) to access the zero-trust control plane.</p>
+    <p>Enter your bearer token (<code>drt1...</code> or the gateway admin token) to open private tunnels and manage access.</p>
     <form id="form-login" class="stack">
       <label class="field">
         <span>Bearer Token</span>
@@ -93,9 +100,9 @@
       </div>
 
       <div class="nav-group" style="margin-top:8px;">
-        <div class="nav-label">Observability &amp; Auth</div>
+        <div id="nav-lbl-obs" class="nav-label">Activity</div>
         <button type="button" class="nav-item" data-tab="sessions">
-          <span>Sessions</span>
+          <span>Live Sessions</span>
           <span id="cnt-sessions" class="nav-count">0</span>
         </button>
         <button type="button" class="nav-item" data-tab="audit">
@@ -106,7 +113,11 @@
     </div>
 
     <div class="sidebar-foot">
-      <div class="theme-row">
+      <div class="theme-row" role="group" aria-label="View mode">
+        <button type="button" data-mode-set="simple" title="Everyday view: Targets and Live Sessions">Simple</button>
+        <button type="button" data-mode-set="full" title="Full control plane: all tabs and advanced options">Full</button>
+      </div>
+      <div class="theme-row" role="group" aria-label="Theme">
         <button type="button" data-theme-set="dark">Dark</button>
         <button type="button" data-theme-set="light">Light</button>
         <button type="button" data-theme-set="warm">Warm</button>
@@ -123,9 +134,12 @@
 
   <div class="content">
     <header class="topbar">
-      <div class="topbar-title">
-        <h1 id="page-title">Targets</h1>
-        <span id="hdr-status" class="badge ok">connected</span>
+      <div class="topbar-head">
+        <div class="topbar-title">
+          <h1 id="page-title">Targets</h1>
+          <span id="hdr-status" class="badge ok">connected</span>
+        </div>
+        <p id="page-sub" class="page-sub">Private servers and databases you can tunnel to without opening public ports.</p>
       </div>
       <div class="topbar-actions">
         <span id="hdr-updated" class="faint"></span>
@@ -191,32 +205,40 @@
                   <span>Private Address *</span>
                   <input id="t-addr" type="text" placeholder="10.0.1.20:5432" required />
                 </label>
-                <label class="field">
-                  <span>Description</span>
-                  <input id="t-desc" type="text" placeholder="Primary production database" />
-                </label>
-                <label class="field">
-                  <span>Allowed Roles (CSV)</span>
-                  <input id="t-roles" type="text" value="admin" placeholder="admin,dba" />
-                </label>
-                <label class="field">
-                  <span>Via Connectors (CSV, optional)</span>
-                  <input id="t-via" type="text" placeholder="edge-a,edge-b" />
-                </label>
-                <label class="field">
-                  <span>Max Session (secs)</span>
-                  <input id="t-max-secs" type="number" min="1" value="3600" />
-                </label>
               </div>
-              <div class="row" style="justify-content:space-between;margin-top:4px;">
-                <div class="row" style="gap:16px;">
-                  <label class="check-lbl"><input id="t-appr" type="checkbox" /> Require JIT Approval</label>
-                  <label class="check-lbl"><input id="t-rec" type="checkbox" checked /> Record Session</label>
+              <details id="t-advanced" class="panel">
+                <summary>
+                  <span class="panel-caret">Advanced options</span>
+                  <span class="faint">Description, roles, connectors, JIT &amp; recording</span>
+                </summary>
+                <div class="card-bd stack">
+                  <div class="form-grid">
+                    <label class="field">
+                      <span>Description</span>
+                      <input id="t-desc" type="text" placeholder="Primary production database" />
+                    </label>
+                    <label class="field">
+                      <span>Allowed Roles (CSV)</span>
+                      <input id="t-roles" type="text" value="admin" placeholder="admin,dba" />
+                    </label>
+                    <label class="field">
+                      <span>Via Connectors (CSV, optional)</span>
+                      <input id="t-via" type="text" placeholder="edge-a,edge-b" />
+                    </label>
+                    <label class="field">
+                      <span>Max Session (secs)</span>
+                      <input id="t-max-secs" type="number" min="1" value="3600" />
+                    </label>
+                  </div>
+                  <div class="row" style="gap:16px;">
+                    <label class="check-lbl"><input id="t-appr" type="checkbox" /> Require JIT Approval</label>
+                    <label class="check-lbl"><input id="t-rec" type="checkbox" checked /> Record Session</label>
+                  </div>
                 </div>
-                <div class="row">
-                  <button type="button" class="btn sm" data-act="target-reset">Clear</button>
-                  <button type="submit" id="btn-t-save" class="btn primary">Save Target</button>
-                </div>
+              </details>
+              <div class="row" style="justify-content:flex-end;">
+                <button type="button" class="btn sm" data-act="target-reset">Clear</button>
+                <button type="submit" id="btn-t-save" class="btn primary">Save Target</button>
               </div>
             </form>
           </div>
@@ -591,12 +613,29 @@ const TAB_TITLES = {
   targets: "Targets",
   requests: "JIT Approvals",
   connectors: "Connectors",
-  sessions: "Live Sessions & Recordings",
+  sessions: "Live Sessions",
   audit: "Tokens & Audit",
 };
 
+const TAB_SUBTITLES = {
+  targets: "Private servers and databases you can tunnel to without opening public ports.",
+  requests: "Time-limited break-glass access requests waiting for an admin's approval.",
+  connectors: "Outbound agents inside private networks that dial into this gateway.",
+  sessions: "Active and recent encrypted tunnels, live kill switches, and session recordings.",
+  audit: "Scoped bearer tokens for teammates and a tamper-evident log of every gateway action.",
+};
+
+function loadUiMode() {
+  try {
+    const m = localStorage.getItem("door_ui_mode");
+    if (m === "simple" || m === "full") return m;
+  } catch (_) {}
+  return "simple";
+}
+
 const state = {
   token: sessionStorage.getItem("door_token") || "",
+  uiMode: loadUiMode(),
   tab: "targets",
   health: null,
   whoami: null,
@@ -687,6 +726,45 @@ function syncThemeButtons() {
   });
 }
 
+function pendingRequestCount() {
+  return (state.requests || []).filter(function (r) { return r.status === "pending"; }).length;
+}
+
+function isTabVisible(name) {
+  if (state.uiMode === "full") return true;
+  if (name === "targets" || name === "sessions") return true;
+  if (name === "requests") return pendingRequestCount() > 0;
+  return false;
+}
+
+function syncUiMode(syncDisclosure) {
+  document.querySelectorAll("[data-mode-set]").forEach(function (btn) {
+    btn.classList.toggle("active", btn.dataset.modeSet === state.uiMode);
+  });
+  const obsLbl = document.getElementById("nav-lbl-obs");
+  if (obsLbl) obsLbl.textContent = state.uiMode === "full" ? "Observability & Auth" : "Activity";
+
+  document.querySelectorAll(".nav-item[data-tab]").forEach(function (btn) {
+    btn.classList.toggle("hidden", !isTabVisible(btn.dataset.tab));
+  });
+
+  if (syncDisclosure) {
+    const adv = document.getElementById("t-advanced");
+    if (adv) adv.open = state.uiMode === "full";
+  }
+
+  if (!isTabVisible(state.tab)) {
+    switchTab("targets");
+  }
+}
+
+function setUiMode(mode) {
+  if (mode !== "simple" && mode !== "full") return;
+  state.uiMode = mode;
+  try { localStorage.setItem("door_ui_mode", mode); } catch (_) {}
+  syncUiMode(true);
+}
+
 async function apiRaw(method, path, body) {
   const headers = {};
   if (state.token) headers["Authorization"] = "Bearer " + state.token;
@@ -719,8 +797,11 @@ function isAdmin() {
 
 function switchTab(name) {
   if (!TAB_TITLES[name]) return;
+  if (!isTabVisible(name)) name = "targets";
   state.tab = name;
   document.getElementById("page-title").textContent = TAB_TITLES[name];
+  const subEl = document.getElementById("page-sub");
+  if (subEl) subEl.textContent = TAB_SUBTITLES[name] || "";
   document.querySelectorAll(".nav-item[data-tab]").forEach(function (btn) {
     btn.classList.toggle("active", btn.dataset.tab === name);
   });
@@ -777,6 +858,7 @@ function logout() {
 function enterApp() {
   document.getElementById("view-login").classList.add("hidden");
   document.getElementById("view-app").classList.remove("hidden");
+  syncUiMode(true);
   switchTab(state.tab);
   refreshAll();
 }
@@ -813,7 +895,7 @@ function renderChrome() {
 
   // Sidebar badges
   document.getElementById("cnt-targets").textContent = String(state.targets.length);
-  const pendingReqs = state.requests.filter(function (r) { return r.status === "pending"; }).length;
+  const pendingReqs = pendingRequestCount();
   const reqCntEl = document.getElementById("cnt-requests");
   reqCntEl.textContent = String(pendingReqs);
   reqCntEl.classList.toggle("alert", pendingReqs > 0);
@@ -839,6 +921,8 @@ function renderChrome() {
   } else {
     tokCntEl.textContent = "—";
   }
+
+  syncUiMode(false);
 }
 
 function renderTargets() {
@@ -857,6 +941,17 @@ function renderTargets() {
 
   const dialFlag = state.health && state.health.dial_ca_configured ? " --via-dial" : "";
   const admin = isAdmin();
+
+  const emptyTargets = all.length === 0
+    ? (admin
+      ? '<div class="empty-state"><div class="empty-title">No targets registered yet</div>' +
+        '<div class="empty-sub">Add a private server or database above (just a name, protocol, and private address) to start opening zero-trust tunnels.</div>' +
+        '<button type="button" class="btn sm primary" data-act="focus-target-form">Add Your First Target</button></div>'
+      : '<div class="empty-state"><div class="empty-title">No targets available for your role</div>' +
+        '<div class="empty-sub">Ask a gateway admin to register a target or grant your role access to an existing one.</div></div>')
+    : '<div class="empty-state"><div class="empty-title">No targets match &ldquo;' + esc(state.targetSearch.trim()) + '&rdquo;</div>' +
+      '<div class="empty-sub">Try a different name, address, or role, or clear the search filter.</div>' +
+      '<button type="button" class="btn sm" data-act="clear-target-search">Clear Search</button></div>';
 
   document.getElementById("tbl-targets").innerHTML = filtered.map(function (t) {
     const cmd = "door connect " + t.name + dialFlag;
@@ -884,7 +979,7 @@ function renderTargets() {
         (admin ? '<button type="button" class="btn sm danger" data-act="target-del" data-name="' + esc(t.name) + '">Delete</button>' : "") +
       "</div></td>" +
       "</tr>";
-  }).join("") || '<tr><td colspan="7" class="empty">No matching targets.</td></tr>';
+  }).join("") || '<tr><td colspan="7" class="empty">' + emptyTargets + "</td></tr>";
 }
 
 function renderRequests() {
@@ -920,6 +1015,14 @@ function renderRequests() {
   });
 
   const admin = isAdmin();
+  const emptyReqs = all.length === 0
+    ? '<div class="empty-state"><div class="empty-title">No break-glass requests yet</div>' +
+      '<div class="empty-sub">When a target has <b>Require JIT Approval</b> enabled, access requests appear here for one-click admin approval.</div>' +
+      '<button type="button" class="btn sm" data-act="goto-tab" data-tab="targets">Browse Targets</button></div>'
+    : '<div class="empty-state"><div class="empty-title">No ' + esc(state.reqFilter) + ' requests</div>' +
+      '<div class="empty-sub">Switch back to All to inspect the full approval history.</div>' +
+      '<button type="button" class="btn sm" data-req-filter="all">Show All Requests</button></div>';
+
   document.getElementById("tbl-requests").innerHTML = filtered.map(function (r) {
     const stCls = r.status === "approved" ? "ok" : (r.status === "pending" ? "warn" : "bad");
     const times = '<div class="mono">' + esc(fmtTime(r.created_at)) + "</div>" +
@@ -941,7 +1044,7 @@ function renderRequests() {
       "<td>" + times + "</td>" +
       '<td><div class="row">' + acts + "</div></td>" +
       "</tr>";
-  }).join("") || '<tr><td colspan="8" class="empty">No JIT access requests in this view.</td></tr>';
+  }).join("") || '<tr><td colspan="8" class="empty">' + emptyReqs + "</td></tr>";
 }
 
 function renderConnectors() {
@@ -989,7 +1092,11 @@ function renderConnectors() {
       '<td><span class="badge">' + esc(c.source || "api") + "</span></td>" +
       '<td><div class="row">' + acts + "</div></td>" +
       "</tr>";
-  }).join("") || '<tr><td colspan="8" class="empty">No connectors registered yet.</td></tr>';
+  }).join("") || '<tr><td colspan="8" class="empty"><div class="empty-state">' +
+    '<div class="empty-title">No connectors registered yet</div>' +
+    '<div class="empty-sub">Create a connector above to mint a one-time token and run an outbound agent inside a private VPC or network with zero open inbound ports.</div>' +
+    (admin ? '<button type="button" class="btn sm primary" data-act="focus-conn-form">Create First Connector</button>' : "") +
+    "</div></td></tr>";
 }
 
 function renderSessions() {
@@ -1017,6 +1124,21 @@ function renderSessions() {
   });
 
   const admin = isAdmin();
+  const emptySess = all.length === 0
+    ? '<div class="empty-state"><div class="empty-title">No sessions yet</div>' +
+      '<div class="empty-sub">Copy a target\'s <code>door connect</code> command or click <b>Authorize</b> on the Targets tab to open your first encrypted tunnel.</div>' +
+      '<button type="button" class="btn sm primary" data-act="goto-tab" data-tab="targets">Browse Targets</button></div>'
+    : (state.sessFilter === "live" && !q
+      ? '<div class="empty-state"><div class="empty-title">No active sessions right now</div>' +
+        '<div class="empty-sub">All tunnels are closed. Switch to All to review past sessions and recordings, or open a new tunnel from Targets.</div>' +
+        '<div class="row" style="justify-content:center;">' +
+          '<button type="button" class="btn sm" data-sess-filter="all">Show All Sessions</button>' +
+          '<button type="button" class="btn sm primary" data-act="goto-tab" data-tab="targets">Browse Targets</button>' +
+        "</div></div>"
+      : '<div class="empty-state"><div class="empty-title">No matching sessions</div>' +
+        '<div class="empty-sub">No sessions match your current filter or search query.</div>' +
+        '<button type="button" class="btn sm" data-act="clear-sess-filter">Reset Filters</button></div>');
+
   document.getElementById("tbl-sessions").innerHTML = filtered.map(function (s) {
     const cls = s.status === "active" ? "ok" : (s.status === "terminated" ? "bad" : (s.status === "authorized" ? "warn" : ""));
     const live = s.status === "active" || s.status === "authorized";
@@ -1035,7 +1157,7 @@ function renderSessions() {
         '<button type="button" class="btn sm" data-act="sess-rec" data-id="' + esc(s.id) + '">Recording</button>' +
       "</div></td>" +
       "</tr>";
-  }).join("") || '<tr><td colspan="7" class="empty">No matching sessions.</td></tr>';
+  }).join("") || '<tr><td colspan="7" class="empty">' + emptySess + "</td></tr>";
 }
 
 function renderTokens() {
@@ -1063,7 +1185,11 @@ function renderTokens() {
       '<td><span class="badge ' + stCls + '">' + stLbl + "</span></td>" +
       "<td>" + (!t.revoked ? '<button type="button" class="btn sm danger" data-act="tok-revoke" data-id="' + esc(t.id) + '">Revoke</button>' : '<span class="faint">—</span>') + "</td>" +
       "</tr>";
-  }).join("") || '<tr><td colspan="6" class="empty">No tokens found.</td></tr>';
+  }).join("") || '<tr><td colspan="6" class="empty"><div class="empty-state">' +
+    '<div class="empty-title">No scoped tokens minted yet</div>' +
+    '<div class="empty-sub">Mint a short-lived, role-scoped token above so teammates or CI jobs can connect without sharing the admin token.</div>' +
+    '<button type="button" class="btn sm primary" data-act="focus-token-form">Mint First Token</button>' +
+    "</div></td></tr>";
 }
 
 function renderAudit() {
@@ -1080,6 +1206,13 @@ function renderAudit() {
   });
 
   document.getElementById("aud-count").textContent = filtered.length + " of " + all.length;
+  const emptyAud = all.length === 0
+    ? '<div class="empty-state"><div class="empty-title">No audit entries yet</div>' +
+      '<div class="empty-sub">Every login, authorization, approval, and session event is recorded here in a tamper-evident SHA-256 hash chain.</div></div>'
+    : '<div class="empty-state"><div class="empty-title">No matching audit entries</div>' +
+      '<div class="empty-sub">Try broadening the outcome filter or clearing your search query.</div>' +
+      '<button type="button" class="btn sm" data-act="clear-aud-filter">Reset Filters</button></div>';
+
   document.getElementById("tbl-audit").innerHTML = filtered.map(function (a) {
     const cls = a.outcome === "ok" ? "ok" : (a.outcome === "pending" ? "warn" : "bad");
     const fullHash = a.entry_hash || "";
@@ -1094,7 +1227,7 @@ function renderAudit() {
       '<td class="wrap">' + esc(a.detail) + "</td>" +
       '<td class="mono"><span class="hash-cell" title="Click to copy full SHA-256 hash" data-act="copy-val" data-val="' + esc(fullHash) + '">' + esc(shortHash) + '</span> <span class="faint">v' + esc(a.hash_version || 1) + "</span></td>" +
       "</tr>";
-  }).join("") || '<tr><td colspan="8" class="empty">No matching audit entries.</td></tr>';
+  }).join("") || '<tr><td colspan="8" class="empty">' + emptyAud + "</td></tr>";
 }
 
 async function refreshAll() {
@@ -1156,6 +1289,8 @@ function resetTargetForm() {
   document.getElementById("t-form-title").textContent = "Register / Update Target";
   document.getElementById("btn-t-save").textContent = "Save Target";
   document.getElementById("btn-t-reset").classList.add("hidden");
+  const adv = document.getElementById("t-advanced");
+  if (adv) adv.open = state.uiMode === "full";
 }
 
 function populateTargetForm(name) {
@@ -1173,6 +1308,12 @@ function populateTargetForm(name) {
   document.getElementById("t-form-title").textContent = "Edit Target — " + t.name;
   document.getElementById("btn-t-save").textContent = "Update Target";
   document.getElementById("btn-t-reset").classList.remove("hidden");
+  const adv = document.getElementById("t-advanced");
+  if (adv) {
+    const hasAdv = !!(t.description || t.via || t.require_approval || !t.record_session ||
+      (t.allowed_roles && t.allowed_roles !== "admin") || (t.max_session_secs && t.max_session_secs !== 3600));
+    adv.open = state.uiMode === "full" || hasAdv;
+  }
   document.getElementById("target-form-card").scrollIntoView({ behavior: "smooth", block: "nearest" });
 }
 
@@ -1560,6 +1701,12 @@ document.getElementById("aud-outcome").addEventListener("change", function (ev) 
 });
 
 document.addEventListener("click", function (ev) {
+  const modeBtn = ev.target.closest("[data-mode-set]");
+  if (modeBtn) {
+    setUiMode(modeBtn.dataset.modeSet);
+    return;
+  }
+
   const themeBtn = ev.target.closest("[data-theme-set]");
   if (themeBtn) {
     setTheme(themeBtn.dataset.themeSet);
@@ -1625,9 +1772,42 @@ document.addEventListener("click", function (ev) {
   else if (act === "audit-verify") verifyAudit();
   else if (act === "audit-reanchor-open") openReanchorPanel();
   else if (act === "reanchor-close") document.getElementById("reanchor-card").classList.add("hidden");
+  else if (act === "focus-target-form") {
+    const el = document.getElementById("t-name");
+    if (el) { el.scrollIntoView({ behavior: "smooth", block: "center" }); el.focus(); }
+  } else if (act === "clear-target-search") {
+    state.targetSearch = "";
+    const el = document.getElementById("t-search");
+    if (el) el.value = "";
+    renderTargets();
+  } else if (act === "clear-sess-filter") {
+    state.sessFilter = "all";
+    state.sessSearch = "";
+    const el = document.getElementById("s-search");
+    if (el) el.value = "";
+    document.querySelectorAll("#sess-filter-seg button").forEach(function (b) {
+      b.classList.toggle("active", b.dataset.sessFilter === "all");
+    });
+    renderSessions();
+  } else if (act === "focus-conn-form") {
+    const el = document.getElementById("c-name");
+    if (el) { el.scrollIntoView({ behavior: "smooth", block: "center" }); el.focus(); }
+  } else if (act === "focus-token-form") {
+    const el = document.getElementById("tk-sub");
+    if (el) { el.scrollIntoView({ behavior: "smooth", block: "center" }); el.focus(); }
+  } else if (act === "clear-aud-filter") {
+    state.audOutcome = "all";
+    state.audSearch = "";
+    const sEl = document.getElementById("aud-search");
+    if (sEl) sEl.value = "";
+    const oEl = document.getElementById("aud-outcome");
+    if (oEl) oEl.value = "all";
+    renderAudit();
+  }
 });
 
 syncThemeButtons();
+syncUiMode(true);
 loadPublicHealth();
 if (state.token) enterApp();
 </script>
