@@ -99,6 +99,11 @@ fn cmd_server(arena: *mem.Arena, args: [][]const u8) i32 {
     ui_scheme: str = "http"
     if tls_cert.len > 0 || tls_key.len > 0 { ui_scheme = "https" }
     console.println("door admin token ready (ui={}://{}:{}/ui)", ui_scheme, bind_host, port)
+    if dev_mode && bytes.equal(admin_tok, core.DevAdminToken) {
+      console.println("  WARNING: --dev mode is for local development only (do not use in production)")
+      console.println("  Admin token: {}", core.DevAdminToken)
+      console.println("  CLI setup:   export DOOR_ADDR={}://{}:{} DOOR_TOKEN={}", ui_scheme, bind_host, port, core.DevAdminToken)
+    }
   }
 
   cfg_roles: []core.RoleSpec
