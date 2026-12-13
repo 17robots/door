@@ -46,6 +46,7 @@ struct DoorAuthSubject {
   cert_targets: []str,
   via_cert: bool,
   token_id: str,
+  token_expires_at: i64,
 }
 
 struct DoorServerState {
@@ -61,12 +62,15 @@ struct DoorServerState {
   lock: sync.Mutex,
 }
 
-door_routes: [27]http.Route<DoorServerState> = [
+door_routes: [30]http.Route<DoorServerState> = [
   http.get("/ui", d_web_ui),
   http.get("/ui/", d_web_ui),
   http.get("/ui/style.css", d_web_ui_css),
+  http.get("/ui/suite", d_web_ui_suite),
   http.get("/v1/health", d_health),
   http.get("/metrics", d_metrics),
+  http.post("/v1/ui/session", d_ui_session_create),
+  http.post("/v1/ui/logout", d_ui_session_logout),
   http.get("/v1/targets", d_targets_list),
   http.post("/v1/targets", d_targets_upsert),
   http.post("/v1/targets/delete", d_targets_delete),
@@ -135,7 +139,7 @@ fn door_authenticate(arena: *mem.Arena, req: *const http.Request, st: *DoorServe
   tok := lookup_door_token(arena, st.store, raw_tok) catch empty_t
   sync.unlock(&st.lock)
   if tok.id.len == 0 { return DoorAuthSubject{ ok: false } }
-  return DoorAuthSubject{ ok: true, subject: tok.subject, roles: tok.roles, via_cert: false, token_id: tok.id }
+  return DoorAuthSubject{ ok: true, subject: tok.subject, roles: tok.roles, via_cert: false, token_id: tok.id, token_expires_at: tok.expires_at }
 }
 
 pub fn dial_identity(arena: *mem.Arena, cert_subject: str) str {
@@ -286,6 +290,17 @@ fn d_web_ui_css(res: *http.Response, _req: *const http.Request, st: *DoorServerS
   try http.respond(res, kit.console_css(), http.ResponseOptions{ status: 200, content_type: "text/css; charset=utf-8", headers: hdrs[..] })
 }
 
+fn d_web_ui_suite(res: *http.Response, _req: *const http.Request, st: *DoorServerState) !io.IoErr {
+  if !st.enable_ui {
+    try http.respond(res, "Door Web UI disabled (pass --ui)\n", http.ResponseOptions{ status: 404, content_type: "text/plain" })
+    return
+  }
+  arena := mem.arena_alloc(0)
+  defer mem.arena_release(arena)
+  links := kit.suite_links_from_env(arena)
+  try send_json(res, 200, kit.suite_links_json(arena, &links))
+}
+
 fn d_health(res: *http.Response, _req: *const http.Request, st: *DoorServerState) !io.IoErr {
   arena := mem.arena_alloc(0)
   defer mem.arena_release(arena)
@@ -293,7 +308,9 @@ fn d_health(res: *http.Response, _req: *const http.Request, st: *DoorServerState
   if st.dial_ca_pubkey.len > 0 { has_ca = "true" }
   tls_s: str = "false"
   if st.tls_on { tls_s = "true" }
-  try send_json(res, 200, strings.format(arena, "{{\"status\":\"ok\",\"version\":{},\"tunnel_port\":{},\"connector_port\":{},\"tls\":{},\"dial_ca_configured\":{}}}", json.write_string(arena, door_version()), st.tunnel_port, st.connector_port, tls_s, has_ca))
+  links := kit.suite_links_from_env(arena)
+  suite_json := kit.suite_links_json(arena, &links)
+  try send_json(res, 200, strings.format(arena, "{{\"status\":\"ok\",\"version\":{},\"tunnel_port\":{},\"connector_port\":{},\"tls\":{},\"dial_ca_configured\":{},\"suite\":{}}}", json.write_string(arena, door_version()), st.tunnel_port, st.connector_port, tls_s, has_ca, suite_json))
 }
 
 fn d_whoami(res: *http.Response, req: *const http.Request, st: *DoorServerState) !io.IoErr {
@@ -1056,7 +1073,11 @@ fn d_audit_reanchor(res: *http.Response, req: *const http.Request, st: *DoorServ
   try send_json(res, 200, strings.format(arena, "{{\"reanchored\":true,\"previous\":{},\"last_id\":{},\"count\":{},\"head_hash\":{}}}", json.write_string(arena, r.previous), r.last_id, r.count, json.write_string(arena, r.head_hash)))
 }
 
-fn d_fallback(res: *http.Response, _req: *const http.Request, _st: *DoorServerState) !io.IoErr {
+fn d_fallback(res: *http.Response, req: *const http.Request, st: *DoorServerState) !io.IoErr {
+  if bytes.starts_with(req.path, "/app/") || bytes.equal(req.path, "/app") {
+    try d_app_proxy(res, req, st)
+    return
+  }
   try send_json(res, 404, "{\"error\":\"not found\"}")
 }
 

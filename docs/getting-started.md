@@ -23,13 +23,14 @@ deck run release
 
 ## Quick Start
 
-Start a local dev gateway (optionally pointing at **Dial** to auto-trust its Ed25519 Root CA):
+Start a local dev gateway with the embedded Web Console enabled (optionally pointing at **Dial** to auto-trust its Ed25519 Root CA):
 
 ```bash
-door server --dev --dial-addr http://127.0.0.1:8200
+door server --dev --ui
+# Optional: --dial-addr http://127.0.0.1:8200
 ```
 
-- **Control Plane & Web Console**: `http://127.0.0.1:9200/ui`
+- **Control Plane & Web Console**: `http://127.0.0.1:9200/ui` (`Simple | Full` portal mode in the sidebar; set `DIAL_UI_URL`, `DESK_UI_URL`, or `DECK_UI_URL` to enable the live 17robots Suite Switcher)
 - **Audited Tunnel Data Plane**: `127.0.0.1:9202`
 - **Connector links**: `127.0.0.1:9203` (`--connector-port 0` turns it off; see [Connectors](connectors.md))
 - **Dev Admin Token**: `door-dev-admin` (dev only: refused without `--dev`, and revoked the first time the same state DB is started without `--dev`)
@@ -43,6 +44,16 @@ export DOOR_TOKEN=door-dev-admin
 door targets add prod-db 10.20.0.21:5432 --protocol postgres --roles dba,admin
 door connect prod-db --listen-port 15432
 ```
+
+## Browser Web App Launcher (`/app/<target>/`)
+
+Register any internal web dashboard with `--protocol http` and open it directly in your browser without running `door connect`:
+
+```bash
+door targets add grafana 10.20.0.30:3000 --protocol http --roles sre,admin
+```
+
+In `http://127.0.0.1:9200/ui`, click **Open App** on `grafana`. Door exchanges your bearer token for a scoped `HttpOnly` `door_app_session` cookie (`Path=/app`, `SameSite=Lax`, `Secure` under TLS) and reverse-proxies `/app/grafana/` to the private backend (directly or through a `via` connector) while enforcing RBAC, JIT approvals, token revocation, relative `Location` redirect rewriting, and full audit logging. Non-`http` targets (`ssh`, `postgres`, `tcp`, `udp`) are refused.
 
 ## 1-Command Zero-Static-Token Access (`--via-dial`)
 

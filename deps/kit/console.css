@@ -312,6 +312,53 @@ pre code { background: none; padding: 0; }
   flex-direction: column;
   gap: 8px;
 }
+.suite-links {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  padding-bottom: 6px;
+  border-bottom: 1px solid var(--k-line);
+}
+.suite-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 5px;
+}
+.suite-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 4px 7px;
+  border-radius: 5px;
+  border: 1px solid var(--k-line);
+  background: var(--k-raised);
+  color: var(--k-fg-soft);
+  font-size: 11.5px;
+  font-weight: 600;
+  text-decoration: none;
+  white-space: nowrap;
+  overflow: hidden;
+}
+.suite-chip:hover {
+  border-color: var(--k-line-strong);
+  color: var(--k-fg);
+  text-decoration: none;
+}
+.suite-chip.current {
+  border-color: var(--k-accent-line);
+  background: var(--k-accent-soft);
+  color: var(--k-fg);
+}
+.suite-dot {
+  width: 7px;
+  height: 7px;
+  border-radius: 999px;
+  flex-shrink: 0;
+}
+.suite-dot.dial { background: #16a34a; }
+.suite-dot.door { background: #e11d48; }
+.suite-dot.desk { background: #2563eb; }
+.suite-dot.deck { background: #0d9488; }
 .theme-row {
   display: flex;
   gap: 4px;

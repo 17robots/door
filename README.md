@@ -10,16 +10,25 @@ Part of the [`17robots`](https://github.com/17robots) pure-Dyn infrastructure pl
 - [`dial`](https://github.com/17robots/dial) — Secrets Manager, Transit KMS, Internal PKI CA & Personal Password/2FA Vault (Vault + Doppler + SOPS + Vaultwarden replacement)
 - **`door`** — Zero-Trust Access Gateway for SSH, PostgreSQL, Redis, HTTP & raw TCP (Boundary / Teleport replacement)
 
+## Bare-Minimum Quickstart
+
+```bash
+door server --dev --ui
+```
+
+Open `http://127.0.0.1:9200/ui` and sign in with `door-dev-admin`. Toggle **Simple | Full** in the sidebar to switch between the everyday Targets & Live Sessions view and the full control plane (JIT approvals, outbound connectors, tokens, and audit chain).
+
 ## Features
 
 - **Declarative targets & RBAC**: SSH, PostgreSQL, Redis, HTTP, TCP and UDP targets in `door.dcf`, with role scoping, session TTLs, recording and JIT requirements. See [Targets, RBAC & Dial certs](docs/targets-and-rbac.md).
+- **Browser Web App Launcher (`/app/<target>/`)**: click **Open App** on any `http` target in `/ui` to browse private web apps directly through the gateway — backed by an `HttpOnly` `door_app_session` cookie bound to token revocation, enforcing RBAC, JIT approvals, redirect rewriting, audit logging, and strict `protocol == "http"` isolation.
 - **Two kinds of identity**: revocable role-scoped `drt1` tokens, and short-lived Ed25519 access certificates from [`dial`](https://github.com/17robots/dial) (`door connect --via-dial` mints one per connection).
 - **Just-in-time break-glass**: `require_approval` targets need a reviewer's `door requests approve`; only the requester can collect the single-use grant. See [JIT, recordings & kill-switch](docs/jit-and-auditing.md).
 - **Audited tunnels**: single-use session grants, byte metering, transcript recording, deadlines enforced on live tunnels, and a live kill switch (`door sessions kill`).
 - **Tamper-evident audit chain**: SHA-256 hash-chained rows, verified by `door audit --verify` against a stored head checkpoint (optionally mirrored to a file).
 - **Outbound connectors, zero inbound ports**: `door connector run` dials *out* from a private network; `via` targets are reached only through it, with per-connector allowlists, failover and revocation. A connector can also carry its own host's client sessions over that link. See [Connectors](docs/connectors.md).
 - **TLS everywhere**: `--tls-cert` / `--tls-key` serve the API, tunnel and connector ports over TLS; clients verify against system roots, `--ca` or a `--pin`.
-- **Embedded Web Console** at `/ui`: targets, live sessions and kill switch, transcripts, the JIT approval queue, connectors, tokens and audit verification.
+- **Embedded Web Console** at `/ui`: `Simple | Full` portal mode, live **17robots Suite Switcher** (`DIAL_UI_URL` / `DESK_UI_URL` / `DECK_UI_URL`), targets, Browser Web App Launcher, live sessions and kill switch, transcripts, the JIT approval queue, connectors, tokens and audit verification.
 
 ## Install
 

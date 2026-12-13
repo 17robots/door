@@ -113,6 +113,7 @@
     </div>
 
     <div class="sidebar-foot">
+      <div id="suite-links" class="suite-links hidden"></div>
       <div class="theme-row" role="group" aria-label="View mode">
         <button type="button" data-mode-set="simple" title="Everyday view: Targets and Live Sessions">Simple</button>
         <button type="button" data-mode-set="full" title="Full control plane: all tabs and advanced options">Full</button>
@@ -618,7 +619,7 @@ const TAB_TITLES = {
 };
 
 const TAB_SUBTITLES = {
-  targets: "Private servers and databases you can tunnel to without opening public ports.",
+  targets: "Private servers, databases, and web apps you can tunnel to or open in your browser.",
   requests: "Time-limited break-glass access requests waiting for an admin's approval.",
   connectors: "Outbound agents inside private networks that dial into this gateway.",
   sessions: "Active and recent encrypted tunnels, live kill switches, and session recordings.",
@@ -821,6 +822,7 @@ async function loadPublicHealth() {
     if (h.tls) parts.push("TLS");
     if (h.dial_ca_configured) parts.push("Dial CA");
     document.getElementById("login-health").textContent = "Online · " + parts.join(" · ");
+    renderSuiteLinks();
   } catch (_) {
     document.getElementById("login-health").textContent = "Gateway unreachable";
   }
@@ -847,12 +849,49 @@ async function doLogin(ev) {
 }
 
 function logout() {
+  if (state.token) {
+    apiRaw("POST", "/v1/ui/logout", {}).catch(function () {});
+  } else {
+    fetch("/v1/ui/logout", { method: "POST" }).catch(function () {});
+  }
   sessionStorage.removeItem("door_token");
   state.token = "";
   state.whoami = null;
   document.getElementById("view-app").classList.add("hidden");
   document.getElementById("view-login").classList.remove("hidden");
   loadPublicHealth();
+}
+
+function isSafeSuiteUrl(u) {
+  if (typeof u !== "string") return false;
+  const s = u.trim();
+  return s.length > 0 && s.length <= 512 && (s.startsWith("http://") || s.startsWith("https://"));
+}
+
+function renderSuiteLinks() {
+  const el = document.getElementById("suite-links");
+  if (!el) return;
+  const suite = (state.health && state.health.suite && typeof state.health.suite === "object")
+    ? state.health.suite
+    : null;
+  const siblings = ["dial", "desk", "deck"].filter(function (k) {
+    return suite && isSafeSuiteUrl(suite[k]);
+  });
+  if (siblings.length === 0) {
+    el.innerHTML = "";
+    el.classList.add("hidden");
+    return;
+  }
+  const chips = ["dial", "door", "desk", "deck"].map(function (name) {
+    if (name === "door") {
+      return '<span class="suite-chip current"><span class="suite-dot door"></span>door</span>';
+    }
+    const u = suite && isSafeSuiteUrl(suite[name]) ? suite[name].trim() : "";
+    if (!u) return "";
+    return '<a class="suite-chip" href="' + esc(u) + '" rel="noopener noreferrer"><span class="suite-dot ' + name + '"></span>' + name + "</a>";
+  }).filter(Boolean).join("");
+  el.innerHTML = '<div class="nav-label">17robots suite</div><div class="suite-grid">' + chips + "</div>";
+  el.classList.remove("hidden");
 }
 
 function enterApp() {
@@ -922,6 +961,7 @@ function renderChrome() {
     tokCntEl.textContent = "—";
   }
 
+  renderSuiteLinks();
   syncUiMode(false);
 }
 
@@ -974,6 +1014,7 @@ function renderTargets() {
       "<td>" + policyHtml + "</td>" +
       '<td><button type="button" class="cmd-pill" title="Click to copy command" data-act="copy-val" data-val="' + esc(cmd) + '">' + esc(cmd) + "</button></td>" +
       '<td><div class="row">' +
+        (t.protocol === "http" ? '<button type="button" class="btn sm success" data-act="target-open-app" data-name="' + esc(t.name) + '">Open App</button>' : "") +
         '<button type="button" class="btn sm primary" data-act="target-authz" data-name="' + esc(t.name) + '">Authorize</button>' +
         (admin ? '<button type="button" class="btn sm" data-act="target-edit" data-name="' + esc(t.name) + '">Edit</button>' : "") +
         (admin ? '<button type="button" class="btn sm danger" data-act="target-del" data-name="' + esc(t.name) + '">Delete</button>' : "") +
@@ -1369,6 +1410,20 @@ function openAuthzPanel(name) {
   document.getElementById("authz-reason").focus();
 }
 
+async function openAppTarget(name) {
+  if (!name) return;
+  try {
+    await api("POST", "/v1/ui/session", {});
+    const url = "/app/" + encodeURIComponent(name) + "/";
+    const win = window.open(url, "_blank", "noopener");
+    if (!win) {
+      toast("Popup blocked — open " + url + " directly");
+    }
+  } catch (e) {
+    toast("Open App failed: " + e.message);
+  }
+}
+
 async function submitAuthorize(ev) {
   ev.preventDefault();
   const target = document.getElementById("authz-target").value.trim();
@@ -1754,6 +1809,7 @@ document.addEventListener("click", function (ev) {
   else if (act === "target-reset") resetTargetForm();
   else if (act === "target-edit") populateTargetForm(actEl.dataset.name);
   else if (act === "target-del") deleteTarget(actEl.dataset.name);
+  else if (act === "target-open-app") openAppTarget(actEl.dataset.name);
   else if (act === "target-authz") openAuthzPanel(actEl.dataset.name);
   else if (act === "authz-close") document.getElementById("authz-card").classList.add("hidden");
   else if (act === "req-inspect") inspectRequest(actEl.dataset.id);

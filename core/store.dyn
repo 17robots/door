@@ -218,6 +218,7 @@ pub fn migrate_door_schema(store: *const DoorStore) !io.IoErr {
   try ensure_column(store, "connectors", "roles", "TEXT NOT NULL DEFAULT ''")
   try ensure_column(store, "connectors", "max_client_sessions", "INTEGER NOT NULL DEFAULT 16")
   try exec_sql(store, "CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT NOT NULL)")
+  try exec_sql(store, "CREATE TABLE IF NOT EXISTS ui_sessions (session_hash TEXT PRIMARY KEY, token_id TEXT NOT NULL, subject TEXT NOT NULL, roles TEXT NOT NULL, via_cert INTEGER NOT NULL DEFAULT 0, cert_targets TEXT NOT NULL DEFAULT '', expires_at INTEGER NOT NULL, created_at INTEGER NOT NULL)")
   // Dial-cert callers are identified as `dial:<subject>` so they can never collide with a
   // token subject. Requests made by a cert (and their JIT sessions) before that are renamed;
   // other rows cannot be told apart and keep the bare subject. Audit rows are never rewritten.
@@ -621,7 +622,11 @@ pub fn revoke_door_token(store: *const DoorStore, id: str) bool!io.IoErr {
   defer sq.finalize(&prep.statement)
   try sq.bind_text(&prep.statement, 1, id)
   _ = try sq.step(&prep.statement)
-  return sq.changes(store.db) > 0
+  changed := sq.changes(store.db) > 0
+  if changed {
+    delete_ui_sessions_for_token(store, id) catch {}
+  }
+  return changed
 }
 
 // Revokes the well-known `--dev` admin token if it is still active. Returns how many
@@ -1154,4 +1159,133 @@ pub fn reanchor_door_audit(arena: *mem.Arena, store: *const DoorStore, confirm_h
     return AuditReanchorResult{ ok: false, error: "re-anchored, but failed to record the re-anchor in the audit log" }
   }
   return AuditReanchorResult{ ok: true, previous: previous, last_id: head.last_id, count: head.count, head_hash: head.head_hash }
+}
+
+// --- Browser Web App Proxy Sessions (`door_app_session` cookies) & JIT checks ---
+
+pub struct UiSessionRecord {
+  session_hash: str,
+  token_id: str,
+  subject: str,
+  roles: str,
+  via_cert: bool,
+  cert_targets: str,
+  expires_at: i64,
+  created_at: i64,
+}
+
+fn prune_expired_ui_sessions(store: *const DoorStore, now: i64) !io.IoErr {
+  prune := try sq.prepare(store.db, "DELETE FROM ui_sessions WHERE expires_at <= ?")
+  defer sq.finalize(&prune.statement)
+  try sq.bind_i64(&prune.statement, 1, now)
+  _ = try sq.step(&prune.statement)
+}
+
+// Stores the SHA-256 hash of a browser app-proxy cookie and prunes expired rows.
+pub fn create_ui_session(
+  arena: *mem.Arena,
+  store: *const DoorStore,
+  raw_cookie: str,
+  token_id: str,
+  subject: str,
+  roles: str,
+  via_cert: bool,
+  cert_targets: str,
+  ttl_secs: i64,
+) i64!io.IoErr {
+  if raw_cookie.len == 0 || ttl_secs <= 0 || ttl_secs > MaxSessionSecs { fail .InvalidInput }
+  now := now_unix_secs()
+  exp := now + ttl_secs
+  prune_expired_ui_sessions(store, now) catch {}
+  vc: i64 = 0
+  if via_cert { vc = 1 }
+  prep := try sq.prepare(store.db, "INSERT INTO ui_sessions (session_hash, token_id, subject, roles, via_cert, cert_targets, expires_at, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)")
+  defer sq.finalize(&prep.statement)
+  try sq.bind_text(&prep.statement, 1, sha256_hex(arena, raw_cookie))
+  try sq.bind_text(&prep.statement, 2, token_id)
+  try sq.bind_text(&prep.statement, 3, subject)
+  try sq.bind_text(&prep.statement, 4, roles)
+  try sq.bind_i64(&prep.statement, 5, vc)
+  try sq.bind_text(&prep.statement, 6, cert_targets)
+  try sq.bind_i64(&prep.statement, 7, exp)
+  try sq.bind_i64(&prep.statement, 8, now)
+  _ = try sq.step(&prep.statement)
+  return exp
+}
+
+// Looks up an unexpired browser app-proxy session by its raw cookie value.
+pub fn lookup_ui_session(arena: *mem.Arena, store: *const DoorStore, raw_cookie: str) UiSessionRecord!io.IoErr {
+  if raw_cookie.len == 0 { fail .PermissionDenied }
+  q := try sq.prepare(store.db, "SELECT session_hash, token_id, subject, roles, via_cert, cert_targets, expires_at, created_at FROM ui_sessions WHERE session_hash = ?")
+  defer sq.finalize(&q.statement)
+  try sq.bind_text(&q.statement, 1, sha256_hex(arena, raw_cookie))
+  if !(try sq.next(&q.statement)) { fail .PermissionDenied }
+  rec := UiSessionRecord{
+    session_hash: sq.text(arena, &q.statement, 0),
+    token_id: sq.text(arena, &q.statement, 1),
+    subject: sq.text(arena, &q.statement, 2),
+    roles: sq.text(arena, &q.statement, 3),
+    via_cert: sq.integer(&q.statement, 4) != 0,
+    cert_targets: sq.text(arena, &q.statement, 5),
+    expires_at: sq.integer(&q.statement, 6),
+    created_at: sq.integer(&q.statement, 7),
+  }
+  if rec.expires_at <= now_unix_secs() {
+    delete_ui_session(arena, store, raw_cookie) catch {}
+    fail .PermissionDenied
+  }
+  return rec
+}
+
+pub fn delete_ui_session(arena: *mem.Arena, store: *const DoorStore, raw_cookie: str) !io.IoErr {
+  if raw_cookie.len == 0 { return }
+  prep := try sq.prepare(store.db, "DELETE FROM ui_sessions WHERE session_hash = ?")
+  defer sq.finalize(&prep.statement)
+  try sq.bind_text(&prep.statement, 1, sha256_hex(arena, raw_cookie))
+  _ = try sq.step(&prep.statement)
+}
+
+pub fn delete_ui_sessions_for_token(store: *const DoorStore, token_id: str) !io.IoErr {
+  if token_id.len == 0 { return }
+  prep := try sq.prepare(store.db, "DELETE FROM ui_sessions WHERE token_id = ?")
+  defer sq.finalize(&prep.statement)
+  try sq.bind_text(&prep.statement, 1, token_id)
+  _ = try sq.step(&prep.statement)
+}
+
+pub fn delete_ui_sessions_for_subject(store: *const DoorStore, subject: str) !io.IoErr {
+  if subject.len == 0 { return }
+  prep := try sq.prepare(store.db, "DELETE FROM ui_sessions WHERE subject = ?")
+  defer sq.finalize(&prep.statement)
+  try sq.bind_text(&prep.statement, 1, subject)
+  _ = try sq.step(&prep.statement)
+}
+
+// Whether `subject` (with the matching credential) holds an approved, unexpired,
+// non-terminated JIT session for `target_name`.
+pub fn has_active_jit_approval(
+  store: *const DoorStore,
+  subject: str,
+  target_name: str,
+  via_cert: bool,
+  token_id: str,
+  now: i64,
+) bool!io.IoErr {
+  if via_cert {
+    q := try sq.prepare(store.db, "SELECT COUNT(*) FROM access_requests ar JOIN sessions s ON s.id = ar.session_id WHERE ar.subject = ? AND ar.target_name = ? AND ar.status = 'approved' AND ar.via_cert = 1 AND s.status IN ('authorized', 'active') AND s.expires_at > ?")
+    defer sq.finalize(&q.statement)
+    try sq.bind_text(&q.statement, 1, subject)
+    try sq.bind_text(&q.statement, 2, target_name)
+    try sq.bind_i64(&q.statement, 3, now)
+    if !(try sq.next(&q.statement)) { return false }
+    return sq.integer(&q.statement, 0) > 0
+  }
+  q := try sq.prepare(store.db, "SELECT COUNT(*) FROM access_requests ar JOIN sessions s ON s.id = ar.session_id WHERE ar.subject = ? AND ar.target_name = ? AND ar.status = 'approved' AND ar.via_cert = 0 AND ar.requester_token_id = ? AND s.status IN ('authorized', 'active') AND s.expires_at > ?")
+  defer sq.finalize(&q.statement)
+  try sq.bind_text(&q.statement, 1, subject)
+  try sq.bind_text(&q.statement, 2, target_name)
+  try sq.bind_text(&q.statement, 3, token_id)
+  try sq.bind_i64(&q.statement, 4, now)
+  if !(try sq.next(&q.statement)) { return false }
+  return sq.integer(&q.statement, 0) > 0
 }

@@ -17,6 +17,7 @@
 | `DOOR_CONNECTOR_GATEWAY` | *(none)* | `door connector run --gateway` default (`host:port` of the connector port) |
 | `DOOR_CONNECTOR_ALLOW` | *(empty: refuse all)* | `door connector run --allow` default |
 | `DOOR_CONNECTOR_CLIENT_TUNNELS` | *(none)* | `door connector run --client-tunnels` default |
+| `DIAL_UI_URL`, `DOOR_UI_URL`, `DESK_UI_URL`, `DECK_UI_URL` | *(none)* | Optional `http(s)://` portal URLs exposed in `/v1/health` (`suite`) and `/ui/suite` for the live 17robots Suite Switcher in `/ui` |
 
 ## Commands
 
@@ -54,8 +55,10 @@ Every client command takes `--ca FILE` and `--pin sha256:HEX` (or `DOOR_CA` / `D
 
 | Method | Path | Purpose |
 | :--- | :--- | :--- |
-| `GET` | `/ui` | Embedded Zero-Trust Web Console |
-| `GET` | `/v1/health`, `/metrics` | Gateway health (including `connector_port` and `tls`) & Prometheus metrics |
+| `GET` | `/ui`, `/ui/suite` | Embedded Zero-Trust Web Console (`Simple \| Full` mode) & configured 17robots Suite Switcher links |
+| `POST` | `/v1/ui/session`, `/v1/ui/logout` | Mint or clear the `HttpOnly` `door_app_session` cookie (`Path=/app`) bound to the caller's bearer token for browser app access |
+| `*` | `/app/:target`, `/app/:target/*` | Browser Web App Launcher HTTP/1.1 reverse proxy for `protocol == "http"` targets (enforces cookie/bearer auth, RBAC, JIT approval, redirect rewriting & audit logging) |
+| `GET` | `/v1/health`, `/metrics` | Gateway health (including `connector_port`, `tls`, and `suite`) & Prometheus metrics |
 | `GET/POST` | `/v1/targets`, `/v1/targets/delete` | Manage zero-trust targets |
 | `POST` | `/v1/sessions/authorize` | Authorize single-use tunnel grant (or HTTP 202 JIT request) |
 | `GET/POST` | `/v1/sessions`, `/v1/sessions/:id/terminate`, `/v1/sessions/:id/recording` | Inspect sessions, live kill-switch, & transcripts |

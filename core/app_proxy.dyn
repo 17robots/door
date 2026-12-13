@@ -1,0 +1,583 @@
+// Browser Web App Launcher & Identity-Aware HTTP/1.1 Reverse Proxy (`/app/:target[/*]`).
+//
+// Lets authenticated browser users click "Open App" in `door /ui` on any `protocol = "http"`
+// target and browse private web apps directly through the gateway:
+//   - `POST /v1/ui/session` exchanges a valid bearer token (or Dial cert) for an HttpOnly,
+//     SameSite=Lax, Path=/app cookie (`door_app_session`; Secure when TLS is enabled).
+//   - `POST /v1/ui/logout` clears the browser cookie and invalidates the server-side sessions.
+//   - `/app/<target>[/<path>]` enforces authentication (re-checking token revocation on every
+//     request), `protocol == "http"` (zero SSRF to ssh/postgres/tcp/udp targets), RBAC
+//     (`allowed_roles`), and JIT break-glass approval (`require_approval`), then proxies the
+//     HTTP/1.1 request directly or through a `via` connector, stripping hop-by-hop headers and
+//     `door_app_session`, rewriting relative `Location` redirects, and recording an audit row.
+
+use "core/bytes"
+use "core/io"
+use "heap/container/array"
+use json "heap/encoding/json"
+use "heap/mem"
+use "heap/strings"
+use "std/net"
+use "std/net/http"
+use "std/net/socket"
+use "std/sync"
+use "std/time"
+
+pub const AppSessionCookieName: str = "door_app_session"
+pub const AppSessionTtlSecs: i64 = 43200
+const AppProxyTimeoutNs: i64 = 30 * time.Second
+
+pub struct AppProxyPath {
+  ok: bool,
+  target: str,
+  upstream_path: str,
+}
+
+// Parses `/app/<target>` or `/app/<target>/<rest>` into target name and upstream path.
+pub fn parse_app_proxy_path(path: str) AppProxyPath {
+  if !bytes.starts_with(path, "/app/") { return AppProxyPath{} }
+  rest := path[5..]
+  if rest.len == 0 { return AppProxyPath{} }
+  slash := find_byte(rest, '/')
+  target: str = ""
+  up_path: str = "/"
+  if slash >= rest.len {
+    target = rest
+  } else {
+    target = rest[..slash]
+    up_path = rest[slash..]
+  }
+  if target.len == 0 || bytes.equal(target, ".") || bytes.equal(target, "..") {
+    return AppProxyPath{}
+  }
+  for c in target {
+    if c <= 0x20 || c >= 0x7f || c == '\\' || c == '?' || c == '#' { return AppProxyPath{} }
+  }
+  return AppProxyPath{ ok: true, target: target, upstream_path: up_path }
+}
+
+// Normalizes an HTTP target address (`host:port` or `http://host:port[/...]`) to `host:port`.
+// Refuses `https://` and addresses without a valid port.
+pub fn normalize_http_upstream_addr(raw: str) str {
+  s := trim_ascii(raw)
+  if s.len == 0 { return "" }
+  if bytes.starts_with(s, "https://") || bytes.starts_with(s, "HTTPS://") { return "" }
+  if bytes.starts_with(s, "http://") || bytes.starts_with(s, "HTTP://") {
+    s = s[7..]
+  }
+  slash := find_byte(s, '/')
+  if slash < s.len { s = s[..slash] }
+  if s.len == 0 { return "" }
+  hp := parse_host_port(s)
+  if hp.host.len == 0 || hp.port == 0 { return "" }
+  return s
+}
+
+// Removes a named cookie (such as `door_app_session`) from a `Cookie` header value while
+// preserving all other cookies belonging to the upstream web app.
+pub fn strip_cookie_from_header(arena: *mem.Arena, raw_cookie_hdr: str, drop_name: str) str {
+  b := strings.Builder{ arena: arena }
+  rest := raw_cookie_hdr
+  first := true
+  for rest.len > 0 {
+    semi := find_byte(rest, ';')
+    part := trim_ascii(rest[..semi])
+    if semi < rest.len {
+      rest = rest[semi + 1..]
+    } else {
+      rest = rest[rest.len..]
+    }
+    if part.len == 0 { continue }
+    eq := find_byte(part, '=')
+    if eq < part.len && bytes.equal(trim_ascii(part[..eq]), drop_name) {
+      continue
+    }
+    if !first { strings.push(&b, "; ") }
+    first = false
+    strings.push(&b, part)
+  }
+  return strings.bytes(&b)
+}
+
+// Rewrites root-relative (`Location: /...`, excluding protocol-relative `//...`) and
+// same-upstream (`Location: http://<upstream_host>/...`) redirects so browsers stay under
+// `/app/<target>/...`.
+pub fn rewrite_proxy_location(arena: *mem.Arena, location: str, target_name: str, upstream_host: str) str {
+  loc := trim_ascii(location)
+  if loc.len == 0 { return loc }
+  prefix := strings.format(arena, "/app/{}", target_name)
+  prefix_slash := strings.format(arena, "/app/{}/", target_name)
+  if bytes.equal(loc, prefix) || bytes.starts_with(loc, prefix_slash) {
+    return loc
+  }
+  if loc[0] == '/' {
+    // Do not rewrite protocol-relative URLs like `//example.com/...`.
+    if loc.len >= 2 && loc[1] == '/' { return loc }
+    return strings.format(arena, "{}{}", prefix, loc)
+  }
+  if upstream_host.len > 0 {
+    http_up := strings.format(arena, "http://{}", upstream_host)
+    if bytes.equal(loc, http_up) {
+      return prefix_slash
+    }
+    http_up_slash := strings.format(arena, "http://{}/", upstream_host)
+    if bytes.starts_with(loc, http_up_slash) {
+      return strings.format(arena, "{}{}", prefix, loc[http_up.len..])
+    }
+  }
+  return loc
+}
+
+fn is_hop_by_hop_header(name: []const u8) bool {
+  return bytes.equal_ascii_fold(name, "Connection") ||
+    bytes.equal_ascii_fold(name, "Keep-Alive") ||
+    bytes.equal_ascii_fold(name, "Proxy-Authenticate") ||
+    bytes.equal_ascii_fold(name, "Proxy-Authorization") ||
+    bytes.equal_ascii_fold(name, "TE") ||
+    bytes.equal_ascii_fold(name, "Trailers") ||
+    bytes.equal_ascii_fold(name, "Transfer-Encoding") ||
+    bytes.equal_ascii_fold(name, "Upgrade")
+}
+
+fn header_in_conn_tokens(name: []const u8, conn_tokens: []const str) bool {
+  for tok in conn_tokens {
+    if tok.len > 0 && bytes.equal_ascii_fold(name, tok) { return true }
+  }
+  return false
+}
+
+fn proxy_header_token_ok(name: []const u8) bool {
+  if name.len == 0 { return false }
+  for c in name {
+    ok := (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') ||
+      c == '!' || c == '#' || c == '$' || c == '%' || c == '&' || c == '\'' || c == '*' ||
+      c == '+' || c == '-' || c == '.' || c == '^' || c == '_' || c == '`' || c == '|' || c == '~'
+    if !ok { return false }
+  }
+  return true
+}
+
+fn proxy_header_value_ok(value: []const u8) bool {
+  for c in value {
+    if c == '\r' || c == '\n' || c == 0 { return false }
+  }
+  return true
+}
+
+fn collect_connection_tokens(arena: *mem.Arena, head: []const u8) []str {
+  tokens := array.make_in<str>(arena)
+  at := find_crlf(head, 0) + 2
+  for at + 1 < head.len {
+    end := find_crlf(head, at)
+    if end == at { break }
+    line := head[at..end]
+    at = end + 2
+    colon := find_byte(line, ':')
+    if colon >= line.len { continue }
+    name := trim_ascii(line[..colon])
+    if !bytes.equal_ascii_fold(name, "Connection") { continue }
+    val := trim_ascii(line[colon + 1..])
+    for part in strings.split(arena, val, ",") {
+      t := trim_ascii(part)
+      if t.len > 0 { array.push(&tokens, t) }
+    }
+  }
+  return tokens.items
+}
+
+fn find_crlf(buf: []const u8, from: usize) usize {
+  i := from
+  for i + 1 < buf.len {
+    if buf[i] == '\r' && buf[i + 1] == '\n' { return i }
+    i += 1
+  }
+  return buf.len
+}
+
+// Authenticates an `/app/...` request via Bearer/Cert headers first, then via `door_app_session`
+// cookie. For token-backed cookies, re-verifies the token in SQLite on every request so revoking
+// the token immediately ends browser proxy access.
+fn door_authenticate_app_proxy(arena: *mem.Arena, req: *const http.Request, st: *DoorServerState) DoorAuthSubject {
+  sub := door_authenticate(arena, req, st)
+  if sub.ok { return sub }
+  cookie_val := http.cookie(req, AppSessionCookieName) catch ""
+  if cookie_val.len == 0 { return DoorAuthSubject{ ok: false } }
+  sync.lock(&st.lock)
+  empty_u := UiSessionRecord{}
+  sess := lookup_ui_session(arena, st.store, cookie_val) catch empty_u
+  if sess.session_hash.len == 0 {
+    sync.unlock(&st.lock)
+    return DoorAuthSubject{ ok: false }
+  }
+  if !sess.via_cert {
+    empty_t := DoorTokenRecord{}
+    tok := get_usable_door_token(arena, st.store, sess.token_id) catch empty_t
+    if tok.id.len == 0 || !bytes.equal(tok.subject, sess.subject) {
+      delete_ui_session(arena, st.store, cookie_val) catch {}
+      sync.unlock(&st.lock)
+      return DoorAuthSubject{ ok: false }
+    }
+    sync.unlock(&st.lock)
+    return DoorAuthSubject{
+      ok: true,
+      subject: tok.subject,
+      roles: tok.roles,
+      via_cert: false,
+      token_id: tok.id,
+      token_expires_at: tok.expires_at,
+    }
+  }
+  sync.unlock(&st.lock)
+  return DoorAuthSubject{
+    ok: true,
+    subject: sess.subject,
+    roles: roles_for_subject(arena, st.roles, cert_subject_of(sess.subject)),
+    cert_targets: strings.split(arena, sess.cert_targets, ","),
+    via_cert: true,
+  }
+}
+
+// POST /v1/ui/session — exchanges a valid bearer token / cert for a `door_app_session` cookie.
+fn d_ui_session_create(res: *http.Response, req: *const http.Request, st: *DoorServerState) !io.IoErr {
+  arena := mem.arena_alloc(0)
+  defer mem.arena_release(arena)
+  sub := door_authenticate(arena, req, st)
+  if !sub.ok {
+    try send_json(res, 401, json_err(arena, "unauthorized"))
+    return
+  }
+  ttl := AppSessionTtlSecs
+  if !sub.via_cert && sub.token_expires_at > 0 {
+    rem := sub.token_expires_at - now_unix_secs()
+    if rem <= 0 {
+      try send_json(res, 401, json_err(arena, "token expired"))
+      return
+    }
+    if rem < ttl { ttl = rem }
+  }
+  raw_cookie := strings.format(arena, "das_{}", random_hex(arena, 24))
+  sync.lock(&st.lock)
+  exp := create_ui_session(
+    arena,
+    st.store,
+    raw_cookie,
+    sub.token_id,
+    sub.subject,
+    sub.roles,
+    sub.via_cert,
+    join_csv(arena, sub.cert_targets),
+    ttl,
+  ) catch 0
+  if exp > 0 {
+    _ = record_door_audit(st.store, sub.subject, "ui_session_create", "app_proxy", "ok", strings.format(arena, "ttl={}", ttl)) catch {}
+  }
+  sync.unlock(&st.lock)
+  if exp == 0 {
+    try send_json(res, 500, json_err(arena, "failed to create browser app session"))
+    return
+  }
+  hdrs: [1]http.Header = [http.Header{ name: "Cache-Control", value: "no-store" }]
+  cookies: [1]http.Cookie = [http.Cookie{
+    name: AppSessionCookieName,
+    value: raw_cookie,
+    path: "/app",
+    max_age: ttl,
+    secure: st.tls_on,
+    http_only: true,
+    same_site: .Lax,
+  }]
+  body := strings.format(arena, "{{\"ok\":true,\"expires_at\":{}}}", exp)
+  try http.respond(res, body, http.ResponseOptions{
+    status: 200,
+    content_type: "application/json",
+    headers: hdrs[..],
+    cookies: cookies[..],
+  })
+}
+
+// POST /v1/ui/logout — clears the `door_app_session` cookie and invalidates server-side sessions.
+fn d_ui_session_logout(res: *http.Response, req: *const http.Request, st: *DoorServerState) !io.IoErr {
+  arena := mem.arena_alloc(0)
+  defer mem.arena_release(arena)
+  cookie_val := http.cookie(req, AppSessionCookieName) catch ""
+  sub := door_authenticate(arena, req, st)
+  sync.lock(&st.lock)
+  if cookie_val.len > 0 {
+    delete_ui_session(arena, st.store, cookie_val) catch {}
+  }
+  if sub.ok {
+    if !sub.via_cert && sub.token_id.len > 0 {
+      delete_ui_sessions_for_token(st.store, sub.token_id) catch {}
+    } else {
+      delete_ui_sessions_for_subject(st.store, sub.subject) catch {}
+    }
+    _ = record_door_audit(st.store, sub.subject, "ui_session_logout", "app_proxy", "ok", "cleared") catch {}
+  }
+  sync.unlock(&st.lock)
+  hdrs: [1]http.Header = [http.Header{ name: "Cache-Control", value: "no-store" }]
+  cookies: [1]http.Cookie = [http.Cookie{
+    name: AppSessionCookieName,
+    value: "",
+    path: "/app",
+    max_age: -1,
+    secure: st.tls_on,
+    http_only: true,
+    same_site: .Lax,
+  }]
+  try http.respond(res, "{\"ok\":true}", http.ResponseOptions{
+    status: 200,
+    content_type: "application/json",
+    headers: hdrs[..],
+    cookies: cookies[..],
+  })
+}
+
+// DoorStream io.Reader / io.Writer adapters for proxying over a connector stream.
+fn door_stream_reader_read(data: rawptr, dst: []u8) usize!io.IoErr {
+  s := #cast(*DoorStream, data)
+  r := try stream_read_timeout(s, dst, AppProxyTimeoutNs)
+  if r.timed_out { fail .WouldBlock }
+  return r.count
+}
+
+fn door_stream_writer_write(data: rawptr, src: []const u8) usize!io.IoErr {
+  s := #cast(*DoorStream, data)
+  try stream_write_all(s, src)
+  return src.len
+}
+
+fn proxy_http_exchange(arena: *mem.Arena, input: io.Reader, output: io.Writer, req: http.ClientRequest, out: *http.ClientResponse) bool {
+  r := http.client_do_with(arena, input, output, req) catch { return false }
+  out.* = r
+  return true
+}
+
+// Reverse-proxies `/app/<target>[/<rest>]` to a registered `protocol == "http"` target.
+fn d_app_proxy(res: *http.Response, req: *const http.Request, st: *DoorServerState) !io.IoErr {
+  arena := mem.arena_alloc(0)
+  defer mem.arena_release(arena)
+
+  parsed := parse_app_proxy_path(req.path)
+  if !parsed.ok {
+    try send_json(res, 404, json_err(arena, "not found"))
+    return
+  }
+
+  sub := door_authenticate_app_proxy(arena, req, st)
+  if !sub.ok {
+    if bytes.equal(req.method, "GET") && st.enable_ui {
+      hdrs: [2]http.Header = [
+        http.Header{ name: "Location", value: "/ui" },
+        http.Header{ name: "Cache-Control", value: "no-store" },
+      ]
+      try http.respond(res, "", http.ResponseOptions{ status: http.StatusFound, headers: hdrs[..] })
+      return
+    }
+    try send_json(res, 401, json_err(arena, "unauthorized"))
+    return
+  }
+
+  sync.lock(&st.lock)
+  empty_t := TargetRecord{}
+  tgt := get_target(arena, st.store, parsed.target) catch empty_t
+  if tgt.name.len == 0 {
+    sync.unlock(&st.lock)
+    try send_json(res, 404, json_err(arena, strings.format(arena, "target '{}' not found", parsed.target)))
+    return
+  }
+
+  // Zero SSRF: only targets explicitly registered with `protocol == "http"` may be proxied.
+  if !bytes.equal(tgt.protocol, "http") {
+    _ = record_door_audit(st.store, sub.subject, "app_proxy", tgt.name, "denied", strings.format(arena, "non-http protocol '{}'", tgt.protocol)) catch {}
+    sync.unlock(&st.lock)
+    try send_json(res, 400, json_err(arena, strings.format(arena, "target '{}' uses protocol '{}', not http; browser app proxy only allows http targets", tgt.name, tgt.protocol)))
+    return
+  }
+
+  // Enforce RBAC and Dial-cert target scope.
+  if !access_allowed(sub.roles, sub.via_cert, sub.cert_targets, &tgt) {
+    _ = record_door_audit(st.store, sub.subject, "app_proxy", tgt.name, "denied", "RBAC/cert target scope denied") catch {}
+    sync.unlock(&st.lock)
+    try send_json(res, 403, json_err(arena, strings.format(arena, "access denied to target '{}'", tgt.name)))
+    return
+  }
+
+  // Enforce JIT break-glass approval gate.
+  if tgt.require_approval && !subject_is_admin(&sub) {
+    approved := has_active_jit_approval(st.store, sub.subject, tgt.name, sub.via_cert, sub.token_id, now_unix_secs()) catch false
+    if !approved {
+      _ = record_door_audit(st.store, sub.subject, "app_proxy", tgt.name, "denied", "JIT approval required") catch {}
+      sync.unlock(&st.lock)
+      try send_json(res, 403, json_err(arena, "JIT approval required; approve via door /ui or door connect"))
+      return
+    }
+  }
+  sync.unlock(&st.lock)
+
+  upstream_addr := normalize_http_upstream_addr(tgt.address)
+  if upstream_addr.len == 0 {
+    sync.lock(&st.lock)
+    _ = record_door_audit(st.store, sub.subject, "app_proxy", tgt.name, "failed", "invalid http upstream address") catch {}
+    sync.unlock(&st.lock)
+    try send_json(res, 502, json_err(arena, strings.format(arena, "target '{}' has an invalid http address", tgt.name)))
+    return
+  }
+
+  upstream_target := parsed.upstream_path
+  if req.query.len > 0 {
+    upstream_target = strings.format(arena, "{}?{}", parsed.upstream_path, req.query)
+  }
+
+  // Build safe forwarded request headers.
+  req_head := req.raw[..req.header_length]
+  req_conn_tokens := collect_connection_tokens(arena, req_head)
+  fwd_hdrs := array.make_borrowing<http.Header>(arena)
+
+  at := find_crlf(req_head, 0) + 2
+  for at + 1 < req_head.len {
+    end := find_crlf(req_head, at)
+    if end == at { break }
+    line := req_head[at..end]
+    at = end + 2
+    colon := find_byte(line, ':')
+    if colon >= line.len { continue }
+    name := trim_ascii(line[..colon])
+    val := trim_ascii(line[colon + 1..])
+    if !proxy_header_token_ok(name) || !proxy_header_value_ok(val) { continue }
+    if is_hop_by_hop_header(name) || header_in_conn_tokens(name, req_conn_tokens) { continue }
+    if bytes.equal_ascii_fold(name, "Host") ||
+      bytes.equal_ascii_fold(name, "Content-Length") ||
+      bytes.equal_ascii_fold(name, "Authorization") ||
+      bytes.equal_ascii_fold(name, "X-Door-Token") ||
+      bytes.equal_ascii_fold(name, "X-Door-Cert") ||
+      bytes.equal_ascii_fold(name, "X-Door-Subject") ||
+      bytes.equal_ascii_fold(name, "X-Door-Roles") ||
+      bytes.equal_ascii_fold(name, "X-Forwarded-Prefix") ||
+      bytes.equal_ascii_fold(name, "X-Forwarded-Proto") {
+      continue
+    }
+    if bytes.equal_ascii_fold(name, "Cookie") {
+      cleaned := strip_cookie_from_header(arena, val, AppSessionCookieName)
+      if cleaned.len > 0 {
+        array.push(&fwd_hdrs, http.Header{ name: "Cookie", value: cleaned })
+      }
+      continue
+    }
+    array.push(&fwd_hdrs, http.Header{ name: name, value: val })
+  }
+
+  proto_val: str = "http"
+  if st.tls_on { proto_val = "https" }
+  array.push(&fwd_hdrs, http.Header{ name: "X-Forwarded-Proto", value: proto_val })
+  array.push(&fwd_hdrs, http.Header{ name: "X-Forwarded-Prefix", value: strings.format(arena, "/app/{}", tgt.name) })
+  array.push(&fwd_hdrs, http.Header{ name: "X-Door-Subject", value: sub.subject })
+  if sub.roles.len > 0 {
+    array.push(&fwd_hdrs, http.Header{ name: "X-Door-Roles", value: sub.roles })
+  }
+
+  client_req := http.ClientRequest{
+    method: req.method,
+    target: upstream_target,
+    host: upstream_addr,
+    headers: fwd_hdrs.items,
+    body: req.body,
+    keep_alive: false,
+  }
+
+  // Dial upstream (via connector if configured, otherwise direct TCP) and run the HTTP/1.1 exchange.
+  up := http.ClientResponse{}
+  up_ok := true
+  up_err: str = "upstream unreachable"
+
+  if tgt.via.len > 0 {
+    proxy_sid := strings.format(arena, "app_{}", random_hex(arena, 8))
+    cu := connector_open(st.hub, arena, sub.subject, tgt.name, proxy_sid, tgt.via, upstream_addr)
+    if !cu.ok {
+      up_ok = false
+      up_err = cu.error
+    } else {
+      s_reader := io.Reader{ data: cu.stream, read: door_stream_reader_read }
+      s_writer := io.Writer{ data: cu.stream, write: door_stream_writer_write }
+      if !proxy_http_exchange(arena, s_reader, s_writer, client_req, &up) {
+        up_ok = false
+        up_err = "upstream HTTP exchange failed"
+      }
+      stream_close(cu.stream)
+      connector_open_done(st.hub, cu.pending)
+    }
+  } else {
+    conn := dial_host_port(arena, upstream_addr) catch {
+      sync.lock(&st.lock)
+      _ = record_door_audit(st.store, sub.subject, "app_proxy", tgt.name, "failed", strings.format(arena, "dial {} failed", upstream_addr)) catch {}
+      sync.unlock(&st.lock)
+      try send_json(res, 502, json_err(arena, strings.format(arena, "failed to reach upstream '{}'", tgt.name)))
+      return
+    }
+    _ = socket.receive_timeout(conn.descriptor, AppProxyTimeoutNs) catch {}
+    _ = socket.send_timeout(conn.descriptor, AppProxyTimeoutNs) catch {}
+    if !proxy_http_exchange(arena, net.connection_reader(&conn), net.connection_writer(&conn), client_req, &up) {
+      up_ok = false
+      up_err = "upstream HTTP exchange failed"
+    }
+    net.connection_close(&conn)
+  }
+
+  if !up_ok || up.status == 0 {
+    sync.lock(&st.lock)
+    _ = record_door_audit(st.store, sub.subject, "app_proxy", tgt.name, "failed", up_err) catch {}
+    sync.unlock(&st.lock)
+    try send_json(res, 502, json_err(arena, up_err))
+    return
+  }
+
+  // Record successful proxied access in the tamper-evident audit chain.
+  detail_target := upstream_target
+  if detail_target.len > 200 { detail_target = detail_target[..200] }
+  sync.lock(&st.lock)
+  _ = record_door_audit(st.store, sub.subject, "app_proxy", tgt.name, "ok", strings.format(arena, "{} {} -> {}", req.method, detail_target, up.status)) catch {}
+  sync.unlock(&st.lock)
+
+  // Parse upstream response headers, stripping hop-by-hop headers and rewriting redirects.
+  up_head_len := up.raw.len - up.body.len
+  up_head := up.raw[..up_head_len]
+  up_conn_tokens := collect_connection_tokens(arena, up_head)
+  resp_hdrs := array.make_borrowing<http.Header>(arena)
+  resp_ct: str = ""
+
+  rat := find_crlf(up_head, 0) + 2
+  for rat + 1 < up_head.len {
+    end := find_crlf(up_head, rat)
+    if end == rat { break }
+    line := up_head[rat..end]
+    rat = end + 2
+    colon := find_byte(line, ':')
+    if colon >= line.len { continue }
+    name := trim_ascii(line[..colon])
+    val := trim_ascii(line[colon + 1..])
+    if !proxy_header_token_ok(name) || !proxy_header_value_ok(val) { continue }
+    if is_hop_by_hop_header(name) || header_in_conn_tokens(name, up_conn_tokens) { continue }
+    if bytes.equal_ascii_fold(name, "Content-Length") || bytes.equal_ascii_fold(name, "Date") {
+      continue
+    }
+    if bytes.equal_ascii_fold(name, "Content-Type") {
+      if resp_ct.len == 0 { resp_ct = val }
+      continue
+    }
+    if bytes.equal_ascii_fold(name, "Location") {
+      val = rewrite_proxy_location(arena, val, tgt.name, upstream_addr)
+    }
+    array.push(&resp_hdrs, http.Header{ name: name, value: val })
+  }
+
+  resp_body: []const u8 = up.body
+  if !http.status_has_body(up.status) {
+    resp_body = ""
+    resp_ct = ""
+  }
+
+  try http.respond(res, resp_body, http.ResponseOptions{
+    status: up.status,
+    content_type: resp_ct,
+    headers: resp_hdrs.items,
+  })
+}
