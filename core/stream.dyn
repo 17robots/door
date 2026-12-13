@@ -18,6 +18,7 @@ use "std/net"
 use "std/net/socket"
 use "std/sync"
 use "std/time"
+use kit "../deps/kit"
 
 pub struct DoorStream {
   conn: net.Connection,
@@ -138,13 +139,6 @@ pub fn stream_read_line(s: *DoorStream, buf: []u8, timeout_ns: i64) LineRead {
 
 // --- Certificate pins ---
 
-fn hex_nibble(c: u8) i32 {
-  if c >= '0' && c <= '9' { return c - '0' }
-  if c >= 'a' && c <= 'f' { return #cast(i32, c - 'a') + 10 }
-  if c >= 'A' && c <= 'F' { return #cast(i32, c - 'A') + 10 }
-  return -1
-}
-
 // Parses "sha256:<64 hex>" (the "sha256:" prefix may be omitted; ':' separators between
 // bytes are accepted, as printed by `openssl x509 -fingerprint`). Sets has_pin on success.
 pub fn parse_tls_pin(opts: *ClientTlsOpts, text: str) bool {
@@ -158,8 +152,8 @@ pub fn parse_tls_pin(opts: *ClientTlsOpts, text: str) bool {
       if hi >= 0 { return false }
       continue
     }
-    v := hex_nibble(c)
-    if v < 0 { return false }
+    v := kit.hex_nibble(c)
+    if v > 15 { return false }
     if hi < 0 {
       hi = v
     } else {
@@ -181,10 +175,7 @@ pub fn format_tls_pin(arena: *mem.Arena, raw: []const u8) str {
 
 // Constant-time comparison of two equal-length byte strings.
 pub fn equal_constant_time(a: []const u8, b: []const u8) bool {
-  if a.len != b.len { return false }
-  d: u8 = 0
-  for i in 0..a.len { d = d | (a[i] ^ b[i]) }
-  return d == 0
+  return kit.constant_time_equal(a, b)
 }
 
 // Line reader for long-lived control connections: unlike stream_read_line, a timeout keeps

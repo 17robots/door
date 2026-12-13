@@ -607,6 +607,7 @@
 
 <div id="toast" class="toast hidden"></div>
 
+<script src="/ui/console.js"></script>
 <script>
 "use strict";
 
@@ -655,77 +656,12 @@ const state = {
   audSearch: "",
 };
 
-function esc(s) {
-  return String(s ?? "").replace(/[&<>"']/g, function (c) {
-    return { "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c];
-  });
-}
-
-function fmtTime(ts) {
-  if (!ts) return "—";
-  try { return new Date(ts * 1000).toLocaleString(); } catch (_) { return String(ts); }
-}
-
-function fmtBytes(n) {
-  const v = Number(n) || 0;
-  if (v < 1024) return v + " B";
-  if (v < 1024 * 1024) return (v / 1024).toFixed(1) + " KiB";
-  if (v < 1024 * 1024 * 1024) return (v / (1024 * 1024)).toFixed(1) + " MiB";
-  return (v / (1024 * 1024 * 1024)).toFixed(2) + " GiB";
-}
-
-function fmtDuration(secs) {
-  const s = Number(secs) || 0;
-  if (s >= 3600 && s % 3600 === 0) return (s / 3600) + "h";
-  if (s >= 60 && s % 60 === 0) return (s / 60) + "m";
-  return s + "s";
-}
-
-function toast(msg) {
-  const el = document.getElementById("toast");
-  el.textContent = msg;
-  el.classList.remove("hidden");
-  clearTimeout(el._timer);
-  el._timer = setTimeout(function () { el.classList.add("hidden"); }, 3600);
-}
-
-async function copyText(text, label) {
-  try {
-    if (navigator.clipboard && navigator.clipboard.writeText) {
-      await navigator.clipboard.writeText(text);
-    } else {
-      const ta = document.createElement("textarea");
-      ta.value = text;
-      ta.style.position = "fixed";
-      ta.style.opacity = "0";
-      document.body.appendChild(ta);
-      ta.select();
-      document.execCommand("copy");
-      document.body.removeChild(ta);
-    }
-    toast(label ? "Copied " + label : "Copied to clipboard");
-  } catch (_) {
-    toast("Copy failed — select and copy manually");
-  }
-}
-
-function setTheme(theme) {
-  if (theme !== "dark" && theme !== "light" && theme !== "warm") return;
-  document.documentElement.setAttribute("data-theme", theme);
-  try {
-    localStorage.setItem("door_theme", theme);
-    localStorage.setItem("kit_theme", theme);
-  } catch (_) {}
-  syncThemeButtons();
-}
-
-function syncThemeButtons() {
-  const cur = document.documentElement.getAttribute("data-theme") ||
-    (window.matchMedia && window.matchMedia("(prefers-color-scheme: dark)").matches ? "dark" : "light");
-  document.querySelectorAll("[data-theme-set]").forEach(function (btn) {
-    btn.classList.toggle("active", btn.dataset.themeSet === cur);
-  });
-}
+const esc = KitUI.esc;
+const fmtTime = KitUI.fmtDateTime;
+const fmtBytes = KitUI.fmtBytes;
+const fmtDuration = KitUI.fmtDuration;
+const toast = KitUI.toast;
+const copyText = KitUI.copyText;
 
 function pendingRequestCount() {
   return (state.requests || []).filter(function (r) { return r.status === "pending"; }).length;
@@ -862,36 +798,11 @@ function logout() {
   loadPublicHealth();
 }
 
-function isSafeSuiteUrl(u) {
-  if (typeof u !== "string") return false;
-  const s = u.trim();
-  return s.length > 0 && s.length <= 512 && (s.startsWith("http://") || s.startsWith("https://"));
-}
-
 function renderSuiteLinks() {
-  const el = document.getElementById("suite-links");
-  if (!el) return;
   const suite = (state.health && state.health.suite && typeof state.health.suite === "object")
     ? state.health.suite
     : null;
-  const siblings = ["dial", "desk", "deck"].filter(function (k) {
-    return suite && isSafeSuiteUrl(suite[k]);
-  });
-  if (siblings.length === 0) {
-    el.innerHTML = "";
-    el.classList.add("hidden");
-    return;
-  }
-  const chips = ["dial", "door", "desk", "deck"].map(function (name) {
-    if (name === "door") {
-      return '<span class="suite-chip current"><span class="suite-dot door"></span>door</span>';
-    }
-    const u = suite && isSafeSuiteUrl(suite[name]) ? suite[name].trim() : "";
-    if (!u) return "";
-    return '<a class="suite-chip" href="' + esc(u) + '" rel="noopener noreferrer"><span class="suite-dot ' + name + '"></span>' + name + "</a>";
-  }).filter(Boolean).join("");
-  el.innerHTML = '<div class="nav-label">17robots suite</div><div class="suite-grid">' + chips + "</div>";
-  el.classList.remove("hidden");
+  KitUI.renderSuiteLinks("suite-links", "door", suite);
 }
 
 function enterApp() {
@@ -1762,12 +1673,6 @@ document.addEventListener("click", function (ev) {
     return;
   }
 
-  const themeBtn = ev.target.closest("[data-theme-set]");
-  if (themeBtn) {
-    setTheme(themeBtn.dataset.themeSet);
-    return;
-  }
-
   const tabBtn = ev.target.closest(".nav-item[data-tab]");
   if (tabBtn) {
     switchTab(tabBtn.dataset.tab);
@@ -1862,7 +1767,7 @@ document.addEventListener("click", function (ev) {
   }
 });
 
-syncThemeButtons();
+KitUI.initTheme("door_theme");
 syncUiMode(true);
 loadPublicHealth();
 if (state.token) enterApp();
