@@ -9,11 +9,16 @@ Part of the [`17robots`](https://github.com/17robots) pure-Dyn infrastructure pl
 - [`desk`](https://github.com/17robots/desk) — Container & service orchestrator (Nomad / Kubernetes replacement)
 - [`dial`](https://github.com/17robots/dial) — Secrets Manager, Transit KMS, Internal PKI CA & Personal Password/2FA Vault (Vault + Doppler + SOPS + Vaultwarden replacement)
 - **`door`** — Zero-Trust Access Gateway for SSH, PostgreSQL, Redis, HTTP & raw TCP (Boundary / Teleport replacement)
+- [`deck`](https://github.com/17robots/deck) — Recipe runner & approval-gated pipeline server (Just / Spacelift replacement)
+
+See [`starter-stack`](https://github.com/17robots/starter-stack) for a 7-stage progressive walkthrough.
+
+![Door Web Console](https://17robots.github.io/screenshots/door.png)
 
 ## Bare-Minimum Quickstart
 
 ```bash
-door server --dev --ui
+door server --dev
 ```
 
 Open `http://127.0.0.1:9200/ui` and sign in with `door-dev-admin`. Toggle **Simple | Full** in the sidebar to switch between the everyday Targets & Live Sessions view and the full control plane (JIT approvals, outbound connectors, tokens, and audit chain).
@@ -33,7 +38,15 @@ Open `http://127.0.0.1:9200/ui` and sign in with `door-dev-admin`. Toggle **Simp
 ## Install
 
 ```bash
+# Homebrew (macOS Apple Silicon & Linux)
+brew tap 17robots/tap && brew install door
+
+# Or mise (pinned & SLSA-attested)
 mise use -g github:17robots/door@latest
+
+# Or verified one-shot installer (no brew or mise required)
+curl -fsSL https://17robots.github.io/install.sh | sh -s -- door
+
 door self-update            # later: the newest release, signature and SHA-256 verified
 ```
 
