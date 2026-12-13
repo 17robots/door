@@ -7,27 +7,32 @@
 <link rel="stylesheet" href="/ui/style.css" />
 <style>
   .filter-bar { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
-  .filter-bar input[type="text"], .filter-bar select { padding: 5px 9px; font-size: 12.5px; }
-  .seg { display: inline-flex; border: 1px solid var(--k-line-strong); border-radius: var(--k-radius-sm); overflow: hidden; }
-  .seg button { border: none; border-right: 1px solid var(--k-line); background: var(--k-raised); color: var(--k-fg-soft); padding: 4px 10px; font: inherit; font-size: 12px; font-weight: 600; cursor: pointer; }
-  .seg button:last-child { border-right: none; }
-  .seg button.active { background: var(--k-accent-soft); color: var(--k-fg); }
-  .role-pills { display: flex; flex-wrap: wrap; gap: 4px; }
+  .filter-bar select { padding: 5px 9px; font-size: 12.5px; }
+  .role-pills { display: flex; flex-wrap: wrap; gap: 3px; }
   .hash-cell { cursor: pointer; color: var(--k-accent); }
   .hash-cell:hover { text-decoration: underline; }
-  .user-meta { display: flex; flex-direction: column; gap: 3px; min-width: 0; }
-  .user-sub { font-weight: 700; color: var(--k-fg); font-family: var(--k-mono); font-size: 12px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .sb-status { padding: 0 6px 10px; }
+  .sb-status .badge { max-width: 100%; overflow: hidden; text-overflow: ellipsis; }
+  .user-line { font-size: 12px; color: var(--k-fg-soft); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; min-width: 0; }
+  .user-line strong { font-family: var(--k-mono); font-size: 11.5px; color: var(--k-fg); font-weight: 700; }
   .secret-block { display: flex; flex-direction: column; gap: 8px; width: 100%; }
   .secret-row { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
   .secret-val { flex: 1; min-width: 220px; background: var(--k-code); border: 1px solid var(--k-line); border-radius: var(--k-radius-sm); padding: 7px 10px; font-family: var(--k-mono); font-size: 12px; word-break: break-all; }
   .inline-panel { border-color: var(--k-accent-line); }
-  .topbar-head { display: flex; flex-direction: column; gap: 2px; min-width: 0; }
-  .page-sub { margin: 0; font-size: 12.5px; color: var(--k-fg-soft); }
-  .empty-state { display: flex; flex-direction: column; align-items: center; gap: 6px; padding: 8px 12px; max-width: 480px; margin: 0 auto; }
   .empty-title { font-weight: 700; font-size: 13.5px; color: var(--k-fg); }
-  .empty-sub { font-size: 12.5px; color: var(--k-fg-soft); line-height: 1.5; }
+  .empty-sub { font-size: 12.5px; color: var(--k-fg-soft); line-height: 1.5; max-width: 440px; }
   details.panel > summary .panel-caret::before { content: "▸ "; font-size: 11px; color: var(--k-fg-faint); }
   details.panel[open] > summary .panel-caret::before { content: "▾ "; }
+  .targets-table th, .targets-table td { padding: 8px 9px; }
+  .targets-table th:first-child, .targets-table td:first-child { padding-left: 14px; }
+  .targets-table th:last-child, .targets-table td:last-child { padding-right: 14px; }
+  .targets-table .badge { padding: 1px 6px; font-size: 10.5px; }
+  .targets-table .cmd-pill { padding: 2px 7px; font-size: 11px; }
+  .targets-table .actions-cell { gap: 4px; }
+  .target-name-row { display: inline-flex; align-items: center; gap: 5px; white-space: nowrap; }
+  .target-desc { max-width: 190px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 11.5px; color: var(--k-fg-faint); }
+  .addr-cell, .cmd-cell { white-space: nowrap; }
+  .policy-cell { display: inline-flex; align-items: center; gap: 4px; white-space: nowrap; }
 </style>
 <script>
 (function () {
@@ -82,6 +87,9 @@
         </div>
         <span id="sb-ver" class="ver">…</span>
       </div>
+      <div class="sb-status">
+        <span id="sb-status" class="badge ok">online</span>
+      </div>
 
       <div class="nav-group">
         <div class="nav-label">Access</div>
@@ -124,27 +132,21 @@
         <button type="button" data-theme-set="warm">Warm</button>
       </div>
       <div class="user-box">
-        <div class="user-meta">
-          <span id="who-subject" class="user-sub">—</span>
-          <div id="who-roles" class="role-pills"></div>
-        </div>
-        <button type="button" class="btn sm danger" data-act="logout">Sign out</button>
+        <span id="who-line" class="user-line">—</span>
+        <button type="button" class="btn xs ghost" data-act="logout">Sign out</button>
       </div>
     </div>
   </aside>
 
   <div class="content">
     <header class="topbar">
-      <div class="topbar-head">
-        <div class="topbar-title">
-          <h1 id="page-title">Targets</h1>
-          <span id="hdr-status" class="badge ok">connected</span>
-        </div>
-        <p id="page-sub" class="page-sub">Private servers and databases you can tunnel to without opening public ports.</p>
+      <div class="topbar-title">
+        <h1 id="page-title">Targets</h1>
+        <span id="page-sub" class="topbar-sub">Private servers, databases, and web apps</span>
       </div>
       <div class="topbar-actions">
         <span id="hdr-updated" class="faint"></span>
-        <button type="button" class="btn sm" data-act="refresh">Refresh</button>
+        <button type="button" class="btn sm" data-act="refresh" title="Refresh (r)">Refresh</button>
       </div>
     </header>
 
@@ -177,12 +179,12 @@
           </div>
         </div>
 
-        <!-- Register / Update Target Form (Admin) -->
-        <div id="target-form-card" class="card">
-          <div class="card-hd">
-            <h3 id="t-form-title">Register / Update Target</h3>
-            <button type="button" id="btn-t-reset" class="btn sm hidden" data-act="target-reset">Cancel Edit</button>
-          </div>
+        <!-- Register / Update Target Form (Admin, collapsed by default) -->
+        <details id="target-form-panel" class="panel" data-closable>
+          <summary>
+            <span id="t-form-title">+ Register / update target</span>
+            <span id="t-form-hint" class="faint">Click to add or update a target</span>
+          </summary>
           <div class="card-bd">
             <form id="form-target" class="stack">
               <div class="form-grid">
@@ -238,32 +240,33 @@
                 </div>
               </details>
               <div class="row" style="justify-content:flex-end;">
-                <button type="button" class="btn sm" data-act="target-reset">Clear</button>
-                <button type="submit" id="btn-t-save" class="btn primary">Save Target</button>
+                <button type="button" id="btn-t-reset" class="btn sm ghost hidden" data-act="target-cancel-edit">Cancel Edit</button>
+                <button type="button" class="btn sm ghost" data-act="target-reset">Clear</button>
+                <button type="submit" id="btn-t-save" class="btn sm primary">Save Target</button>
               </div>
             </form>
           </div>
-        </div>
+        </details>
 
         <div class="card">
           <div class="card-hd">
             <h3>Targets</h3>
             <div class="filter-bar">
-              <input id="t-search" type="text" placeholder="Filter name, address, role, via…" style="min-width:220px;" />
+              <input id="t-search" class="search-input" type="text" data-shortcut-search placeholder="Filter targets… (/)" />
               <span id="t-filter-count" class="badge">0</span>
             </div>
           </div>
           <div class="table-wrap">
-            <table>
+            <table class="targets-table">
               <thead>
                 <tr>
                   <th>Target</th>
                   <th>Protocol</th>
-                  <th>Private Address</th>
-                  <th>Allowed Roles</th>
+                  <th>Address</th>
+                  <th>Roles</th>
                   <th>Policy</th>
                   <th>Connect Command</th>
-                  <th>Actions</th>
+                  <th class="actions-th">Actions</th>
                 </tr>
               </thead>
               <tbody id="tbl-targets"></tbody>
@@ -289,11 +292,11 @@
           <div class="card-hd">
             <h3>JIT Access Requests</h3>
             <div class="filter-bar">
-              <div class="seg" id="req-filter-seg">
-                <button type="button" class="active" data-req-filter="all">All</button>
-                <button type="button" data-req-filter="pending">Pending</button>
-                <button type="button" data-req-filter="approved">Approved</button>
-                <button type="button" data-req-filter="closed">Denied / Revoked</button>
+              <div class="row" id="req-filter-seg">
+                <button type="button" class="preset active" data-req-filter="all">All</button>
+                <button type="button" class="preset" data-req-filter="pending">Pending</button>
+                <button type="button" class="preset" data-req-filter="approved">Approved</button>
+                <button type="button" class="preset" data-req-filter="closed">Denied / Revoked</button>
               </div>
             </div>
           </div>
@@ -308,7 +311,7 @@
                   <th>Status</th>
                   <th>Reviewer</th>
                   <th>Created / Decided</th>
-                  <th>Actions</th>
+                  <th class="actions-th">Actions</th>
                 </tr>
               </thead>
               <tbody id="tbl-requests"></tbody>
@@ -366,9 +369,12 @@
           </div>
         </div>
 
-        <!-- Create Connector Form (Admin) -->
-        <div id="conn-form-card" class="card">
-          <div class="card-hd"><h3>Create Connector</h3></div>
+        <!-- Create Connector Form (Admin, collapsed by default) -->
+        <details id="conn-form-panel" class="panel" data-closable>
+          <summary>
+            <span>+ Create connector</span>
+            <span class="faint">Mint a one-time token for an outbound private-network agent</span>
+          </summary>
           <div class="card-bd stack">
             <div class="sub" style="margin-top:0;">A connector runs inside a private network and dials out to this gateway so targets using <code>via</code> need no inbound port.</div>
             <form id="form-connector" class="form-grid">
@@ -385,11 +391,11 @@
                 <input id="c-roles" type="text" placeholder="siem-shipper" />
               </label>
               <div>
-                <button type="submit" class="btn primary">Create &amp; Mint Token</button>
+                <button type="submit" class="btn sm primary">Create &amp; Mint Token</button>
               </div>
             </form>
           </div>
-        </div>
+        </details>
 
         <div class="card">
           <div class="card-hd"><h3>Registered Connectors</h3></div>
@@ -404,7 +410,7 @@
                   <th>Last Seen</th>
                   <th>Roles / Client Limit</th>
                   <th>Source</th>
-                  <th>Actions</th>
+                  <th class="actions-th">Actions</th>
                 </tr>
               </thead>
               <tbody id="tbl-connectors"></tbody>
@@ -441,12 +447,12 @@
           <div class="card-hd">
             <h3>Sessions</h3>
             <div class="filter-bar">
-              <div class="seg" id="sess-filter-seg">
-                <button type="button" class="active" data-sess-filter="all">All</button>
-                <button type="button" data-sess-filter="live">Active / Authorized</button>
-                <button type="button" data-sess-filter="closed">Closed / Terminated</button>
+              <div class="row" id="sess-filter-seg">
+                <button type="button" class="preset active" data-sess-filter="all">All</button>
+                <button type="button" class="preset" data-sess-filter="live">Active / Authorized</button>
+                <button type="button" class="preset" data-sess-filter="closed">Closed / Terminated</button>
               </div>
-              <input id="s-search" type="text" placeholder="Filter subject, target, id…" style="min-width:190px;" />
+              <input id="s-search" class="search-input" type="text" data-shortcut-search placeholder="Filter sessions… (/)" />
             </div>
           </div>
           <div class="table-wrap">
@@ -459,7 +465,7 @@
                   <th>Status</th>
                   <th>Traffic (In / Out)</th>
                   <th>Started</th>
-                  <th>Actions</th>
+                  <th class="actions-th">Actions</th>
                 </tr>
               </thead>
               <tbody id="tbl-sessions"></tbody>
@@ -487,9 +493,12 @@
           </div>
         </div>
 
-        <!-- Mint Scoped Token Form (Admin) -->
-        <div id="token-form-card" class="card">
-          <div class="card-hd"><h3>Mint Scoped Door Token</h3></div>
+        <!-- Mint Scoped Token Form (Admin, collapsed by default) -->
+        <details id="token-form-panel" class="panel" data-closable>
+          <summary>
+            <span>+ Mint scoped door token</span>
+            <span class="faint">Short-lived, role-scoped bearer token for teammates or CI</span>
+          </summary>
           <div class="card-bd">
             <form id="form-token" class="stack">
               <div class="form-grid">
@@ -507,12 +516,12 @@
                 </label>
                 <div style="display:flex;align-items:center;gap:12px;padding-bottom:4px;">
                   <label class="check-lbl"><input id="tk-no-exp" type="checkbox" /> No expiry</label>
-                  <button type="submit" class="btn primary">Mint Token</button>
+                  <button type="submit" class="btn sm primary">Mint Token</button>
                 </div>
               </div>
             </form>
           </div>
-        </div>
+        </details>
 
         <!-- Active Tokens Table -->
         <div class="card">
@@ -529,7 +538,7 @@
                   <th>Roles</th>
                   <th>Expires</th>
                   <th>Status</th>
-                  <th>Actions</th>
+                  <th class="actions-th">Actions</th>
                 </tr>
               </thead>
               <tbody id="tbl-tokens"></tbody>
@@ -553,7 +562,7 @@
         <div id="reanchor-card" class="card inline-panel hidden">
           <div class="card-hd">
             <h3>Confirm Audit Chain Re-anchor</h3>
-            <button type="button" class="btn sm" data-act="reanchor-close">Cancel</button>
+            <button type="button" class="btn sm ghost" data-act="reanchor-close">Cancel</button>
           </div>
           <div class="card-bd stack">
             <div class="sub" style="margin-top:0;">Re-anchoring accepts the current audit log head as trusted after investigating a checkpoint mismatch. An audit record of the re-anchor is appended.</div>
@@ -562,7 +571,7 @@
                 <span>Confirm Head Hash (from /v1/audit/verify)</span>
                 <input id="reanchor-hash" type="text" class="mono" placeholder="64-hex head_hash…" required />
               </label>
-              <button type="submit" class="btn danger" style="align-self:flex-end;">Confirm Re-anchor</button>
+              <button type="submit" id="btn-reanchor-confirm" class="btn danger" style="align-self:flex-end;">Re-anchor Chain</button>
             </form>
           </div>
         </div>
@@ -578,7 +587,7 @@
                 <option value="denied">denied</option>
                 <option value="pending">pending</option>
               </select>
-              <input id="aud-search" type="text" placeholder="Filter subject, action, target, detail…" style="min-width:220px;" />
+              <input id="aud-search" class="search-input" type="text" data-shortcut-search placeholder="Filter audit log… (/)" />
               <span id="aud-count" class="badge">0</span>
             </div>
           </div>
@@ -620,11 +629,11 @@ const TAB_TITLES = {
 };
 
 const TAB_SUBTITLES = {
-  targets: "Private servers, databases, and web apps you can tunnel to or open in your browser.",
-  requests: "Time-limited break-glass access requests waiting for an admin's approval.",
-  connectors: "Outbound agents inside private networks that dial into this gateway.",
-  sessions: "Active and recent encrypted tunnels, live kill switches, and session recordings.",
-  audit: "Scoped bearer tokens for teammates and a tamper-evident log of every gateway action.",
+  targets: "Private servers, databases, and web apps",
+  requests: "Time-limited break-glass access approvals",
+  connectors: "Outbound agents inside private networks",
+  sessions: "Active tunnels, kill switches, and recordings",
+  audit: "Scoped bearer tokens and tamper-evident audit log",
 };
 
 function loadUiMode() {
@@ -674,7 +683,7 @@ function isTabVisible(name) {
   return false;
 }
 
-function syncUiMode(syncDisclosure) {
+function syncUiMode() {
   document.querySelectorAll("[data-mode-set]").forEach(function (btn) {
     btn.classList.toggle("active", btn.dataset.modeSet === state.uiMode);
   });
@@ -685,11 +694,6 @@ function syncUiMode(syncDisclosure) {
     btn.classList.toggle("hidden", !isTabVisible(btn.dataset.tab));
   });
 
-  if (syncDisclosure) {
-    const adv = document.getElementById("t-advanced");
-    if (adv) adv.open = state.uiMode === "full";
-  }
-
   if (!isTabVisible(state.tab)) {
     switchTab("targets");
   }
@@ -699,7 +703,7 @@ function setUiMode(mode) {
   if (mode !== "simple" && mode !== "full") return;
   state.uiMode = mode;
   try { localStorage.setItem("door_ui_mode", mode); } catch (_) {}
-  syncUiMode(true);
+  syncUiMode();
 }
 
 async function apiRaw(method, path, body) {
@@ -808,7 +812,7 @@ function renderSuiteLinks() {
 function enterApp() {
   document.getElementById("view-login").classList.add("hidden");
   document.getElementById("view-app").classList.remove("hidden");
-  syncUiMode(true);
+  syncUiMode();
   switchTab(state.tab);
   refreshAll();
 }
@@ -823,24 +827,32 @@ function renderChrome() {
   if (h.connector_port) statusParts.push("connectors :" + h.connector_port);
   if (h.dial_ca_configured) statusParts.push("Dial CA");
   if (h.tls) statusParts.push("TLS");
-  document.getElementById("hdr-status").textContent = statusParts.join(" · ") || "online";
+  const statusText = statusParts.join(" · ") || "online";
+  const sbStatus = document.getElementById("sb-status");
+  if (sbStatus) {
+    sbStatus.textContent = statusText;
+    sbStatus.title = statusText;
+  }
 
   const w = state.whoami;
   if (w) {
-    document.getElementById("who-subject").textContent = w.subject || "—";
     const roles = (w.roles || "").split(",").map(function (s) { return s.trim(); }).filter(Boolean);
-    const pills = roles.map(function (r) {
-      return '<span class="badge ' + (r === "admin" ? "accent" : "") + '">' + esc(r) + "</span>";
-    });
-    if (w.via_cert) pills.push('<span class="badge info">cert</span>');
-    document.getElementById("who-roles").innerHTML = pills.join("") || '<span class="faint">no roles</span>';
+    const meta = roles.slice();
+    if (w.via_cert) meta.push("cert");
+    const sub = w.subject || "—";
+    const metaStr = meta.join(", ");
+    const whoEl = document.getElementById("who-line");
+    if (whoEl) {
+      whoEl.innerHTML = "<strong>" + esc(sub) + "</strong>" + (metaStr ? " · " + esc(metaStr) : "");
+      whoEl.title = sub + (metaStr ? " · " + metaStr : "");
+    }
   }
 
   // Toggle admin-only creation panels
   const admin = isAdmin();
-  document.getElementById("target-form-card").classList.toggle("hidden", !admin);
-  document.getElementById("conn-form-card").classList.toggle("hidden", !admin);
-  document.getElementById("token-form-card").classList.toggle("hidden", !admin);
+  document.getElementById("target-form-panel").classList.toggle("hidden", !admin);
+  document.getElementById("conn-form-panel").classList.toggle("hidden", !admin);
+  document.getElementById("token-form-panel").classList.toggle("hidden", !admin);
   document.getElementById("btn-audit-reanchor").classList.toggle("hidden", !admin);
 
   // Sidebar badges
@@ -873,7 +885,7 @@ function renderChrome() {
   }
 
   renderSuiteLinks();
-  syncUiMode(false);
+  syncUiMode();
 }
 
 function renderTargets() {
@@ -895,40 +907,44 @@ function renderTargets() {
 
   const emptyTargets = all.length === 0
     ? (admin
-      ? '<div class="empty-state"><div class="empty-title">No targets registered yet</div>' +
-        '<div class="empty-sub">Add a private server or database above (just a name, protocol, and private address) to start opening zero-trust tunnels.</div>' +
-        '<button type="button" class="btn sm primary" data-act="focus-target-form">Add Your First Target</button></div>'
-      : '<div class="empty-state"><div class="empty-title">No targets available for your role</div>' +
+      ? '<div class="empty-cta"><div class="empty-title">No targets registered yet</div>' +
+        '<div class="empty-sub">Register a private server, database, or web app to open zero-trust tunnels without exposing public ports.</div>' +
+        '<button type="button" class="btn sm primary" data-act="focus-target-form">+ Register target</button></div>'
+      : '<div class="empty-cta"><div class="empty-title">No targets available for your role</div>' +
         '<div class="empty-sub">Ask a gateway admin to register a target or grant your role access to an existing one.</div></div>')
-    : '<div class="empty-state"><div class="empty-title">No targets match &ldquo;' + esc(state.targetSearch.trim()) + '&rdquo;</div>' +
+    : '<div class="empty-cta"><div class="empty-title">No targets match &ldquo;' + esc(state.targetSearch.trim()) + '&rdquo;</div>' +
       '<div class="empty-sub">Try a different name, address, or role, or clear the search filter.</div>' +
       '<button type="button" class="btn sm" data-act="clear-target-search">Clear Search</button></div>';
 
   document.getElementById("tbl-targets").innerHTML = filtered.map(function (t) {
     const cmd = "door connect " + t.name + dialFlag;
     const viaHtml = t.via ? '<div class="faint">via ' + esc(t.via.split(",").join(", ")) + "</div>" : "";
-    const descHtml = t.description ? '<div class="faint">' + esc(t.description) + "</div>" : "";
-    const srcBadge = t.source === "config" ? ' <span class="badge">config</span>' : "";
+    const descHtml = t.description ? '<div class="target-desc" title="' + esc(t.description) + '">' + esc(t.description) + "</div>" : "";
+    const srcBadge = t.source === "config" ? '<span class="badge">config</span>' : "";
     const rolesHtml = (t.allowed_roles || "*").split(",").map(function (r) {
       return '<span class="badge">' + esc(r.trim()) + "</span>";
-    }).join(" ");
+    }).join("");
     const policyHtml =
+      '<div class="policy-cell">' +
       (t.require_approval ? '<span class="badge warn">JIT</span>' : '<span class="badge ok">direct</span>') +
-      (t.record_session ? ' <span class="badge info">rec</span>' : "") +
-      ' <span class="faint">' + esc(fmtDuration(t.max_session_secs || 3600)) + "</span>";
+      (t.record_session ? '<span class="badge info">rec</span>' : "") +
+      '<span class="faint">' + esc(fmtDuration(t.max_session_secs || 3600)) + "</span>" +
+      "</div>";
+    const isHttp = t.protocol === "http" || t.protocol === "https";
+    const delTitle = t.source === "config" ? ' title="Declared in config (re-added on server restart)"' : "";
 
     return "<tr>" +
-      '<td><div class="mono"><b>' + esc(t.name) + "</b>" + srcBadge + "</div>" + descHtml + "</td>" +
+      '<td><div class="target-name-row mono"><b>' + esc(t.name) + "</b>" + srcBadge + "</div>" + descHtml + "</td>" +
       '<td><span class="badge">' + esc(t.protocol) + "</span></td>" +
-      '<td class="mono">' + esc(t.address) + viaHtml + "</td>" +
+      '<td class="mono addr-cell">' + esc(t.address) + viaHtml + "</td>" +
       '<td><div class="role-pills">' + rolesHtml + "</div></td>" +
       "<td>" + policyHtml + "</td>" +
-      '<td><button type="button" class="cmd-pill" title="Click to copy command" data-act="copy-val" data-val="' + esc(cmd) + '">' + esc(cmd) + "</button></td>" +
-      '<td><div class="row">' +
-        (t.protocol === "http" ? '<button type="button" class="btn sm success" data-act="target-open-app" data-name="' + esc(t.name) + '">Open App</button>' : "") +
-        '<button type="button" class="btn sm primary" data-act="target-authz" data-name="' + esc(t.name) + '">Authorize</button>' +
-        (admin ? '<button type="button" class="btn sm" data-act="target-edit" data-name="' + esc(t.name) + '">Edit</button>' : "") +
-        (admin ? '<button type="button" class="btn sm danger" data-act="target-del" data-name="' + esc(t.name) + '">Delete</button>' : "") +
+      '<td class="cmd-cell"><button type="button" class="cmd-pill" title="Click to copy command" data-act="copy-val" data-label="command" data-val="' + esc(cmd) + '">' + esc(cmd) + "</button></td>" +
+      '<td class="actions-td"><div class="actions-cell">' +
+        (isHttp ? '<button type="button" class="btn xs soft" data-act="target-open-app" data-name="' + esc(t.name) + '">Open App</button>' : "") +
+        '<button type="button" class="btn xs" data-act="target-authz" data-name="' + esc(t.name) + '">Authorize</button>' +
+        (admin ? '<button type="button" class="btn xs ghost" data-act="target-edit" data-name="' + esc(t.name) + '">Edit</button>' : "") +
+        (admin ? '<button type="button" class="btn xs ghost-danger"' + delTitle + ' data-act="target-del" data-name="' + esc(t.name) + '">Delete</button>' : "") +
       "</div></td>" +
       "</tr>";
   }).join("") || '<tr><td colspan="7" class="empty">' + emptyTargets + "</td></tr>";
@@ -968,10 +984,10 @@ function renderRequests() {
 
   const admin = isAdmin();
   const emptyReqs = all.length === 0
-    ? '<div class="empty-state"><div class="empty-title">No break-glass requests yet</div>' +
+    ? '<div class="empty-cta"><div class="empty-title">No break-glass requests yet</div>' +
       '<div class="empty-sub">When a target has <b>Require JIT Approval</b> enabled, access requests appear here for one-click admin approval.</div>' +
       '<button type="button" class="btn sm" data-act="goto-tab" data-tab="targets">Browse Targets</button></div>'
-    : '<div class="empty-state"><div class="empty-title">No ' + esc(state.reqFilter) + ' requests</div>' +
+    : '<div class="empty-cta"><div class="empty-title">No ' + esc(state.reqFilter) + ' requests</div>' +
       '<div class="empty-sub">Switch back to All to inspect the full approval history.</div>' +
       '<button type="button" class="btn sm" data-req-filter="all">Show All Requests</button></div>';
 
@@ -979,12 +995,12 @@ function renderRequests() {
     const stCls = r.status === "approved" ? "ok" : (r.status === "pending" ? "warn" : "bad");
     const times = '<div class="mono">' + esc(fmtTime(r.created_at)) + "</div>" +
       (r.decided_at ? '<div class="faint">decided ' + esc(fmtTime(r.decided_at)) + "</div>" : "");
-    let acts = '<button type="button" class="btn sm" data-act="req-inspect" data-id="' + esc(r.id) + '">Inspect</button>';
+    let acts = '<button type="button" class="btn xs ghost" data-act="req-inspect" data-id="' + esc(r.id) + '">Inspect</button>';
     if (admin && r.status === "pending") {
-      acts += '<button type="button" class="btn sm success" data-act="req-approve" data-id="' + esc(r.id) + '">Approve</button>';
-      acts += '<button type="button" class="btn sm danger" data-act="req-deny" data-id="' + esc(r.id) + '">Deny</button>';
+      acts += '<button type="button" class="btn xs soft" data-act="req-approve" data-id="' + esc(r.id) + '">Approve</button>';
+      acts += '<button type="button" class="btn xs ghost-danger" data-act="req-deny" data-id="' + esc(r.id) + '">Deny</button>';
     } else if (admin && r.status === "approved") {
-      acts += '<button type="button" class="btn sm danger" data-act="req-deny" data-id="' + esc(r.id) + '">Revoke</button>';
+      acts += '<button type="button" class="btn xs ghost-danger" data-act="req-deny" data-id="' + esc(r.id) + '">Revoke</button>';
     }
     return "<tr>" +
       '<td class="mono"><b>' + esc(r.id) + "</b>" + (r.session_id ? '<div class="faint">' + esc(r.session_id) + "</div>" : "") + "</td>" +
@@ -994,7 +1010,7 @@ function renderRequests() {
       '<td><span class="badge ' + stCls + '">' + esc(r.status) + "</span></td>" +
       '<td class="mono">' + esc(r.reviewer || "—") + "</td>" +
       "<td>" + times + "</td>" +
-      '<td><div class="row">' + acts + "</div></td>" +
+      '<td class="actions-td"><div class="actions-cell">' + acts + "</div></td>" +
       "</tr>";
   }).join("") || '<tr><td colspan="8" class="empty">' + emptyReqs + "</td></tr>";
 }
@@ -1028,9 +1044,9 @@ function renderConnectors() {
 
     let acts = "";
     if (admin) {
-      acts += '<button type="button" class="btn sm" data-act="conn-roles" data-name="' + esc(c.name) + '">Edit Roles</button>';
+      acts += '<button type="button" class="btn xs ghost" data-act="conn-roles" data-name="' + esc(c.name) + '">Edit Roles</button>';
       if (c.status !== "revoked" && c.status !== "no token") {
-        acts += '<button type="button" class="btn sm danger" data-act="conn-revoke" data-name="' + esc(c.name) + '">Revoke</button>';
+        acts += '<button type="button" class="btn xs ghost-danger" data-act="conn-revoke" data-name="' + esc(c.name) + '">Revoke</button>';
       }
     }
 
@@ -1042,12 +1058,12 @@ function renderConnectors() {
       '<td class="mono">' + esc(fmtTime(c.last_seen)) + "</td>" +
       "<td>" + rolesCell + "</td>" +
       '<td><span class="badge">' + esc(c.source || "api") + "</span></td>" +
-      '<td><div class="row">' + acts + "</div></td>" +
+      '<td class="actions-td"><div class="actions-cell">' + acts + "</div></td>" +
       "</tr>";
-  }).join("") || '<tr><td colspan="8" class="empty"><div class="empty-state">' +
+  }).join("") || '<tr><td colspan="8" class="empty"><div class="empty-cta">' +
     '<div class="empty-title">No connectors registered yet</div>' +
-    '<div class="empty-sub">Create a connector above to mint a one-time token and run an outbound agent inside a private VPC or network with zero open inbound ports.</div>' +
-    (admin ? '<button type="button" class="btn sm primary" data-act="focus-conn-form">Create First Connector</button>' : "") +
+    '<div class="empty-sub">Create a connector to mint a one-time token and run an outbound agent inside a private VPC or network with zero open inbound ports.</div>' +
+    (admin ? '<button type="button" class="btn sm primary" data-act="focus-conn-form">+ Create connector</button>' : "") +
     "</div></td></tr>";
 }
 
@@ -1077,17 +1093,17 @@ function renderSessions() {
 
   const admin = isAdmin();
   const emptySess = all.length === 0
-    ? '<div class="empty-state"><div class="empty-title">No sessions yet</div>' +
+    ? '<div class="empty-cta"><div class="empty-title">No sessions yet</div>' +
       '<div class="empty-sub">Copy a target\'s <code>door connect</code> command or click <b>Authorize</b> on the Targets tab to open your first encrypted tunnel.</div>' +
       '<button type="button" class="btn sm primary" data-act="goto-tab" data-tab="targets">Browse Targets</button></div>'
     : (state.sessFilter === "live" && !q
-      ? '<div class="empty-state"><div class="empty-title">No active sessions right now</div>' +
+      ? '<div class="empty-cta"><div class="empty-title">No active sessions right now</div>' +
         '<div class="empty-sub">All tunnels are closed. Switch to All to review past sessions and recordings, or open a new tunnel from Targets.</div>' +
         '<div class="row" style="justify-content:center;">' +
           '<button type="button" class="btn sm" data-sess-filter="all">Show All Sessions</button>' +
           '<button type="button" class="btn sm primary" data-act="goto-tab" data-tab="targets">Browse Targets</button>' +
         "</div></div>"
-      : '<div class="empty-state"><div class="empty-title">No matching sessions</div>' +
+      : '<div class="empty-cta"><div class="empty-title">No matching sessions</div>' +
         '<div class="empty-sub">No sessions match your current filter or search query.</div>' +
         '<button type="button" class="btn sm" data-act="clear-sess-filter">Reset Filters</button></div>');
 
@@ -1104,9 +1120,9 @@ function renderSessions() {
       '<td><span class="badge ' + cls + '">' + esc(s.status) + "</span></td>" +
       '<td class="mono">' + esc(fmtBytes(s.bytes_in)) + " / " + esc(fmtBytes(s.bytes_out)) + "</td>" +
       '<td><div class="mono">' + esc(fmtTime(s.created_at)) + "</div>" + subTime + "</td>" +
-      '<td><div class="row">' +
-        (admin && live ? '<button type="button" class="btn sm danger" data-act="sess-kill" data-id="' + esc(s.id) + '">Terminate</button>' : "") +
-        '<button type="button" class="btn sm" data-act="sess-rec" data-id="' + esc(s.id) + '">Recording</button>' +
+      '<td class="actions-td"><div class="actions-cell">' +
+        '<button type="button" class="btn xs ghost" data-act="sess-rec" data-id="' + esc(s.id) + '">Recording</button>' +
+        (admin && live ? '<button type="button" class="btn xs ghost-danger" data-act="sess-kill" data-id="' + esc(s.id) + '">Terminate</button>' : "") +
       "</div></td>" +
       "</tr>";
   }).join("") || '<tr><td colspan="7" class="empty">' + emptySess + "</td></tr>";
@@ -1128,19 +1144,19 @@ function renderTokens() {
     const stLbl = t.revoked ? "revoked" : (expired ? "expired" : "active");
     const rolesHtml = (t.roles || "").split(",").filter(Boolean).map(function (r) {
       return '<span class="badge">' + esc(r.trim()) + "</span>";
-    }).join(" ");
+    }).join("");
     return "<tr>" +
       '<td class="mono"><b>' + esc(t.id) + "</b></td>" +
       '<td class="mono">' + esc(t.subject) + "</td>" +
       '<td><div class="role-pills">' + (rolesHtml || '<span class="faint">—</span>') + "</div></td>" +
       '<td class="mono">' + (t.expires_at === 0 ? "Never" : esc(fmtTime(t.expires_at))) + "</td>" +
       '<td><span class="badge ' + stCls + '">' + stLbl + "</span></td>" +
-      "<td>" + (!t.revoked ? '<button type="button" class="btn sm danger" data-act="tok-revoke" data-id="' + esc(t.id) + '">Revoke</button>' : '<span class="faint">—</span>') + "</td>" +
+      '<td class="actions-td"><div class="actions-cell">' + (!t.revoked ? '<button type="button" class="btn xs ghost-danger" data-act="tok-revoke" data-id="' + esc(t.id) + '">Revoke</button>' : '<span class="faint">—</span>') + "</div></td>" +
       "</tr>";
-  }).join("") || '<tr><td colspan="6" class="empty"><div class="empty-state">' +
+  }).join("") || '<tr><td colspan="6" class="empty"><div class="empty-cta">' +
     '<div class="empty-title">No scoped tokens minted yet</div>' +
-    '<div class="empty-sub">Mint a short-lived, role-scoped token above so teammates or CI jobs can connect without sharing the admin token.</div>' +
-    '<button type="button" class="btn sm primary" data-act="focus-token-form">Mint First Token</button>' +
+    '<div class="empty-sub">Mint a short-lived, role-scoped token so teammates or CI jobs can connect without sharing the admin token.</div>' +
+    '<button type="button" class="btn sm primary" data-act="focus-token-form">+ Mint scoped token</button>' +
     "</div></td></tr>";
 }
 
@@ -1159,9 +1175,9 @@ function renderAudit() {
 
   document.getElementById("aud-count").textContent = filtered.length + " of " + all.length;
   const emptyAud = all.length === 0
-    ? '<div class="empty-state"><div class="empty-title">No audit entries yet</div>' +
+    ? '<div class="empty-cta"><div class="empty-title">No audit entries yet</div>' +
       '<div class="empty-sub">Every login, authorization, approval, and session event is recorded here in a tamper-evident SHA-256 hash chain.</div></div>'
-    : '<div class="empty-state"><div class="empty-title">No matching audit entries</div>' +
+    : '<div class="empty-cta"><div class="empty-title">No matching audit entries</div>' +
       '<div class="empty-sub">Try broadening the outcome filter or clearing your search query.</div>' +
       '<button type="button" class="btn sm" data-act="clear-aud-filter">Reset Filters</button></div>';
 
@@ -1177,7 +1193,7 @@ function renderAudit() {
       '<td class="mono">' + esc(a.target) + "</td>" +
       '<td><span class="badge ' + cls + '">' + esc(a.outcome) + "</span></td>" +
       '<td class="wrap">' + esc(a.detail) + "</td>" +
-      '<td class="mono"><span class="hash-cell" title="Click to copy full SHA-256 hash" data-act="copy-val" data-val="' + esc(fullHash) + '">' + esc(shortHash) + '</span> <span class="faint">v' + esc(a.hash_version || 1) + "</span></td>" +
+      '<td class="mono"><span class="hash-cell" title="Click to copy full SHA-256 hash" data-act="copy-val" data-label="hash" data-val="' + esc(fullHash) + '">' + esc(shortHash) + '</span> <span class="faint">v' + esc(a.hash_version || 1) + "</span></td>" +
       "</tr>";
   }).join("") || '<tr><td colspan="8" class="empty">' + emptyAud + "</td></tr>";
 }
@@ -1238,11 +1254,12 @@ function resetTargetForm() {
   document.getElementById("t-max-secs").value = "3600";
   document.getElementById("t-rec").checked = true;
   document.getElementById("t-appr").checked = false;
-  document.getElementById("t-form-title").textContent = "Register / Update Target";
+  document.getElementById("t-form-title").textContent = "+ Register / update target";
+  document.getElementById("t-form-hint").textContent = "Click to add or update a target";
   document.getElementById("btn-t-save").textContent = "Save Target";
   document.getElementById("btn-t-reset").classList.add("hidden");
   const adv = document.getElementById("t-advanced");
-  if (adv) adv.open = state.uiMode === "full";
+  if (adv) adv.open = false;
 }
 
 function populateTargetForm(name) {
@@ -1257,16 +1274,17 @@ function populateTargetForm(name) {
   document.getElementById("t-max-secs").value = String(t.max_session_secs || 3600);
   document.getElementById("t-appr").checked = !!t.require_approval;
   document.getElementById("t-rec").checked = !!t.record_session;
-  document.getElementById("t-form-title").textContent = "Edit Target — " + t.name;
+  document.getElementById("t-form-title").textContent = "Edit target — " + t.name;
+  document.getElementById("t-form-hint").textContent = "Editing existing target";
   document.getElementById("btn-t-save").textContent = "Update Target";
   document.getElementById("btn-t-reset").classList.remove("hidden");
   const adv = document.getElementById("t-advanced");
   if (adv) {
     const hasAdv = !!(t.description || t.via || t.require_approval || !t.record_session ||
       (t.allowed_roles && t.allowed_roles !== "admin") || (t.max_session_secs && t.max_session_secs !== 3600));
-    adv.open = state.uiMode === "full" || hasAdv;
+    adv.open = hasAdv;
   }
-  document.getElementById("target-form-card").scrollIntoView({ behavior: "smooth", block: "nearest" });
+  KitUI.openPanel("target-form-panel");
 }
 
 async function saveTarget(ev) {
@@ -1291,6 +1309,7 @@ async function saveTarget(ev) {
     await api("POST", "/v1/targets", body);
     toast("Saved target '" + body.name + "'");
     resetTargetForm();
+    KitUI.closePanel("target-form-panel");
     await refreshAll();
   } catch (e) {
     toast("Save target failed: " + e.message);
@@ -1298,7 +1317,6 @@ async function saveTarget(ev) {
 }
 
 async function deleteTarget(name) {
-  if (!confirm("Delete target '" + name + "'?")) return;
   try {
     await api("POST", "/v1/targets/delete", { name: name });
     toast("Deleted target '" + name + "'");
@@ -1449,6 +1467,7 @@ async function createConnector(ev) {
     document.getElementById("c-cmd-val").textContent = cmd;
     document.getElementById("c-token-banner").classList.remove("hidden");
     document.getElementById("form-connector").reset();
+    KitUI.closePanel("conn-form-panel");
     toast("Created connector '" + r.name + "'");
     await refreshAll();
   } catch (e) {
@@ -1485,7 +1504,6 @@ async function saveConnectorRoles(ev) {
 }
 
 async function revokeConnector(name) {
-  if (!confirm("Revoke connector '" + name + "'? Its link drops and live tunnels are cut immediately.")) return;
   try {
     const r = await api("POST", "/v1/connectors/" + encodeURIComponent(name) + "/revoke", {});
     toast("Revoked '" + name + "' (" + (r.tunnels_cut || 0) + " tunnels cut)");
@@ -1498,7 +1516,6 @@ async function revokeConnector(name) {
 // --- Session Actions ---
 
 async function killSession(id) {
-  if (!confirm("Terminate live session '" + id + "'?")) return;
   try {
     await api("POST", "/v1/sessions/" + encodeURIComponent(id) + "/terminate", {});
     toast("Terminated session " + id);
@@ -1551,6 +1568,7 @@ async function mintToken(ev) {
     document.getElementById("tk-banner-val").textContent = r.token;
     document.getElementById("tk-banner").classList.remove("hidden");
     document.getElementById("tk-sub").value = "";
+    KitUI.closePanel("token-form-panel");
     toast("Minted token " + r.id);
     await refreshAll();
   } catch (e) {
@@ -1559,7 +1577,6 @@ async function mintToken(ev) {
 }
 
 async function revokeToken(id) {
-  if (!confirm("Revoke token '" + id + "'? Any caller using it will immediately lose access.")) return;
   try {
     await api("POST", "/v1/tokens/" + encodeURIComponent(id) + "/revoke", {});
     toast("Revoked token " + id);
@@ -1612,14 +1629,7 @@ async function openReanchorPanel() {
   card.scrollIntoView({ behavior: "smooth", block: "nearest" });
 }
 
-async function submitReanchor(ev) {
-  ev.preventDefault();
-  const hash = document.getElementById("reanchor-hash").value.trim();
-  if (!hash) {
-    toast("confirm_head_hash is required");
-    return;
-  }
-  if (!confirm("Re-anchor the tamper-evident audit checkpoint to head hash:\n" + hash + "\n\nProceed only after investigating any mismatch.")) return;
+async function doReanchor(hash) {
   try {
     const r = await api("POST", "/v1/audit/reanchor", { confirm_head_hash: hash });
     document.getElementById("reanchor-card").classList.add("hidden");
@@ -1631,6 +1641,19 @@ async function submitReanchor(ev) {
   }
 }
 
+function submitReanchor(ev) {
+  ev.preventDefault();
+  const hash = document.getElementById("reanchor-hash").value.trim();
+  if (!hash) {
+    toast("confirm_head_hash is required");
+    return;
+  }
+  const btn = document.getElementById("btn-reanchor-confirm");
+  KitUI.confirmInline(btn, "Confirm Re-anchor?", function () {
+    doReanchor(hash);
+  });
+}
+
 // --- Event Wiring ---
 
 document.getElementById("form-login").addEventListener("submit", doLogin);
@@ -1640,6 +1663,12 @@ document.getElementById("form-connector").addEventListener("submit", createConne
 document.getElementById("form-c-roles").addEventListener("submit", saveConnectorRoles);
 document.getElementById("form-token").addEventListener("submit", mintToken);
 document.getElementById("form-reanchor").addEventListener("submit", submitReanchor);
+
+document.getElementById("target-form-panel").addEventListener("toggle", function (ev) {
+  if (!ev.target.open && !document.getElementById("btn-t-reset").classList.contains("hidden")) {
+    resetTargetForm();
+  }
+});
 
 document.getElementById("tk-no-exp").addEventListener("change", function (ev) {
   const ttlInput = document.getElementById("tk-ttl");
@@ -1706,36 +1735,52 @@ document.addEventListener("click", function (ev) {
   if (act === "refresh") refreshAll();
   else if (act === "logout") logout();
   else if (act === "goto-tab") switchTab(actEl.dataset.tab);
-  else if (act === "copy-val") copyText(actEl.dataset.val || "", "value");
+  else if (act === "copy-val") copyText(actEl.dataset.val || "", actEl.dataset.label || "value");
   else if (act === "copy-el") {
     const el = document.getElementById(actEl.dataset.el);
     if (el) copyText(el.textContent || "", "value");
   }
   else if (act === "target-reset") resetTargetForm();
+  else if (act === "target-cancel-edit") { resetTargetForm(); KitUI.closePanel("target-form-panel"); }
   else if (act === "target-edit") populateTargetForm(actEl.dataset.name);
-  else if (act === "target-del") deleteTarget(actEl.dataset.name);
+  else if (act === "target-del") {
+    const name = actEl.dataset.name;
+    KitUI.confirmInline(actEl, "Confirm?", function () { deleteTarget(name); });
+  }
   else if (act === "target-open-app") openAppTarget(actEl.dataset.name);
   else if (act === "target-authz") openAuthzPanel(actEl.dataset.name);
   else if (act === "authz-close") document.getElementById("authz-card").classList.add("hidden");
   else if (act === "req-inspect") inspectRequest(actEl.dataset.id);
   else if (act === "req-detail-close") document.getElementById("req-detail-card").classList.add("hidden");
   else if (act === "req-approve") decideRequest(actEl.dataset.id, "approve");
-  else if (act === "req-deny") decideRequest(actEl.dataset.id, "deny");
+  else if (act === "req-deny") {
+    const id = actEl.dataset.id;
+    KitUI.confirmInline(actEl, "Confirm?", function () { decideRequest(id, "deny"); });
+  }
   else if (act === "c-banner-close") document.getElementById("c-token-banner").classList.add("hidden");
   else if (act === "conn-roles") openConnectorRoles(actEl.dataset.name);
   else if (act === "c-roles-close") document.getElementById("c-roles-card").classList.add("hidden");
-  else if (act === "conn-revoke") revokeConnector(actEl.dataset.name);
-  else if (act === "sess-kill") killSession(actEl.dataset.id);
+  else if (act === "conn-revoke") {
+    const name = actEl.dataset.name;
+    KitUI.confirmInline(actEl, "Confirm?", function () { revokeConnector(name); });
+  }
+  else if (act === "sess-kill") {
+    const id = actEl.dataset.id;
+    KitUI.confirmInline(actEl, "Confirm?", function () { killSession(id); });
+  }
   else if (act === "sess-rec") viewRecording(actEl.dataset.id);
   else if (act === "rec-close") document.getElementById("rec-card").classList.add("hidden");
   else if (act === "tk-banner-close") document.getElementById("tk-banner").classList.add("hidden");
-  else if (act === "tok-revoke") revokeToken(actEl.dataset.id);
+  else if (act === "tok-revoke") {
+    const id = actEl.dataset.id;
+    KitUI.confirmInline(actEl, "Confirm?", function () { revokeToken(id); });
+  }
   else if (act === "audit-verify") verifyAudit();
   else if (act === "audit-reanchor-open") openReanchorPanel();
   else if (act === "reanchor-close") document.getElementById("reanchor-card").classList.add("hidden");
   else if (act === "focus-target-form") {
-    const el = document.getElementById("t-name");
-    if (el) { el.scrollIntoView({ behavior: "smooth", block: "center" }); el.focus(); }
+    resetTargetForm();
+    KitUI.openPanel("target-form-panel");
   } else if (act === "clear-target-search") {
     state.targetSearch = "";
     const el = document.getElementById("t-search");
@@ -1751,11 +1796,9 @@ document.addEventListener("click", function (ev) {
     });
     renderSessions();
   } else if (act === "focus-conn-form") {
-    const el = document.getElementById("c-name");
-    if (el) { el.scrollIntoView({ behavior: "smooth", block: "center" }); el.focus(); }
+    KitUI.openPanel("conn-form-panel");
   } else if (act === "focus-token-form") {
-    const el = document.getElementById("tk-sub");
-    if (el) { el.scrollIntoView({ behavior: "smooth", block: "center" }); el.focus(); }
+    KitUI.openPanel("token-form-panel");
   } else if (act === "clear-aud-filter") {
     state.audOutcome = "all";
     state.audSearch = "";
@@ -1768,7 +1811,18 @@ document.addEventListener("click", function (ev) {
 });
 
 KitUI.initTheme("door_theme");
-syncUiMode(true);
+KitUI.initShortcuts({
+  onRefresh: function () {
+    if (state.token) refreshAll();
+  },
+  onEscape: function () {
+    ["authz-card", "req-detail-card", "c-roles-card", "rec-card", "reanchor-card"].forEach(function (id) {
+      const el = document.getElementById(id);
+      if (el) el.classList.add("hidden");
+    });
+  },
+});
+syncUiMode();
 loadPublicHealth();
 if (state.token) enterApp();
 </script>

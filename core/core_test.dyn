@@ -213,6 +213,14 @@ fn test_live_audited_zero_trust_tunnel_and_audit_chain() {
   testing.expect(!vr_bad.ok && vr_bad.broken_id == 1, "door audit tamper detected")
 
   testing.expect(DoorWebUiHtml.len > 4000 && bytes.contains(DoorWebUiHtml, "/v1/sessions"), "embedded Door Web UI intact")
+  testing.expect(bytes.contains(DoorWebUiHtml, "id=\"target-form-panel\" class=\"panel\" data-closable"), "collapsible target form panel present")
+  testing.expect(bytes.contains(DoorWebUiHtml, "id=\"conn-form-panel\" class=\"panel\" data-closable"), "collapsible connector form panel present")
+  testing.expect(bytes.contains(DoorWebUiHtml, "id=\"token-form-panel\" class=\"panel\" data-closable"), "collapsible token form panel present")
+  testing.expect(bytes.contains(DoorWebUiHtml, "data-shortcut-search"), "keyboard search shortcut wired")
+  testing.expect(bytes.contains(DoorWebUiHtml, "KitUI.initShortcuts"), "KitUI.initShortcuts wired")
+  testing.expect(bytes.contains(DoorWebUiHtml, "KitUI.confirmInline"), "KitUI.confirmInline wired")
+  testing.expect(bytes.contains(DoorWebUiHtml, "actions-cell"), "single-line actions-cell wired")
+  testing.expect(!bytes.contains(DoorWebUiHtml, "confirm("), "no browser confirm() dialogs remain")
 }
 
 struct EchoSrvN {
