@@ -22,9 +22,10 @@
 ## Commands
 
 ```text
+door init     [door.dcf]
 door server   [--config door.dcf] [--admin-token TOK] [--bind ADDR] [--port 9200] [--tunnel-port 9202]
               [--connector-port 9203] [--connector-heartbeat 10] [--tls-cert C --tls-key K]
-              [--dial-addr URL] [--audit-anchor FILE] [--dev] [--ui]
+              [--dial-addr URL] [--audit-anchor FILE] [--dev] [--ui|--no-ui]
 door targets  list | add <name> <host:port> [--protocol P] [--roles R] [--require-approval] [--via c1,c2] | rm <name>
 door connect  <target> [--listen-port 19222] [--once] [--udp] [--udp-idle 60] [--via-dial] [--cert-ttl 300] [--reason TEXT] [--cert FILE] [--wait 300|--no-wait] [--request ID]
 door sessions list|kill|recording <id>
@@ -35,7 +36,10 @@ door connector create <name> [--roles R1,R2] | list | revoke <name> | roles <nam
 door connector run --gateway HOST:PORT --allow [udp:]CIDR|IP|[IPv6]|HOST:PORTS,... [--token-file F]
               [--client-tunnels [udp:]TARGET=127.0.0.1:PORT,...] [--ca F | --pin sha256:HEX] [--insecure-dev] [--max-backoff 30]
 door validate <door.dcf>
-door schemas
+door schemas  [DIR]
+door completions <bash|zsh|fish>
+door self-update [VERSION] [--check] [--force]
+door version  (-V, --version)
 ```
 
 `door <command> --help` (or `-h`) prints that command's usage and exits `0` without doing anything else: no state database, no listener, no call to the gateway. `door help <command>` does the same.

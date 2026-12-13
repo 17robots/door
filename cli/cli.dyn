@@ -84,7 +84,7 @@ pub fn run(arena: *mem.Arena, args: [][]const u8) i32 {
   // `--help` / `-h` on any subcommand prints its usage and exits before any side effect
   // (no state DB, no listener, no gateway call). self-update has its own --help.
   if bytes.equal(cmd, "help") && rest.len > 0 && print_command_usage(rest[0]) { return 0 }
-  if wants_help(rest) && !bytes.equal(cmd, "self-update") && !bytes.equal(cmd, "schemas") && print_command_usage(cmd) { return 0 }
+  if wants_help(rest) && !bytes.equal(cmd, "self-update") && !bytes.equal(cmd, "schemas") && !bytes.equal(cmd, "completions") && print_command_usage(cmd) { return 0 }
   // A peer that vanishes mid-write (OpenSSL writes with plain send) must be an error, not a signal.
   core.ignore_sigpipe()
   // How every client command checks the gateway's TLS certificate (https:// servers).
@@ -99,13 +99,14 @@ pub fn run(arena: *mem.Arena, args: [][]const u8) i32 {
     print_usage()
     return 0
   }
-  if bytes.equal(cmd, "version") || bytes.equal(cmd, "--version") {
+  if bytes.equal(cmd, "version") || bytes.equal(cmd, "--version") || bytes.equal(cmd, "-V") {
     console.println("door {}", core.door_version())
     return 0
   }
   if bytes.equal(cmd, "self-update") {
     return kit.run_self_update(arena, "17robots/door", "door", core.door_version(), SelfUpdateMinSigned, rest, "Restart running door servers to pick up the new binary.")
   }
+  if bytes.equal(cmd, "init") { return cmd_init(rest) }
   if bytes.equal(cmd, "server") { return cmd_server(arena, rest) }
   if bytes.equal(cmd, "targets") { return cmd_targets(arena, rest) }
   if bytes.equal(cmd, "connect") { return cmd_connect(arena, rest) }
@@ -116,6 +117,7 @@ pub fn run(arena: *mem.Arena, args: [][]const u8) i32 {
   if bytes.equal(cmd, "audit") { return cmd_audit(arena, rest) }
   if bytes.equal(cmd, "schemas") { return cmd_schemas(arena, rest) }
   if bytes.equal(cmd, "validate") { return cmd_validate(arena, rest) }
+  if bytes.equal(cmd, "completions") { return cmd_completions(arena, rest) }
 
   console.eprintln("error: unknown command '{}'", cmd)
   print_usage()
@@ -126,7 +128,8 @@ fn print_usage() {
   console.println("door {} — Zero-Trust Identity-Aware Access Gateway (SSH/DB/TCP/HTTP)", core.door_version())
   console.println("")
   console.println("Usage:")
-  console.println("  door server   [--config door.dcf] [--port 9200] [--tunnel-port 9202] [--connector-port 9203] [--tls-cert C --tls-key K] [--dial-addr URL] [--audit-anchor FILE] [--dev] [--ui]")
+  console.println("  door init     [door.dcf]")
+  console.println("  door server   [--config door.dcf] [--port 9200] [--tunnel-port 9202] [--connector-port 9203] [--tls-cert C --tls-key K] [--dial-addr URL] [--audit-anchor FILE] [--dev] [--ui|--no-ui]")
   console.println("  door targets  list | add <name> <host:port> [--via c1,c2] ... | rm <name>")
   console.println("  door connect  <target> [--listen-port 19222] [--once] [--udp] [--udp-idle 60] [--via-dial] [--reason TEXT] [--cert FILE] [--wait 300|--no-wait] [--request ID]")
   console.println("  door connector create <name> [--roles R] | list | revoke <name> | roles <name> [R1,R2]")
@@ -137,7 +140,9 @@ fn print_usage() {
   console.println("  door audit    [--verify] | reanchor --confirm <head_hash>")
   console.println("  door validate <door.dcf>")
   console.println("  door schemas  [DIR]")
+  console.println("  door completions <bash|zsh|fish>")
   console.println("  door self-update [VERSION] [--check] [--force]")
+  console.println("  door version  (-V, --version)")
   console.println("")
   console.println("Client TLS (https:// gateways): --ca FILE | DOOR_CA, --pin sha256:HEX | DOOR_PIN (default: system roots)")
 }
@@ -151,13 +156,21 @@ fn wants_help(args: [][]const u8) bool {
 
 // Usage for one subcommand; false for an unknown command.
 fn print_command_usage(cmd: str) bool {
+  if bytes.equal(cmd, "init") {
+    console.println("usage: door init [door.dcf]")
+    console.println("")
+    console.println("Creates a minimal starter door.dcf with an admin role and a sample HTTP target.")
+    console.println("Refuses to overwrite an existing file.")
+    return true
+  }
   if bytes.equal(cmd, "server") {
     console.println("usage: door server [--config door.dcf] [--bind 127.0.0.1] [--port 9200] [--tunnel-port 9202]")
     console.println("                   [--connector-port 9203 (0 disables)] [--connector-heartbeat 10] [--state .door/gateway.db]")
     console.println("                   [--tls-cert C --tls-key K] [--admin-token T | DOOR_ADMIN_TOKEN] [--dial-addr URL]")
-    console.println("                   [--dial-ca-pubkey B64] [--audit-anchor FILE] [--dev] [--ui]")
+    console.println("                   [--dial-ca-pubkey B64] [--audit-anchor FILE] [--dev] [--ui|--no-ui]")
     console.println("")
     console.println("Runs the gateway: HTTP API, tunnel port and connector port. Creates the state DB if missing.")
+    console.println("--dev sets the dev admin token and auto-enables the Web UI (pass --no-ui to disable it).")
     return true
   }
   if bytes.equal(cmd, "targets") {
@@ -219,8 +232,16 @@ fn print_command_usage(cmd: str) bool {
     console.println("usage: door schemas [DIR]   (writes the DCF schema under $HOME/.door/schemas or DIR)")
     return true
   }
-  if bytes.equal(cmd, "version") || bytes.equal(cmd, "--version") {
-    console.println("usage: door version")
+  if bytes.equal(cmd, "completions") {
+    console.println("usage: door completions <bash|zsh|fish>")
+    console.println("  Prints a shell tab-completion script to stdout.")
+    console.println("  bash: eval \"$(door completions bash)\"")
+    console.println("  zsh:  eval \"$(door completions zsh)\"")
+    console.println("  fish: door completions fish | source")
+    return true
+  }
+  if bytes.equal(cmd, "version") || bytes.equal(cmd, "--version") || bytes.equal(cmd, "-V") {
+    console.println("usage: door version | --version | -V")
     return true
   }
   if bytes.equal(cmd, "help") || bytes.equal(cmd, "-h") || bytes.equal(cmd, "--help") {
@@ -264,7 +285,7 @@ fn cmd_server(arena: *mem.Arena, args: [][]const u8) i32 {
   tls_cert := find_flag(args, "--tls-cert", env_or(arena, "DOOR_TLS_CERT", ""))
   tls_key := find_flag(args, "--tls-key", env_or(arena, "DOOR_TLS_KEY", ""))
   dev_mode := has_flag(args, "--dev")
-  ui_on := has_flag(args, "--ui") || dev_mode
+  ui_on := (has_flag(args, "--ui") || dev_mode) && !has_flag(args, "--no-ui")
   // The admin token may come from the environment so it stays out of the process arguments.
   admin_tok := find_flag(args, "--admin-token", env_or(arena, "DOOR_ADMIN_TOKEN", ""))
   if admin_tok.len == 0 && dev_mode { admin_tok = "door-dev-admin" }
@@ -1079,6 +1100,117 @@ fn cmd_audit(arena: *mem.Arena, args: [][]const u8) i32 {
   return 0
 }
 
+
+fn cmd_init(args: [][]const u8) i32 {
+  path: str = "door.dcf"
+  have_path := false
+  for a in args {
+    if bytes.equal(a, "--help") || bytes.equal(a, "-h") {
+      _ = print_command_usage("init")
+      return 0
+    }
+    if bytes.starts_with(a, "-") {
+      console.eprintln("error: unknown flag '{}' for init", a)
+      _ = print_command_usage("init")
+      return 2
+    }
+    if have_path {
+      console.eprintln("error: unexpected argument '{}'", a)
+      _ = print_command_usage("init")
+      return 2
+    }
+    path = a
+    have_path = true
+  }
+  rc := core.write_starter_config(path)
+  if rc == core.InitExists {
+    console.eprintln("error: '{}' already exists; refusing to overwrite", path)
+    return 1
+  }
+  if rc != core.InitOk {
+    console.eprintln("error: failed to write '{}'", path)
+    return 1
+  }
+  console.println("created {} — validate with `door validate {}` and start with `door server --dev --config {}`", path, path, path)
+  return 0
+}
+
+fn cmd_completions(arena: *mem.Arena, args: [][]const u8) i32 {
+  cmds: [15]kit.CompletionCmd = [
+    kit.CompletionCmd{ name: "init", desc: "Create a starter door.dcf configuration" },
+    kit.CompletionCmd{ name: "server", desc: "Run the Door zero-trust access gateway" },
+    kit.CompletionCmd{ name: "targets", desc: "List, add, or remove access targets" },
+    kit.CompletionCmd{ name: "connect", desc: "Open an audited local tunnel to a target" },
+    kit.CompletionCmd{ name: "connector", desc: "Manage or run outbound private-network connectors" },
+    kit.CompletionCmd{ name: "sessions", desc: "List, kill, or inspect session recordings" },
+    kit.CompletionCmd{ name: "requests", desc: "List, show, approve, or deny JIT access requests" },
+    kit.CompletionCmd{ name: "token", desc: "Create, list, or revoke RBAC access tokens" },
+    kit.CompletionCmd{ name: "audit", desc: "Inspect, verify, or reanchor the SHA-256 audit chain" },
+    kit.CompletionCmd{ name: "validate", desc: "Validate a door.dcf configuration file" },
+    kit.CompletionCmd{ name: "schemas", desc: "Write DCF schemas for editor LSP support" },
+    kit.CompletionCmd{ name: "completions", desc: "Generate bash, zsh, or fish shell completions" },
+    kit.CompletionCmd{ name: "self-update", desc: "Upgrade door to the latest signed release" },
+    kit.CompletionCmd{ name: "version", desc: "Print the door version" },
+    kit.CompletionCmd{ name: "help", desc: "Show help for door or a subcommand" },
+  ]
+  flags: [49]str = [
+    "--config",
+    "--bind",
+    "--port",
+    "--tunnel-port",
+    "--connector-port",
+    "--connector-heartbeat",
+    "--state",
+    "--tls-cert",
+    "--tls-key",
+    "--admin-token",
+    "--dial-addr",
+    "--dial-ca-pubkey",
+    "--audit-anchor",
+    "--dev",
+    "--ui",
+    "--no-ui",
+    "--server",
+    "--token",
+    "--cert",
+    "--ca",
+    "--pin",
+    "--protocol",
+    "--roles",
+    "--require-approval",
+    "--via",
+    "--listen-port",
+    "--once",
+    "--udp",
+    "--udp-idle",
+    "--via-dial",
+    "--dial-token",
+    "--subject",
+    "--cert-ttl",
+    "--reason",
+    "--wait",
+    "--no-wait",
+    "--request",
+    "--ttl",
+    "--no-expiry",
+    "--gateway",
+    "--allow",
+    "--client-tunnels",
+    "--token-file",
+    "--max-backoff",
+    "--insecure-dev",
+    "--verify",
+    "--confirm",
+    "--check",
+    "--force",
+  ]
+  spec := kit.CompletionSpec{
+    tool: "door",
+    commands: cmds[..],
+    flags: flags[..],
+  }
+  return kit.run_completions_cmd(arena, &spec, args)
+}
 
 fn cmd_schemas(arena: *mem.Arena, args: [][]const u8) i32 {
   files: [1]kit.SchemaFile = [

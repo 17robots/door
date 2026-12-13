@@ -127,7 +127,7 @@ help_check() {
   [ "$EXIT_RC" = "0" ] || fail "door $* exited $EXIT_RC: $(cat "$TMP/help.out")"
   grep -i 'usage' "$TMP/help.out" >/dev/null || fail "door $* printed no usage"
 }
-for c in server targets connect sessions requests token connector audit validate schemas version help; do
+for c in init server targets connect sessions requests token connector audit validate schemas completions version help; do
   help_check "$c" --help
   help_check "$c" -h
 done

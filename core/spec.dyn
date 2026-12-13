@@ -332,6 +332,18 @@ pub fn valid_dial_address(addr: str) bool {
   return port > 0
 }
 
+pub const StarterConfigSrc: str = "//@schema $door/config\n// Starter door gateway configuration. Validate with `door validate door.dcf`\n// and start locally with `door server --dev --config door.dcf`.\n\nname = \"door-gateway\"\n\nroles {\n  admin {\n    subjects = [\"root\"]\n  }\n}\n\ntargets {\n  \"demo-app\" {\n    protocol = \"http\"\n    address = \"127.0.0.1:8080\"\n    description = \"Sample HTTP web application\"\n    max_session_secs = 3600\n    require_approval = false\n    record_session = true\n    allowed_roles = [\"admin\"]\n  }\n}\n"
+
+pub const InitOk: u8 = 0
+pub const InitExists: u8 = 1
+pub const InitWriteErr: u8 = 2
+
+pub fn write_starter_config(path: str) u8 {
+  if fs.exists(path) { return InitExists }
+  fs.write_all(path, StarterConfigSrc) catch { return InitWriteErr }
+  return InitOk
+}
+
 pub fn load_door_config_file(arena: *mem.Arena, path: str) DoorLoadResult {
   raw := fs.read_all(arena, path, 4 * mem.MiB) catch {
     return DoorLoadResult{ ok: false, error: strings.format(arena, "cannot read door config '{}'", path) }
