@@ -1,6 +1,5 @@
 // `door server --bind`: the one address the API, tunnel and connector ports listen on.
 
-use "core/bytes"
 use "core/io"
 use "heap/mem"
 use "heap/strings"
@@ -20,14 +19,14 @@ pub struct BindAddr {
 /// and anything else fail.
 pub fn parse_bind_addr(text: str) BindAddr! {
   b := BindAddr{}
-  if bytes.equal(text, "localhost") {
+  if text == "localhost" {
     b.ip.bytes[0] = 127
     b.ip.bytes[3] = 1
     b.ip.length = 4
     return b
   }
-  if bytes.contains(text, "%") { fail }
-  if bytes.contains(text, ":") {
+  if strings.contains(text, "%") { fail }
+  if strings.contains(text, ":") {
     v6 := try dns.parse_ipv6_literal(text)
     b.ipv6 = true
     for i in 0..16 { b.ip.bytes[i] = v6.bytes[i] }
@@ -99,18 +98,16 @@ pub fn bind_probe(b: *const BindAddr) !io.IoErr {
 /// Connects to `b` at `port` and closes at once, to wake a thread blocked in accept. A wildcard
 /// address is reached through loopback.
 pub fn bind_wake(b: *const BindAddr, port: u16) {
-  empty_c := net.Connection{}
-  w := empty_c
+  w := net.Connection{}
   if b.ipv6 {
     raw: [16]u8
     for i in 0..16 { raw[i] = b.ip.bytes[i] }
     if bind_is_wildcard(b) { raw[15] = 1 }
     a6 := socket.ipv6(raw, port, 0)
-    w = net.connect_tcp_ipv6(&a6) catch empty_c
+    w = net.connect_tcp_ipv6(&a6) catch .{}
   } else {
-    a4 := bind_ipv4(b, port)
-    if bind_is_wildcard(b) { a4 = socket.ipv4(127, 0, 0, 1, port) }
-    w = net.connect_tcp_ipv4(&a4) catch empty_c
+    a4 := if bind_is_wildcard(b) { socket.ipv4(127, 0, 0, 1, port) } else { bind_ipv4(b, port) }
+    w = net.connect_tcp_ipv4(&a4) catch .{}
   }
   if w.descriptor > 0 { net.connection_close(&w) }
 }

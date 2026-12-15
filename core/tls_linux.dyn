@@ -74,7 +74,7 @@ fn c_text(arena: *mem.Arena, p: *const u8) str {
   raw := #slice(p, 512)
   n: usize = 0
   for n < 512 && raw[n] != 0 { n += 1 }
-  return strings.clone(arena, raw[..n])
+  return strings.clone(arena, #cast(str, raw[..n]))
 }
 
 fn is_ipv4_literal(s: str) bool {
@@ -130,7 +130,7 @@ pub fn tls_server_ctx_pin(arena: *mem.Arena, ctx: rawptr) str {
 // Returns "" on success, else why it failed.
 pub fn tls_stream_accept(arena: *mem.Arena, s: *DoorStream, ctx: rawptr, timeout_ns: i64) str {
   fd := s.conn.descriptor
-  ssl := tls.server_connection_alloc(ctx, #cast(i32, fd)) catch { return "TLS setup failed" }
+  ssl := tls.server_connection_alloc(ctx, fd) catch { return "TLS setup failed" }
   socket.nonblocking(fd, true) catch {}
   start := time.monotonic_ns()
   for {
@@ -146,8 +146,7 @@ pub fn tls_stream_accept(arena: *mem.Arena, s: *DoorStream, ctx: rawptr, timeout
       tls.connection_release(&ssl)
       return "TLS handshake timed out"
     }
-    ev := socket.PollReadable
-    if w == .Write { ev = socket.PollWritable }
+    ev := if w == .Write { socket.PollWritable } else { socket.PollReadable }
     _ = socket.wait(fd, ev, left) catch 0
   }
   s.tls = ssl
@@ -159,7 +158,7 @@ pub fn tls_stream_accept(arena: *mem.Arena, s: *DoorStream, ctx: rawptr, timeout
 // Process-wide cached client SSL_CTX instances for default system CAs (verify_chain=true)
 // and pin-only mode (verify_chain=false), avoiding SSL_CTX_new + reloading the OS CA bundle
 // on every outbound TLS connection. Custom --ca files still create a fresh context.
-client_ctx_lock: sync.Mutex = sync.Mutex{}
+client_ctx_lock: sync.Mutex = .{}
 cached_client_ctx_verify: rawptr = nil
 cached_client_ctx_noverify: rawptr = nil
 
@@ -266,7 +265,7 @@ fn client_ssl_check(arena: *mem.Arena, cs: *const ClientSsl, opts: *const Client
     got := spki_sha256_hex(arena, peer)
     if peer != nil { c_x509_free(peer) }
     want := hex_encode(arena, opts.pin[..])
-    if got.len == 0 || !equal_constant_time(got, want) {
+    if got.len == 0 || !equal_constant_time_str(got, want) {
       return strings.format(arena, "server certificate pin mismatch: server presented sha256:{}, expected sha256:{}", got, want)
     }
   }
@@ -305,8 +304,7 @@ pub fn tls_stream_connect(arena: *mem.Arena, s: *DoorStream, opts: *const Client
       client_ssl_release(&cs)
       return "TLS handshake timed out (is the server speaking TLS?)"
     }
-    ev := socket.PollReadable
-    if e == SslErrorWantWrite { ev = socket.PollWritable }
+    ev := if e == SslErrorWantWrite { socket.PollWritable } else { socket.PollReadable }
     _ = socket.wait(fd, ev, left) catch 0
   }
   chk := client_ssl_check(arena, &cs, opts)
@@ -324,8 +322,7 @@ pub fn tls_stream_connect(arena: *mem.Arena, s: *DoorStream, opts: *const Client
 // --- Stream I/O (nonblocking socket, TLS calls serialized by io_lock) ---
 
 pub fn tls_stream_read(s: *DoorStream, dst: []u8, timeout_ns: i64) StreamRead!io.IoErr {
-  start: i64 = 0
-  if timeout_ns >= 0 { start = time.monotonic_ns() }
+  start: i64 = if timeout_ns >= 0 { time.monotonic_ns() } else { 0 }
   for {
     failed := false
     err_v: io.IoErr = .System(0)
@@ -334,26 +331,25 @@ pub fn tls_stream_read(s: *DoorStream, dst: []u8, timeout_ns: i64) StreamRead!io
     att := tls.read(s.tls, dst) catch err {
       failed = true
       err_v = err
-      break tls.Attempt{}
+      break .{}
     }
     if !failed && att.want == .Read {
       has_buffered = c_ssl_pending(s.tls) > 0 || c_ssl_has_pending(s.tls) > 0
     }
     sync.unlock(&s.io_lock)
     if failed { fail err_v }
-    if att.want == .Nothing { return StreamRead{ count: att.count } }
+    if att.want == .Nothing { return .{ count: att.count } }
     if has_buffered { continue }
-    ev := socket.PollReadable
-    if att.want == .Write { ev = socket.PollWritable }
+    ev := if att.want == .Write { socket.PollWritable } else { socket.PollReadable }
     wait_ns := TlsWaitSlice
     if timeout_ns >= 0 {
       left := timeout_ns - (time.monotonic_ns() - start)
-      if left <= 0 { return StreamRead{ timed_out: true } }
+      if left <= 0 { return .{ timed_out: true } }
       if left < wait_ns { wait_ns = left }
     }
     _ = try socket.wait(s.conn.descriptor, ev, wait_ns)
   }
-  return StreamRead{}
+  return .{}
 }
 
 pub fn tls_stream_write_all(s: *DoorStream, data: []const u8) !io.IoErr {
@@ -365,7 +361,7 @@ pub fn tls_stream_write_all(s: *DoorStream, data: []const u8) !io.IoErr {
     att := tls.write(s.tls, data[sent..]) catch err {
       failed = true
       err_v = err
-      break tls.Attempt{}
+      break .{}
     }
     sync.unlock(&s.io_lock)
     if failed { fail err_v }
@@ -374,8 +370,7 @@ pub fn tls_stream_write_all(s: *DoorStream, data: []const u8) !io.IoErr {
       sent += att.count
       continue
     }
-    ev := socket.PollWritable
-    if att.want == .Read { ev = socket.PollReadable }
+    ev := if att.want == .Read { socket.PollReadable } else { socket.PollWritable }
     _ = try socket.wait(s.conn.descriptor, ev, TlsWaitSlice)
   }
 }
@@ -423,7 +418,7 @@ fn api_tls_close(handle: rawptr) {
   }
 }
 
-fn api_tls_dial(arena: *mem.Arena, user: rawptr, conn: *net.Connection, host: []const u8) http.TlsTransport!io.IoErr {
+fn api_tls_dial(arena: *mem.Arena, user: rawptr, conn: *net.Connection, host: str) http.TlsTransport!io.IoErr {
   opts := #cast(*const ClientTlsOpts, user)
   cs := client_ssl_new(arena, opts, conn.descriptor, host)
   if cs.error.len > 0 {
@@ -446,7 +441,7 @@ fn api_tls_dial(arena: *mem.Arena, user: rawptr, conn: *net.Connection, host: []
   if !cs.cached_ctx { c_ssl_ctx_free(cs.ctx) }
   holder := mem.push<ApiTlsConn>(arena)
   holder.ssl = cs.ssl
-  return http.TlsTransport{
+  return .{
     handle: #cast(rawptr, holder),
     reader: tls.reader(&holder.ssl),
     writer: tls.writer(&holder.ssl),

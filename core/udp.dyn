@@ -32,7 +32,6 @@ use "core/sync/atomic"
 use "heap/mem"
 use "heap/strings"
 use "std/console"
-use "std/net"
 use "std/net/socket"
 use "std/sync"
 use "std/thread/posix"
@@ -53,27 +52,15 @@ pub const UdpPendingBytes: usize = 32768
 // How often a pump reading a UDP socket checks whether the other direction ended.
 const UdpPollSlice: i64 = 200 * time.Millisecond
 
-fn eq_fold(a: str, b: str) bool {
-  if a.len != b.len { return false }
-  for i in 0..a.len {
-    x := a[i]
-    y := b[i]
-    if x >= 'A' && x <= 'Z' { x = x + 32 }
-    if y >= 'A' && y <= 'Z' { y = y + 32 }
-    if x != y { return false }
-  }
-  return true
-}
-
 // Whether a target with this `protocol` carries UDP: "udp" (UDP only) or "tcp+udp".
 pub fn protocol_allows_udp(protocol: str) bool {
-  p := trim_ascii(protocol)
-  return eq_fold(p, "udp") || eq_fold(p, "tcp+udp")
+  p := strings.trim(protocol)
+  return strings.equal_ascii_fold(p, "udp") || strings.equal_ascii_fold(p, "tcp+udp")
 }
 
 // Whether a target with this `protocol` carries TCP: every protocol except "udp".
 pub fn protocol_allows_tcp(protocol: str) bool {
-  return !eq_fold(trim_ascii(protocol), "udp")
+  return !strings.equal_ascii_fold(strings.trim(protocol), "udp")
 }
 
 // --- Framing ---
@@ -114,7 +101,7 @@ pub fn udp_decode_step(d: *UdpFrameDecoder, input: []const u8) UdpDecodeStep {
   i: usize = 0
   for {
     if d.hdr_len < 2 {
-      if i >= input.len { return UdpDecodeStep{ consumed: i } }
+      if i >= input.len { return .{ consumed: i } }
       d.hdr[d.hdr_len] = input[i]
       d.hdr_len += 1
       i += 1
@@ -124,7 +111,7 @@ pub fn udp_decode_step(d: *UdpFrameDecoder, input: []const u8) UdpDecodeStep {
       d.skipping = d.want > MaxUdpDatagram || d.want > d.buf.len
     }
     if d.have < d.want {
-      if i >= input.len { return UdpDecodeStep{ consumed: i } }
+      if i >= input.len { return .{ consumed: i } }
       n := d.want - d.have
       if n > input.len - i { n = input.len - i }
       if !d.skipping {
@@ -132,16 +119,16 @@ pub fn udp_decode_step(d: *UdpFrameDecoder, input: []const u8) UdpDecodeStep {
       }
       d.have += n
       i += n
-      if d.have < d.want { return UdpDecodeStep{ consumed: i } }
+      if d.have < d.want { return .{ consumed: i } }
     }
     d.hdr_len = 0
     if d.skipping {
       d.skipping = false
-      return UdpDecodeStep{ consumed: i, oversized: true, len: d.want }
+      return .{ consumed: i, oversized: true, len: d.want }
     }
-    return UdpDecodeStep{ consumed: i, frame: true, len: d.want }
+    return .{ consumed: i, frame: true, len: d.want }
   }
-  return UdpDecodeStep{ consumed: i }
+  return .{ consumed: i }
 }
 
 // --- UDP sockets ---
@@ -174,8 +161,7 @@ fn ipv4_of_text(text: str, out: *[4]u8) bool {
 pub fn udp_connect_v4(addr: str) isize!io.IoErr {
   hp := parse_host_port(addr)
   if hp.port == 0 { fail .InvalidInput }
-  host := hp.host
-  if bytes.equal(host, "localhost") { host = "127.0.0.1" }
+  host := if hp.host == "localhost" { "127.0.0.1" } else { hp.host }
   ip: [4]u8
   if !ipv4_of_text(host, &ip) { fail .InvalidInput }
   sa := socket.ipv4(ip[0], ip[1], ip[2], ip[3], hp.port)
@@ -383,12 +369,11 @@ pub fn udp_relay(arena: *mem.Arena, client: *DoorStream, up: *DoorStream, up_fd:
   p_in := UdpPump{ lock: sync.mutex(), src: client, src_fd: -1, dst: up, dst_fd: up_fd, stop: &stop, record: record, rec_buf: rec_in }
   p_out := UdpPump{ lock: sync.mutex(), src: up, src_fd: up_fd, dst: client, dst_fd: -1, stop: &stop, record: record, rec_buf: rec_out }
   sync.lock(&p_in.lock)
-  no_t: *posix.Thread = nil
-  th := posix.spawn<UdpPump>(arena, udp_pump_loop, &p_in, thread.SpawnOptions{ stack_size: 256 * mem.KiB }) catch no_t
+  th := posix.spawn<UdpPump>(arena, udp_pump_loop, &p_in, .{ stack_size: 256 * mem.KiB }) catch nil
   sync.unlock(&p_in.lock)
   if th == nil {
     stream_shutdown(client)
-    return UdpRelayResult{}
+    return .{}
   }
   _ = udp_pump_loop(&p_out)
   stream_shutdown(client)
@@ -396,7 +381,7 @@ pub fn udp_relay(arena: *mem.Arena, client: *DoorStream, up: *DoorStream, up_fd:
   _ = posix.join(th) catch {}
   sync.lock(&p_in.lock)
   sync.unlock(&p_in.lock)
-  return UdpRelayResult{
+  return .{
     bytes_in: p_in.bytes_moved,
     bytes_out: p_out.bytes_moved,
     datagrams_in: p_in.datagrams,
@@ -590,8 +575,7 @@ fn peer_offer_locked(t: *UdpPeerTable, idx: usize, data: []const u8, now: i64) u
   p.writing = false
   if p.state != UdpPeerReady { sync.condition_broadcast(&t.cond) }
   sync.unlock(&t.lock)
-  if !ok { return UdpOfferDropped }
-  return UdpOfferSent
+  return if ok { UdpOfferSent } else { UdpOfferDropped }
 }
 
 // Sends one datagram from local peer `idx` toward its target: framed onto its tunnel when it
@@ -703,10 +687,9 @@ fn udp_peer_thread(ctx: *UdpPeerCtx) {
     }
   } else {
     conn_ok := true
-    empty_c := net.Connection{}
     gconn := dial_host_port(arena, ctx.tunnel_addr) catch {
       conn_ok = false
-      break empty_c
+      break .{}
     }
     if conn_ok {
       stream_init_plain(&gw, gconn)
@@ -758,8 +741,7 @@ pub fn udp_peer_spawn_client(t: *UdpPeerTable, idx: isize, agent: *ConnectorAgen
   ctx.target = strings.clone(a, target)
   ctx.ready_lock = sync.mutex()
   sync.lock(&ctx.ready_lock)
-  no_t: *posix.Thread = nil
-  th := posix.spawn<UdpPeerCtx>(a, udp_peer_thread, ctx, thread.SpawnOptions{ stack_size: 256 * mem.KiB }) catch no_t
+  th := posix.spawn<UdpPeerCtx>(a, udp_peer_thread, ctx, .{ stack_size: 256 * mem.KiB }) catch nil
   sync.unlock(&ctx.ready_lock)
   if th == nil {
     thread_arena_release(a)
@@ -795,8 +777,7 @@ pub fn udp_peer_spawn(
   ctx.agent = nil
   ctx.ready_lock = sync.mutex()
   sync.lock(&ctx.ready_lock)
-  no_t: *posix.Thread = nil
-  th := posix.spawn<UdpPeerCtx>(a, udp_peer_thread, ctx, thread.SpawnOptions{ stack_size: 256 * mem.KiB }) catch no_t
+  th := posix.spawn<UdpPeerCtx>(a, udp_peer_thread, ctx, .{ stack_size: 256 * mem.KiB }) catch nil
   sync.unlock(&ctx.ready_lock)
   if th == nil {
     thread_arena_release(a)
@@ -816,18 +797,18 @@ pub struct UdpRecv {
 // `buf` minus one byte shows up as count == buf.len (truncated): treat it as oversized.
 pub fn udp_local_recv(fd: isize, buf: []u8, from: *socket.Address, timeout_ns: i64) UdpRecv {
   ev: i16 = socket.wait(fd, socket.PollReadable, timeout_ns) catch -1
-  if ev < 0 { return UdpRecv{} }
-  if ev == 0 { return UdpRecv{ timed_out: true } }
+  if ev < 0 { return .{} }
+  if ev == 0 { return .{ timed_out: true } }
   alen: u32 = 0
   ok := true
   n := socket.receive_from(fd, buf, 0, from.bytes[..], &alen) catch {
     ok = false
     break 0
   }
-  if !ok { return UdpRecv{ timed_out: true } }
+  if !ok { return .{ timed_out: true } }
   from.length = alen
   if from.length > from.bytes.len { from.length = from.bytes.len }
-  return UdpRecv{ count: n, ok: true }
+  return .{ count: n, ok: true }
 }
 
 pub fn udp_addr_text(arena: *mem.Arena, a: *const socket.Address) str {

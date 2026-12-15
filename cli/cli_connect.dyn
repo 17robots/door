@@ -1,7 +1,6 @@
 // `door connect`: local TCP and UDP tunnel listeners, session authorization,
 // Dial Ed25519 access-certificate minting, and JIT break-glass approval polling.
 
-use "core/bytes"
 use "core/parse"
 use json "heap/encoding/json"
 use "heap/mem"
@@ -13,15 +12,18 @@ use "std/time"
 use core "../core"
 
 fn extract_host_from_url(url: str) str {
-  s := url
-  if bytes.starts_with(s, "https://") { s = s[8..] } else if bytes.starts_with(s, "http://") { s = s[7..] }
-  sl := core.find_byte(s, '/')
-  s = s[..sl]
-  col := core.find_byte(s, ':')
-  return s[..col]
+  s := if strings.starts_with(url, "https://") {
+    url[8..]
+  } else if strings.starts_with(url, "http://") {
+    url[7..]
+  } else {
+    url
+  }
+  s = strings.cut(s, "/").before
+  return strings.cut(s, ":").before
 }
 
-fn cmd_connect(arena: *mem.Arena, args: [][]const u8) i32 {
+fn cmd_connect(arena: *mem.Arena, args: []const str) i32 {
   if args.len < 1 {
     console.eprintln("usage: door connect <target> [--once] [--via-dial] [--dial-addr URL] [--cert-ttl 300] [--listen-port 19222] [--reason TEXT] [--cert FILE] [--wait 300|--no-wait] [--request ID]")
     return 2
@@ -44,7 +46,7 @@ fn cmd_connect(arena: *mem.Arena, args: [][]const u8) i32 {
   }
 
   explicit_dial := find_flag(args, "--dial-addr", "")
-  via_dial := has_flag(args, "--via-dial") || explicit_dial.len > 0 || bytes.equal(env_or(arena, "DOOR_VIA_DIAL", ""), "1")
+  via_dial := has_flag(args, "--via-dial") || explicit_dial.len > 0 || env_or(arena, "DOOR_VIA_DIAL", "") == "1"
   if via_dial && cert.len == 0 {
     dial_addr := explicit_dial
     if dial_addr.len == 0 { dial_addr = env_or(arena, "DIAL_ADDR", "http://127.0.0.1:8200") }
@@ -118,8 +120,7 @@ fn cmd_connect(arena: *mem.Arena, args: [][]const u8) i32 {
   if host.len == 0 { host = "127.0.0.1" }
   taddr := strings.format(arena, "{}:{}", host, tport)
   // The tunnel port speaks TLS exactly when the API does (one --tls-cert covers both).
-  tunnel_tls: *const core.ClientTlsOpts = nil
-  if bytes.starts_with(core.trim_ascii(srv), "https://") { tunnel_tls = core.get_client_tls_options() }
+  tunnel_tls: *const core.ClientTlsOpts = if strings.starts_with(strings.trim(srv), "https://") { core.get_client_tls_options() } else { nil }
 
   // UDP: always for a udp-only target; for tcp+udp only when asked with --udp.
   if want_udp && !core.protocol_allows_udp(protocol) {
@@ -353,22 +354,23 @@ struct SessionAuth {
 fn authorize_session(arena: *mem.Arena, srv: str, tok: str, cert: str, target: str, reason: str) SessionAuth {
   body := strings.format(arena, "{{\"target\":{},\"reason\":{}}}", json.write_string(arena, target), json.write_string(arena, reason))
   resp := core.door_api_request(arena, srv, tok, cert, "POST", "/v1/sessions/authorize", body) catch {
-    return SessionAuth{ kind: AuthUnreachable }
+    return .{ kind: AuthUnreachable }
   }
+  body_str := #cast(str, resp.body)
   if resp.status == 202 {
-    jp := json.parse(arena, resp.body) catch {
-      return SessionAuth{ kind: AuthFailed, status: resp.status, body: resp.body }
+    jp := json.parse_borrowed_bytes(arena, resp.body) catch {
+      return .{ kind: AuthFailed, status: resp.status, body: body_str }
     }
-    return SessionAuth{ kind: AuthPending, status: resp.status, body: resp.body, request_id: json.get<str>(jp, "request_id") catch "" }
+    return .{ kind: AuthPending, status: resp.status, body: body_str, request_id: json.get<str>(jp, "request_id") catch "" }
   }
-  if !resp.ok { return SessionAuth{ kind: AuthFailed, status: resp.status, body: resp.body } }
-  parsed := json.parse(arena, resp.body) catch {
-    return SessionAuth{ kind: AuthFailed, status: resp.status, body: "invalid gateway response" }
+  if !resp.ok { return .{ kind: AuthFailed, status: resp.status, body: body_str } }
+  parsed := json.parse_borrowed_bytes(arena, resp.body) catch {
+    return .{ kind: AuthFailed, status: resp.status, body: "invalid gateway response" }
   }
-  return SessionAuth{
+  return .{
     kind: AuthOk,
     status: resp.status,
-    body: resp.body,
+    body: body_str,
     session_id: json.get<str>(parsed, "session_id") catch "",
     grant_token: json.get<str>(parsed, "grant_token") catch "",
     tunnel_port: json.get<i64>(parsed, "tunnel_port") catch 9202,
@@ -393,22 +395,22 @@ fn await_jit_grant(arena: *mem.Arena, srv: str, tok: str, cert: str, rid: str, w
   announced := false
   for {
     resp := core.door_api_request(arena, srv, tok, cert, "GET", path, "") catch {
-      return JitGrant{ error: strings.format(arena, "cannot reach door gateway at {}", srv) }
+      return .{ error: strings.format(arena, "cannot reach door gateway at {}", srv) }
     }
     if !resp.ok {
-      return JitGrant{ error: strings.format(arena, "request {} lookup failed (HTTP {}): {}", rid, resp.status, resp.body) }
+      return .{ error: strings.format(arena, "request {} lookup failed (HTTP {}): {}", rid, resp.status, resp.body) }
     }
-    p := json.parse(arena, resp.body) catch {
-      return JitGrant{ error: "invalid gateway response" }
+    p := json.parse_borrowed_bytes(arena, resp.body) catch {
+      return .{ error: "invalid gateway response" }
     }
     status := json.get<str>(p, "status") catch ""
-    if bytes.equal(status, "approved") {
+    if status == "approved" {
       grant := json.get<str>(p, "grant_token") catch ""
       if grant.len == 0 {
-        return JitGrant{ error: strings.format(arena, "request {} was approved but its grant was already picked up or has expired", rid) }
+        return .{ error: strings.format(arena, "request {} was approved but its grant was already picked up or has expired", rid) }
       }
       console.println("door: request {} approved", rid)
-      return JitGrant{
+      return .{
         ok: true,
         session_id: json.get<str>(p, "session_id") catch "",
         grant_token: grant,
@@ -416,11 +418,11 @@ fn await_jit_grant(arena: *mem.Arena, srv: str, tok: str, cert: str, rid: str, w
         protocol: json.get<str>(p, "protocol") catch "tcp",
       }
     }
-    if !bytes.equal(status, "pending") {
-      return JitGrant{ error: strings.format(arena, "request {} is {}", rid, status) }
+    if status != "pending" {
+      return .{ error: strings.format(arena, "request {} is {}", rid, status) }
     }
     if waited >= wait_secs {
-      return JitGrant{ error: strings.format(arena, "request {} is still pending; re-run with --request {} once approved", rid, rid) }
+      return .{ error: strings.format(arena, "request {} is still pending; re-run with --request {} once approved", rid, rid) }
     }
     if !announced {
       console.println("door: waiting up to {}s for approval of {} ...", wait_secs, rid)

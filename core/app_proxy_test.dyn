@@ -1,18 +1,17 @@
 // Unit tests for the Browser Web App Launcher & HTTP Reverse Proxy (`/app/:target[/*]`).
 
-use "core/bytes"
 use "heap/mem"
 use "std/testing"
 
 fn test_app_proxy_path_parsing() {
   p1 := parse_app_proxy_path("/app/grafana")
-  testing.expect(p1.ok && bytes.equal(p1.target, "grafana") && bytes.equal(p1.upstream_path, "/"), "bare /app/<target> maps to /")
+  testing.expect(p1.ok && p1.target == "grafana" && p1.upstream_path == "/", "bare /app/<target> maps to /")
 
   p2 := parse_app_proxy_path("/app/grafana/")
-  testing.expect(p2.ok && bytes.equal(p2.target, "grafana") && bytes.equal(p2.upstream_path, "/"), "trailing slash maps to /")
+  testing.expect(p2.ok && p2.target == "grafana" && p2.upstream_path == "/", "trailing slash maps to /")
 
   p3 := parse_app_proxy_path("/app/grafana/api/v1/dashboards")
-  testing.expect(p3.ok && bytes.equal(p3.target, "grafana") && bytes.equal(p3.upstream_path, "/api/v1/dashboards"), "nested subpath preserved")
+  testing.expect(p3.ok && p3.target == "grafana" && p3.upstream_path == "/api/v1/dashboards", "nested subpath preserved")
 
   testing.expect(!parse_app_proxy_path("/app").ok, "/app alone rejected")
   testing.expect(!parse_app_proxy_path("/app/").ok, "/app/ alone rejected")
@@ -24,8 +23,8 @@ fn test_app_proxy_upstream_addr_and_cookie_strip() {
   arena := mem.arena_alloc(0)
   defer mem.arena_release(arena)
 
-  testing.expect(bytes.equal(normalize_http_upstream_addr("127.0.0.1:8080"), "127.0.0.1:8080"), "host:port kept")
-  testing.expect(bytes.equal(normalize_http_upstream_addr("http://10.0.0.5:3000/ignored"), "10.0.0.5:3000"), "http:// prefix and path stripped")
+  testing.expect(normalize_http_upstream_addr("127.0.0.1:8080") == "127.0.0.1:8080", "host:port kept")
+  testing.expect(normalize_http_upstream_addr("http://10.0.0.5:3000/ignored") == "10.0.0.5:3000", "http:// prefix and path stripped")
   testing.expect(normalize_http_upstream_addr("https://10.0.0.5:443").len == 0, "https:// refused")
   testing.expect(normalize_http_upstream_addr("no-port").len == 0, "missing port refused")
 
@@ -33,10 +32,10 @@ fn test_app_proxy_upstream_addr_and_cookie_strip() {
   testing.expect(c1.len == 0, "only door_app_session stripped completely")
 
   c2 := strip_cookie_from_header(arena, "a=1; door_app_session=das_secret; b=2", "door_app_session")
-  testing.expect(bytes.equal(c2, "a=1; b=2"), "door_app_session stripped while preserving upstream cookies")
+  testing.expect(c2 == "a=1; b=2", "door_app_session stripped while preserving upstream cookies")
 
   c3 := strip_cookie_from_header(arena, "session=xyz; theme=dark", "door_app_session")
-  testing.expect(bytes.equal(c3, "session=xyz; theme=dark"), "unrelated cookies untouched")
+  testing.expect(c3 == "session=xyz; theme=dark", "unrelated cookies untouched")
 }
 
 fn test_app_proxy_location_rewrite() {
@@ -44,19 +43,19 @@ fn test_app_proxy_location_rewrite() {
   defer mem.arena_release(arena)
 
   r1 := rewrite_proxy_location(arena, "/login?next=/home", "myapp", "127.0.0.1:8080")
-  testing.expect(bytes.equal(r1, "/app/myapp/login?next=/home"), "root-relative redirect rewritten under /app/<target>")
+  testing.expect(r1 == "/app/myapp/login?next=/home", "root-relative redirect rewritten under /app/<target>")
 
   r2 := rewrite_proxy_location(arena, "/app/myapp/already", "myapp", "127.0.0.1:8080")
-  testing.expect(bytes.equal(r2, "/app/myapp/already"), "already-prefixed redirect not double-prefixed")
+  testing.expect(r2 == "/app/myapp/already", "already-prefixed redirect not double-prefixed")
 
   r3 := rewrite_proxy_location(arena, "//evil.example/phish", "myapp", "127.0.0.1:8080")
-  testing.expect(bytes.equal(r3, "//evil.example/phish"), "protocol-relative redirect not rewritten")
+  testing.expect(r3 == "//evil.example/phish", "protocol-relative redirect not rewritten")
 
   r4 := rewrite_proxy_location(arena, "http://127.0.0.1:8080/dashboard", "myapp", "127.0.0.1:8080")
-  testing.expect(bytes.equal(r4, "/app/myapp/dashboard"), "same-upstream absolute redirect rewritten")
+  testing.expect(r4 == "/app/myapp/dashboard", "same-upstream absolute redirect rewritten")
 
   r5 := rewrite_proxy_location(arena, "https://external.example/auth", "myapp", "127.0.0.1:8080")
-  testing.expect(bytes.equal(r5, "https://external.example/auth"), "external redirect untouched")
+  testing.expect(r5 == "https://external.example/auth", "external redirect untouched")
 }
 
 fn test_ui_sessions_and_jit_approval_store() {
@@ -76,14 +75,13 @@ fn test_ui_sessions_and_jit_approval_store() {
   exp := create_ui_session(arena, &store, "das_test_cookie", "tok_bob", "bob", "dev", false, "", 3600) catch 0
   testing.expect(exp > now_unix_secs(), "ui session created with future expiry")
 
-  empty_u := UiSessionRecord{}
-  got := lookup_ui_session(arena, &store, "das_test_cookie") catch empty_u
-  testing.expect(bytes.equal(got.subject, "bob") && bytes.equal(got.token_id, "tok_bob"), "ui session lookup matches")
+  got := lookup_ui_session(arena, &store, "das_test_cookie") catch .{}
+  testing.expect(got.subject == "bob" && got.token_id == "tok_bob", "ui session lookup matches")
 
   // Revoking the backing token immediately deletes its ui_sessions.
   revoked := revoke_door_token(&store, "tok_bob") catch false
   testing.expect(revoked, "token revoked")
-  after_rev := lookup_ui_session(arena, &store, "das_test_cookie") catch empty_u
+  after_rev := lookup_ui_session(arena, &store, "das_test_cookie") catch .{}
   testing.expect(after_rev.session_hash.len == 0, "ui session cleared on token revocation")
 
   // JIT approval check for browser app proxy.

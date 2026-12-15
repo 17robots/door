@@ -1,7 +1,6 @@
 // `door server` admin & governance routes: targets (`/v1/targets*`), RBAC tokens (`/v1/tokens*`),
 // and tamper-evident audit chain (`/v1/audit*`). Routing, auth, and BodyCheck live in server.dyn.
 
-use "core/bytes"
 use "core/io"
 use json "heap/encoding/json"
 use "heap/strings"
@@ -25,10 +24,8 @@ fn d_targets_list(res: *http.Response, req: *const http.Request, st: *DoorServer
   for i in 0..tgts.len {
     if i > 0 { strings.push(&b, ",") }
     t := &tgts[i]
-    ra_s: str = "false"
-    if t.require_approval { ra_s = "true" }
-    rs: str = "false"
-    if t.record_session { rs = "true" }
+    ra_s := if t.require_approval { "true" } else { "false" }
+    rs := if t.record_session { "true" } else { "false" }
     strings.push_format(
       &b,
       "{{\"name\":{},\"protocol\":{},\"address\":{},\"description\":{},\"max_session_secs\":{},\"require_approval\":{},\"record_session\":{},\"allowed_roles\":{},\"source\":{},\"via\":{}}}",
@@ -45,7 +42,7 @@ fn d_targets_list(res: *http.Response, req: *const http.Request, st: *DoorServer
     )
   }
   strings.push(&b, "]}")
-  try send_json(res, 200, strings.bytes(&b))
+  try send_json(res, 200, strings.text(&b))
 }
 
 fn d_targets_upsert(res: *http.Response, req: *const http.Request, st: *DoorServerState) !io.IoErr {
@@ -87,8 +84,7 @@ fn d_targets_upsert(res: *http.Response, req: *const http.Request, st: *DoorServ
     sync.lock(&st.lock)
     missing: str = ""
     for v in split_via(arena, rec.via) {
-      empty_c := ConnectorRecord{}
-      cr := get_connector(arena, st.store, v) catch empty_c
+      cr := get_connector(arena, st.store, v) catch .{}
       if cr.name.len == 0 {
         missing = v
         break
@@ -134,8 +130,8 @@ fn d_targets_delete(res: *http.Response, req: *const http.Request, st: *DoorServ
   c := BodyCheck{ arena: arena }
   name := bc_str(&c, parsed, "name", "")
   if c.error.len > 0 || name.len == 0 {
-    msg := c.error
-    if msg.len == 0 { msg = "missing target name" }
+    msg: str = "missing target name"
+    if c.error.len > 0 { msg = c.error }
     try send_json(res, 400, json_err(arena, msg))
     return
   }
@@ -170,12 +166,11 @@ fn d_tokens_list(res: *http.Response, req: *const http.Request, st: *DoorServerS
   for i in 0..toks.len {
     if i > 0 { strings.push(&b, ",") }
     t := &toks[i]
-    rv: str = "false"
-    if t.revoked { rv = "true" }
+    rv := if t.revoked { "true" } else { "false" }
     strings.push_format(&b, "{{\"id\":{},\"subject\":{},\"roles\":{},\"expires_at\":{},\"revoked\":{}}}", json.write_string(arena, t.id), json.write_string(arena, t.subject), json.write_string(arena, t.roles), t.expires_at, rv)
   }
   strings.push(&b, "]}")
-  try send_json(res, 200, strings.bytes(&b))
+  try send_json(res, 200, strings.text(&b))
 }
 
 fn d_token_create(res: *http.Response, req: *const http.Request, st: *DoorServerState) !io.IoErr {
@@ -202,11 +197,11 @@ fn d_token_create(res: *http.Response, req: *const http.Request, st: *DoorServer
     try send_json(res, 400, json_err(arena, "subject must not be empty"))
     return
   }
-  if bytes.starts_with(subject, DialIdentityPrefix) {
+  if strings.starts_with(subject, DialIdentityPrefix) {
     try send_json(res, 400, json_err(arena, strings.format(arena, "subject must not start with '{}' (reserved for dial-certificate callers)", DialIdentityPrefix)))
     return
   }
-  if bytes.starts_with(subject, ConnectorIdentityPrefix) {
+  if strings.starts_with(subject, ConnectorIdentityPrefix) {
     try send_json(res, 400, json_err(arena, strings.format(arena, "subject must not start with '{}' (reserved for connector client tunnels)", ConnectorIdentityPrefix)))
     return
   }
@@ -233,8 +228,7 @@ fn d_token_create(res: *http.Response, req: *const http.Request, st: *DoorServer
     try send_json(res, 500, json_err(arena, "failed to store token"))
     return
   }
-  exp: i64 = 0
-  if ttl > 0 { exp = now_unix_secs() + ttl }
+  exp: i64 = if ttl > 0 { now_unix_secs() + ttl } else { 0 }
   try send_json(res, 200, strings.format(arena, "{{\"id\":{},\"subject\":{},\"roles\":{},\"expires_at\":{},\"token\":{}}}", json.write_string(arena, tid), json.write_string(arena, subject), json.write_string(arena, roles), exp, json.write_string(arena, raw)))
 }
 
@@ -281,7 +275,7 @@ fn d_audit_list(res: *http.Response, req: *const http.Request, st: *DoorServerSt
     strings.push_format(&b, "{{\"id\":{},\"subject\":{},\"action\":{},\"target\":{},\"outcome\":{},\"detail\":{},\"created_at\":{},\"entry_hash\":{},\"hash_version\":{}}}", a.id, json.write_string(arena, a.subject), json.write_string(arena, a.action), json.write_string(arena, a.target), json.write_string(arena, a.outcome), json.write_string(arena, a.detail), a.created_at, json.write_string(arena, a.entry_hash), a.hash_version)
   }
   strings.push(&b, "]}")
-  try send_json(res, 200, strings.bytes(&b))
+  try send_json(res, 200, strings.text(&b))
 }
 
 fn d_audit_verify(res: *http.Response, req: *const http.Request, st: *DoorServerState) !io.IoErr {

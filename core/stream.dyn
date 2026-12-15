@@ -10,7 +10,6 @@
 // call is serialized by `io_lock`, and TLS sockets are nonblocking so a reader waiting for
 // bytes never holds the lock: it waits on the socket, outside the lock, and retries.
 
-use "core/bytes"
 use "core/io"
 use "core/slice"
 use "heap/mem"
@@ -70,10 +69,10 @@ fn stream_read_raw_timeout(s: *DoorStream, dst: []u8, timeout_ns: i64) StreamRea
   if s.tls != nil { return try tls_stream_read(s, dst, timeout_ns) }
   if timeout_ns >= 0 {
     ev := try socket.wait(s.conn.descriptor, socket.PollReadable, timeout_ns)
-    if ev == 0 { return StreamRead{ timed_out: true } }
+    if ev == 0 { return .{ timed_out: true } }
   }
   n := try net.connection_read(&s.conn, dst)
-  return StreamRead{ count: n }
+  return .{ count: n }
 }
 
 // Reads what is available, waiting at most `timeout_ns` (negative: forever).
@@ -81,15 +80,14 @@ fn stream_read_raw_timeout(s: *DoorStream, dst: []u8, timeout_ns: i64) StreamRea
 pub fn stream_read_timeout(s: *DoorStream, dst: []u8, timeout_ns: i64) StreamRead!io.IoErr {
   if s.rx_pos < s.rx_len {
     avail := s.rx_len - s.rx_pos
-    n := avail
-    if n > dst.len { n = dst.len }
+    n := if avail > dst.len { dst.len } else { avail }
     _ = slice.copy(dst[..n], s.rx_buf[s.rx_pos..s.rx_pos + n])
     s.rx_pos += n
     if s.rx_pos == s.rx_len {
       s.rx_pos = 0
       s.rx_len = 0
     }
-    return StreamRead{ count: n }
+    return .{ count: n }
   }
   return try stream_read_raw_timeout(s, dst, timeout_ns)
 }
@@ -108,6 +106,10 @@ pub fn stream_write_all(s: *DoorStream, data: []const u8) !io.IoErr {
     return
   }
   try net.connection_write(&s.conn, data)
+}
+
+pub fn stream_write_str(s: *DoorStream, text: str) !io.IoErr {
+  try stream_write_all(s, text)
 }
 
 // Ends our sending direction: TLS close_notify, then a TCP half-close. Reading still works.
@@ -132,7 +134,7 @@ pub fn stream_close(s: *DoorStream) {
 }
 
 pub struct LineRead {
-  line: []u8,
+  line: str,
   ok: bool,
   timed_out: bool,
 }
@@ -143,8 +145,7 @@ pub struct LineRead {
 // `s.rx_buf` and are drained first by subsequent stream_read / stream_read_line calls.
 pub fn stream_read_line(s: *DoorStream, buf: []u8, timeout_ns: i64) LineRead {
   n: usize = 0
-  start: i64 = 0
-  if timeout_ns >= 0 { start = time.monotonic_ns() }
+  start: i64 = if timeout_ns >= 0 { time.monotonic_ns() } else { 0 }
   for {
     for s.rx_pos < s.rx_len {
       c := s.rx_buf[s.rx_pos]
@@ -154,10 +155,10 @@ pub fn stream_read_line(s: *DoorStream, buf: []u8, timeout_ns: i64) LineRead {
           s.rx_pos = 0
           s.rx_len = 0
         }
-        return LineRead{ line: buf[..n], ok: true }
+        return .{ line: #cast(str, buf[..n]), ok: true }
       }
       if c == '\r' { continue }
-      if n >= buf.len { return LineRead{} }
+      if n >= buf.len { return .{} }
       buf[n] = c
       n += 1
     }
@@ -166,14 +167,14 @@ pub fn stream_read_line(s: *DoorStream, buf: []u8, timeout_ns: i64) LineRead {
     left: i64 = -1
     if timeout_ns >= 0 {
       left = timeout_ns - (time.monotonic_ns() - start)
-      if left <= 0 { return LineRead{ timed_out: true } }
+      if left <= 0 { return .{ timed_out: true } }
     }
-    r := stream_read_raw_timeout(s, s.rx_buf[..], left) catch { return LineRead{} }
-    if r.timed_out { return LineRead{ timed_out: true } }
-    if r.count == 0 { return LineRead{} }
+    r := stream_read_raw_timeout(s, s.rx_buf[..], left) catch { return .{} }
+    if r.timed_out { return .{ timed_out: true } }
+    if r.count == 0 { return .{} }
     s.rx_len = r.count
   }
-  return LineRead{}
+  return .{}
 }
 
 // --- Certificate pins ---
@@ -182,7 +183,7 @@ pub fn stream_read_line(s: *DoorStream, buf: []u8, timeout_ns: i64) LineRead {
 // bytes are accepted, as printed by `openssl x509 -fingerprint`). Sets has_pin on success.
 pub fn parse_tls_pin(opts: *ClientTlsOpts, text: str) bool {
   t := trim_ascii(text)
-  if bytes.starts_with(t, "sha256:") || bytes.starts_with(t, "SHA256:") { t = t[7..] }
+  if strings.starts_with(t, "sha256:") || strings.starts_with(t, "SHA256:") { t = t[7..] }
   out: [32]u8
   n: usize = 0
   hi: i32 = -1
@@ -236,8 +237,7 @@ pub fn line_buf_read(s: *DoorStream, lb: *LineBuf, timeout_ns: i64) LineRead {
     lb.len = 0
     lb.ready = false
   }
-  start: i64 = 0
-  if timeout_ns >= 0 { start = time.monotonic_ns() }
+  start: i64 = if timeout_ns >= 0 { time.monotonic_ns() } else { 0 }
   for {
     for lb.rx_pos < lb.rx_len {
       c := lb.rx[lb.rx_pos]
@@ -248,10 +248,10 @@ pub fn line_buf_read(s: *DoorStream, lb: *LineBuf, timeout_ns: i64) LineRead {
           lb.rx_len = 0
         }
         lb.ready = true
-        return LineRead{ line: lb.data[..lb.len], ok: true }
+        return .{ line: #cast(str, lb.data[..lb.len]), ok: true }
       }
       if c == '\r' { continue }
-      if lb.len >= lb.data.len { return LineRead{} }
+      if lb.len >= lb.data.len { return .{} }
       lb.data[lb.len] = c
       lb.len += 1
     }
@@ -262,19 +262,19 @@ pub fn line_buf_read(s: *DoorStream, lb: *LineBuf, timeout_ns: i64) LineRead {
       left = timeout_ns - (time.monotonic_ns() - start)
       if left < 0 { left = 0 }
     }
-    r := stream_read_timeout(s, lb.rx[..], left) catch { return LineRead{} }
-    if r.timed_out { return LineRead{ timed_out: true } }
-    if r.count == 0 { return LineRead{} }
+    r := stream_read_timeout(s, lb.rx[..], left) catch { return .{} }
+    if r.timed_out { return .{ timed_out: true } }
+    if r.count == 0 { return .{} }
     lb.rx_len = r.count
   }
-  return LineRead{}
+  return .{}
 }
 
 // Arenas handed between threads (connection handlers, connector sessions) are created and
 // released under one process-wide lock. Freed blocks are reused by whichever thread asks
 // next; the lock gives that reuse a happens-before edge the race checker can see, also
 // when the gateway and connectors share a process (tests).
-thread_arena_lock: sync.Mutex = sync.Mutex{}
+thread_arena_lock: sync.Mutex = .{}
 
 pub fn thread_arena_alloc() *mem.Arena {
   sync.lock(&thread_arena_lock)

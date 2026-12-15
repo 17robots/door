@@ -5,12 +5,10 @@
 // files, dev and admin token revocation, TTL bounds, strict JSON field types, and `dial:`
 // cert identities and roles.
 
-use "core/bytes"
 use "core/crypto/ed25519"
 use "core/fmt"
 use "core/io"
 use "core/sync/atomic"
-use "heap/encoding/base64"
 use json "heap/encoding/json"
 use "heap/mem"
 use "heap/strings"
@@ -21,7 +19,6 @@ use "std/net/http"
 use "std/net/socket"
 use "std/sync"
 use "std/testing"
-use "std/thread"
 use "std/thread/posix"
 use "std/time"
 use sq "vendor/sqlite"
@@ -29,13 +26,12 @@ use sq "vendor/sqlite"
 fn open_mem_store(arena: *mem.Arena) DoorStore {
   return open_door_store(arena, ":memory:") catch {
     testing.expect(false, "open_door_store failed")
-    return DoorStore{}
+    return .{}
   }
 }
 
-fn exec_test_sql(arena: *mem.Arena, store: *const DoorStore, sql: str) {
-  buf := mem.push_bytes(arena, sql.len + 1)
-  sq.execute(store.db, sql, buf) catch {
+fn exec_test_sql(_arena: *mem.Arena, store: *const DoorStore, sql: str) {
+  exec_sql(store, sql) catch {
     testing.expect(false, sql)
   }
 }
@@ -47,9 +43,8 @@ fn test_jit_request_state_machine() {
   defer close_door_store(&store)
 
   _ = create_access_request(&store, &AccessRequestRecord{ id: "req_1", subject: "bob", target_name: "db", status: "pending", requester_roles: "dba", requester_token_id: "dtok_1" }) catch {}
-  empty_1 := AccessRequestRecord{}
-  r := get_access_request(arena, &store, "req_1") catch empty_1
-  testing.expect(bytes.equal(r.requester_token_id, "dtok_1") && bytes.equal(r.requester_roles, "dba"), "requester credential captured")
+  r := get_access_request(arena, &store, "req_1") catch .{}
+  testing.expect(r.requester_token_id == "dtok_1" && r.requester_roles == "dba", "requester credential captured")
 
   first := transition_access_request(&store, "req_1", "pending", "approved", "root") catch false
   testing.expect(first, "pending -> approved succeeds once")
@@ -100,7 +95,7 @@ fn handshake(arena: *mem.Arena, port: u16, sid: str, grant: str) net.Connection 
   addr := socket.ipv4(127, 0, 0, 1, port)
   c := net.connect_tcp_ipv4(&addr) catch {
     testing.expect(false, "connect tunnel failed")
-    return net.Connection{}
+    return .{}
   }
   _ = net.connection_write(&c, strings.format(arena, "DOOR-V1 {} {}\n", sid, grant)) catch {}
   return c
@@ -109,16 +104,15 @@ fn handshake(arena: *mem.Arena, port: u16, sid: str, grant: str) net.Connection 
 fn read_reply(arena: *mem.Arena, c: *net.Connection) str {
   lbuf: [128]u8
   n := read_line_conn(c, lbuf[..])
-  return strings.clone(arena, lbuf[..n])
+  return strings.clone(arena, #cast(str, lbuf[..n]))
 }
 
 fn wait_status(arena: *mem.Arena, store: *DoorStore, slock: *sync.Mutex, sid: str, want: str) bool {
   for _ in 0..1000 {
     sync.lock(slock)
-    empty_2 := SessionRecord{}
-    s := get_session(arena, store, sid) catch empty_2
+    s := get_session(arena, store, sid) catch .{}
     sync.unlock(slock)
-    if bytes.equal(s.status, want) { return true }
+    if s.status == want { return true }
     time.sleep(10 * time.Millisecond)
   }
   return false
@@ -126,7 +120,7 @@ fn wait_status(arena: *mem.Arena, store: *DoorStore, slock: *sync.Mutex, sid: st
 
 fn add_session(arena: *mem.Arena, store: *DoorStore, sid: str, grant: str, status: str, ttl: i64, addr: str) {
   now := now_unix_secs()
-  _ = create_session(store, &SessionRecord{ id: sid, subject: "alice", target_name: "hold", target_address: addr, protocol: "tcp", grant_hash: sha256_hex(arena, grant), status: status, expires_at: now + ttl, created_at: now }) catch {}
+  _ = create_session(store, &SessionRecord{ id: sid, subject: "alice", target_name: "hold", target_address: addr, protocol: "tcp", grant_hash: sha256_hex_str(arena, grant), status: status, expires_at: now + ttl, created_at: now }) catch {}
 }
 
 fn test_tunnel_capacity_terminate_and_deadline() {
@@ -143,8 +137,7 @@ fn test_tunnel_capacity_terminate_and_deadline() {
   hold_addr := loopback_addr(arena, listening_port(hl.descriptor, 0))
   hs := HoldSrv{ lock: sync.mutex(), listener: hl }
   sync.lock(&hs.lock)
-  no_t: *posix.Thread = nil
-  hth := posix.spawn<HoldSrv>(arena, hold_srv_loop, &hs, thread.SpawnOptions{ stack_size: 256 * mem.KiB }) catch no_t
+  hth := posix.spawn<HoldSrv>(arena, hold_srv_loop, &hs, .{ stack_size: 256 * mem.KiB }) catch nil
   sync.unlock(&hs.lock)
   testing.expect(hth != nil, "hold thread spawned")
 
@@ -166,17 +159,16 @@ fn test_tunnel_capacity_terminate_and_deadline() {
   sync.unlock(&ts.slots_lock)
 
   c1 := handshake(arena, ts.port, "sess_c1", "g1")
-  testing.expect(bytes.equal(read_reply(arena, &c1), "OK"), "first tunnel opens")
+  testing.expect(read_reply(arena, &c1) == "OK", "first tunnel opens")
 
   // At capacity the tunnel is refused instead of streaming unregistered.
   c2 := handshake(arena, ts.port, "sess_c2", "g2")
-  testing.expect(bytes.equal(read_reply(arena, &c2), "ERR gateway at capacity"), "tunnel past capacity is refused")
+  testing.expect(read_reply(arena, &c2) == "ERR gateway at capacity", "tunnel past capacity is refused")
   net.connection_close(&c2)
   sync.lock(&slock)
-  empty_3 := SessionRecord{}
-  s2 := get_session(arena, &store, "sess_c2") catch empty_3
+  s2 := get_session(arena, &store, "sess_c2") catch .{}
   sync.unlock(&slock)
-  testing.expect(bytes.equal(s2.status, "authorized"), "refused tunnel does not consume the grant")
+  testing.expect(s2.status == "authorized", "refused tunnel does not consume the grant")
 
   // The kill switch reaches the registered tunnel.
   testing.expect(tunnel_kill_session(ts, "sess_c1"), "kill switch finds the live tunnel")
@@ -187,7 +179,7 @@ fn test_tunnel_capacity_terminate_and_deadline() {
 
   // A session terminated before registration is refused.
   c3 := handshake(arena, ts.port, "sess_c3", "g3")
-  testing.expect(bytes.starts_with(read_reply(arena, &c3), "ERR"), "terminated session is refused")
+  testing.expect(strings.starts_with(read_reply(arena, &c3), "ERR"), "terminated session is refused")
   net.connection_close(&c3)
 
   // max_session_secs is enforced on a live tunnel: the reaper cuts it at the deadline. The
@@ -197,7 +189,7 @@ fn test_tunnel_capacity_terminate_and_deadline() {
   sync.unlock(&slock)
   start := now_unix_secs()
   c4 := handshake(arena, ts.port, "sess_c4", "g4")
-  testing.expect(bytes.equal(read_reply(arena, &c4), "OK"), "short session opens")
+  testing.expect(read_reply(arena, &c4) == "OK", "short session opens")
   tail: [16]u8
   got := net.connection_read(&c4, tail[..]) catch 0
   testing.expect(got == 0, "live tunnel closed at its deadline")
@@ -206,7 +198,7 @@ fn test_tunnel_capacity_terminate_and_deadline() {
   testing.expect(wait_status(arena, &store, &slock, "sess_c4", "expired"), "session recorded as expired")
 
   atomic.store_u32(&hs.stop, 1, atomic.SeqCst)
-  w := net.connect_tcp_ipv4(&haddr) catch net.Connection{}
+  w := net.connect_tcp_ipv4(&haddr) catch .{}
   if w.descriptor > 0 { net.connection_close(&w) }
   if hth != nil {
     _ = posix.join(hth) catch {}
@@ -229,20 +221,20 @@ fn test_scoped_listings() {
   _ = record_door_audit(arena, &store, "eve", "x", "t", "ok", "") catch {}
 
   bs := list_sessions_scoped(arena, &store, 100, "bob", false) catch []
-  testing.expect(bs.len == 1 && bytes.equal(bs[0].id, "s_bob"), "non-admin sees only own sessions")
+  testing.expect(bs.len == 1 && bs[0].id == "s_bob", "non-admin sees only own sessions")
   as := list_sessions_scoped(arena, &store, 100, "bob", true) catch []
   testing.expect(as.len == 2, "admin sees all sessions")
   br := list_access_requests_scoped(arena, &store, "bob", false) catch []
-  testing.expect(br.len == 1 && bytes.equal(br[0].id, "r_bob"), "non-admin sees only own requests")
+  testing.expect(br.len == 1 && br[0].id == "r_bob", "non-admin sees only own requests")
   ba := list_door_audit_scoped(arena, &store, 100, "bob", false) catch []
-  testing.expect(ba.len == 1 && bytes.equal(ba[0].subject, "bob"), "non-admin sees only own audit rows")
+  testing.expect(ba.len == 1 && ba[0].subject == "bob", "non-admin sees only own audit rows")
   aa := list_door_audit_scoped(arena, &store, 100, "", true) catch []
   testing.expect(aa.len == 2, "admin sees every audit row")
 }
 
 fn spec(arena: *mem.Arena, name: str, addr: str) TargetSpec {
   roles := strings.split(arena, "admin", ",")
-  return TargetSpec{ name: name, protocol: "tcp", address: addr, max_session_secs: 600, record_session: true, allowed_roles: roles }
+  return .{ name: name, protocol: "tcp", address: addr, max_session_secs: 600, record_session: true, allowed_roles: roles }
 }
 
 fn test_config_target_sync_removes_undeclared() {
@@ -252,40 +244,32 @@ fn test_config_target_sync_removes_undeclared() {
   defer close_door_store(&store)
   _ = upsert_target(&store, &TargetRecord{ name: "api-made", protocol: "tcp", address: "10.0.0.9:22", max_session_secs: 60, allowed_roles: "admin" }) catch {}
 
-  two: [2]TargetSpec = [spec(arena, "a", "10.0.0.1:1"), spec(arena, "b", "10.0.0.2:2")]
-  empty_4 := ConfigSyncResult{}
-  r1 := sync_config_targets(arena, &store, two[..], "door.dcf") catch empty_4
+  two: []const TargetSpec = [spec(arena, "a", "10.0.0.1:1"), spec(arena, "b", "10.0.0.2:2")]
+  r1 := sync_config_targets(arena, &store, two, "door.dcf") catch .{}
   testing.expect(r1.upserted == 2 && r1.deleted == 0, "config targets upserted")
-  empty_5 := ConfigSyncResult{}
-  r2 := sync_config_targets(arena, &store, two[..], "door.dcf") catch empty_5
+  r2 := sync_config_targets(arena, &store, two, "door.dcf") catch .{}
   testing.expect(r2.upserted == 0 && r2.unchanged == 2, "unchanged config targets are not re-audited")
 
-  one: [1]TargetSpec = [spec(arena, "a", "10.0.0.1:1")]
-  empty_6 := ConfigSyncResult{}
-  r3 := sync_config_targets(arena, &store, one[..], "door.dcf") catch empty_6
+  r3 := sync_config_targets(arena, &store, [spec(arena, "a", "10.0.0.1:1")], "door.dcf") catch .{}
   testing.expect(r3.deleted == 1, "target removed from config is deleted")
-  empty_7 := TargetRecord{}
-  gone := get_target(arena, &store, "b") catch empty_7
+  gone := get_target(arena, &store, "b") catch .{}
   testing.expect(gone.name.len == 0, "deleted config target no longer exists")
-  empty_8 := TargetRecord{}
-  kept := get_target(arena, &store, "api-made") catch empty_8
-  testing.expect(bytes.equal(kept.source, "api"), "API-created target is left alone")
-  empty_9 := TargetRecord{}
-  a := get_target(arena, &store, "a") catch empty_9
-  testing.expect(bytes.equal(a.source, "config"), "declared target is config-sourced")
+  kept := get_target(arena, &store, "api-made") catch .{}
+  testing.expect(kept.source == "api", "API-created target is left alone")
+  a := get_target(arena, &store, "a") catch .{}
+  testing.expect(a.source == "config", "declared target is config-sourced")
 
   // An API update of a config target keeps config ownership.
   _ = upsert_target(&store, &TargetRecord{ name: "a", protocol: "tcp", address: "10.0.0.7:1", max_session_secs: 60, allowed_roles: "admin" }) catch {}
-  empty_10 := TargetRecord{}
-  a2 := get_target(arena, &store, "a") catch empty_10
-  testing.expect(bytes.equal(a2.source, "config"), "API edit does not steal a config target")
+  a2 := get_target(arena, &store, "a") catch .{}
+  testing.expect(a2.source == "config", "API edit does not steal a config target")
 
   audit := list_door_audit(arena, &store, 100) catch []
   saw_delete := false
   saw_upsert := false
   for e in audit {
-    if bytes.equal(e.action, "target_delete") && bytes.equal(e.target, "b") { saw_delete = true }
-    if bytes.equal(e.action, "target_upsert") && bytes.equal(e.subject, "config") { saw_upsert = true }
+    if e.action == "target_delete" && e.target == "b" { saw_delete = true }
+    if e.action == "target_upsert" && e.subject == "config" { saw_upsert = true }
   }
   testing.expect(saw_delete && saw_upsert, "config upserts and deletes are audited")
 }
@@ -297,14 +281,14 @@ fn test_config_allowlist_defaults_and_types() {
   res := parse_door_config_source(arena, src)
   testing.expect(res.ok, res.error)
   if !res.ok { return }
-  testing.expect(res.config.targets[0].allowed_roles.len == 1 && bytes.equal(res.config.targets[0].allowed_roles[0], "admin"), "missing allowed_roles defaults to admin")
+  testing.expect(res.config.targets[0].allowed_roles.len == 1 && res.config.targets[0].allowed_roles[0] == "admin", "missing allowed_roles defaults to admin")
   testing.expect(res.config.targets[1].allowed_roles.len == 0, "explicit empty allowed_roles stays empty")
   testing.expect(!roles_csv_allows("dba", ""), "empty allow-list denies a role")
   testing.expect(!roles_csv_allows("admin", ""), "empty allow-list denies admin too")
   testing.expect(!roles_csv_allows("viewer", "admin"), "admin default denies other roles")
 
   // dial-cert subjects get roles from the roles block.
-  testing.expect(bytes.equal(roles_for_subject(arena, res.config.roles, "alice"), "dba,sre"), "alice maps to dba,sre")
+  testing.expect(roles_for_subject(arena, res.config.roles, "alice") == "dba,sre", "alice maps to dba,sre")
   testing.expect(roles_for_subject(arena, res.config.roles, "mallory").len == 0, "unknown subject has no roles")
 
   bad_bool := parse_door_config_source(arena, "targets {\n  t { address = \"a:1\"\n require_approval = \"true\" }\n}\n")
@@ -316,17 +300,17 @@ fn test_config_allowlist_defaults_and_types() {
 }
 
 fn insert_legacy_row(arena: *mem.Arena, store: *const DoorStore, prev: str, ts: i64, subject: str, detail: str) str {
-  eh := sha256_hex(arena, audit_preimage_v1(arena, prev, ts, subject, "legacy", "t", "ok", detail))
-  q := sq.prepare(store.db, "INSERT INTO audit_log (subject, action, target, outcome, detail, created_at, prev_hash, entry_hash) VALUES (?, 'legacy', 't', 'ok', ?, ?, ?, ?)") catch {
+  eh := sha256_hex_str(arena, audit_preimage_v1(arena, prev, ts, subject, "legacy", "t", "ok", detail))
+  q := sq.prepare_str(store.db, "INSERT INTO audit_log (subject, action, target, outcome, detail, created_at, prev_hash, entry_hash) VALUES (?, 'legacy', 't', 'ok', ?, ?, ?, ?)") catch {
     testing.expect(false, "prepare legacy insert")
     return ""
   }
   defer sq.finalize(&q.statement)
-  _ = sq.bind_text(&q.statement, 1, subject) catch {}
-  _ = sq.bind_text(&q.statement, 2, detail) catch {}
+  _ = sq.bind_str(&q.statement, 1, subject) catch {}
+  _ = sq.bind_str(&q.statement, 2, detail) catch {}
   _ = sq.bind_i64(&q.statement, 3, ts) catch {}
-  _ = sq.bind_text(&q.statement, 4, prev) catch {}
-  _ = sq.bind_text(&q.statement, 5, eh) catch {}
+  _ = sq.bind_str(&q.statement, 4, prev) catch {}
+  _ = sq.bind_str(&q.statement, 5, eh) catch {}
   _ = sq.next(&q.statement) catch false
   return eh
 }
@@ -345,7 +329,7 @@ fn test_audit_chain_legacy_v2_and_checkpoints() {
   migrate_door_schema(&store) catch { testing.expect(false, "migrate legacy schema") }
   v0 := verify_door_audit_chain(arena, &store)
   testing.expect(v0.ok && v0.checked == 2 && v0.last_id == 2, "legacy v1 log still verifies after upgrade")
-  testing.expect(bytes.equal(v0.checkpoint, "meta"), "upgrade anchors the existing head")
+  testing.expect(v0.checkpoint == "meta", "upgrade anchors the existing head")
 
   // New rows use v2 and chain on from the legacy head.
   _ = record_door_audit(arena, &store, "bob|x", "act", "t", "ok", "d") catch {}
@@ -377,13 +361,13 @@ fn test_audit_chain_legacy_v2_and_checkpoints() {
   // Truncating the newest row is caught by the meta checkpoint.
   exec_test_sql(arena, &store, "DELETE FROM audit_log WHERE id = 4;")
   v5 := verify_door_audit_chain(arena, &store)
-  testing.expect(!v5.ok && bytes.contains(v5.error, "truncated"), "truncation detected via meta checkpoint")
+  testing.expect(!v5.ok && strings.contains(v5.error, "truncated"), "truncation detected via meta checkpoint")
 
   // Later audited writes (e.g. a restart) must not re-anchor over the truncation.
   _ = record_door_audit(arena, &store, "root", "after", "t", "ok", "d3") catch {}
   _ = record_door_audit(arena, &store, "root", "after", "t", "ok", "d4") catch {}
   v6 := verify_door_audit_chain(arena, &store)
-  testing.expect(!v6.ok && bytes.contains(v6.error, "checkpoint"), "truncation stays detected after new audit rows")
+  testing.expect(!v6.ok && strings.contains(v6.error, "checkpoint"), "truncation stays detected after new audit rows")
 }
 
 // The checkpoint text ("<last_id> <count> <head_hash>") round-trips; anything else reads as absent.
@@ -392,9 +376,9 @@ fn test_audit_checkpoint_text() {
   defer mem.arena_release(arena)
   ck := AuditCheckpoint{ present: true, last_id: 7, count: 5, head_hash: "abc123" }
   text := format_audit_checkpoint(arena, &ck)
-  testing.expect(bytes.equal(text, "7 5 abc123"), text)
+  testing.expect(text == "7 5 abc123", text)
   back := parse_audit_checkpoint(arena, strings.format(arena, " {}\n", text))
-  testing.expect(back.present && back.last_id == 7 && back.count == 5 && bytes.equal(back.head_hash, "abc123"), "round trip, surrounding whitespace ignored")
+  testing.expect(back.present && back.last_id == 7 && back.count == 5 && back.head_hash == "abc123", "round trip, surrounding whitespace ignored")
   for bad in ["", "7 5", "7 5 h x", "0 5 h", "7 0 h", "x 5 h", "7 -1 h"] {
     testing.expect(!parse_audit_checkpoint(arena, bad).present, bad)
   }
@@ -411,7 +395,7 @@ fn test_audit_anchor_file_detects_meta_rewrite() {
   _ = record_door_audit(arena, &store, "root", "a", "t", "ok", "2") catch {}
   _ = record_door_audit(arena, &store, "root", "a", "t", "ok", "3") catch {}
   ok := verify_door_audit_chain(arena, &store)
-  testing.expect(ok.ok && bytes.equal(ok.checkpoint, "meta+file") && ok.last_id == 3, ok.error)
+  testing.expect(ok.ok && ok.checkpoint == "meta+file" && ok.last_id == 3, ok.error)
 
   // An attacker drops the newest row AND rewrites the in-DB checkpoint to match.
   exec_test_sql(arena, &store, "DELETE FROM audit_log WHERE id = 3;")
@@ -420,12 +404,12 @@ fn test_audit_anchor_file_detects_meta_rewrite() {
     exec_test_sql(arena, &store, strings.format(arena, "UPDATE meta SET value = '2 2 {}' WHERE key = 'audit_checkpoint';", head[0].entry_hash))
   }
   bad := verify_door_audit_chain(arena, &store)
-  testing.expect(!bad.ok && bytes.contains(bad.error, "anchor file"), "sidecar anchor detects truncation hidden from meta")
+  testing.expect(!bad.ok && strings.contains(bad.error, "anchor file"), "sidecar anchor detects truncation hidden from meta")
 
   // A new row chains on the forged meta checkpoint, but must not rewrite the sidecar.
   _ = record_door_audit(arena, &store, "root", "a", "t", "ok", "4") catch {}
   still := verify_door_audit_chain(arena, &store)
-  testing.expect(!still.ok && bytes.contains(still.error, "anchor file"), "sidecar keeps reporting after later writes")
+  testing.expect(!still.ok && strings.contains(still.error, "anchor file"), "sidecar keeps reporting after later writes")
   _ = fs.remove(path) catch {}
 }
 
@@ -436,13 +420,11 @@ fn test_dev_token_ttl_and_revocation() {
   defer close_door_store(&store)
 
   _ = upsert_door_token(arena, &store, "admin", "root", "admin", DevAdminToken, 0) catch {}
-  empty_11 := DoorTokenRecord{}
-  dev_ok := lookup_door_token(arena, &store, DevAdminToken) catch empty_11
+  dev_ok := lookup_door_token(arena, &store, DevAdminToken) catch .{}
   testing.expect(dev_ok.id.len > 0, "dev token works in --dev")
   n := revoke_dev_admin_token(&store) catch 0
   testing.expect(n == 1, "non-dev start revokes the dev token")
-  empty_12 := DoorTokenRecord{}
-  dev_gone := lookup_door_token(arena, &store, DevAdminToken) catch empty_12
+  dev_gone := lookup_door_token(arena, &store, DevAdminToken) catch .{}
   testing.expect(dev_gone.id.len == 0, "dev token rejected after non-dev start")
   n2 := revoke_dev_admin_token(&store) catch 9
   testing.expect(n2 == 0, "revocation is idempotent")
@@ -454,29 +436,26 @@ fn test_dev_token_ttl_and_revocation() {
   upsert_door_token(arena, &store, "t_big", "bob", "dba", "raw-big", 9223372036854775807) catch { big_ok = false }
   testing.expect(!big_ok, "overflowing TTL rejected")
   _ = upsert_door_token(arena, &store, "t_ok", "bob", "dba", "raw-ok", 600) catch {}
-  empty_13 := DoorTokenRecord{}
-  t := lookup_door_token(arena, &store, "raw-ok") catch empty_13
+  t := lookup_door_token(arena, &store, "raw-ok") catch .{}
   testing.expect(t.expires_at > now_unix_secs() && t.expires_at <= now_unix_secs() + 600, "bounded TTL expires")
 
   missing := revoke_door_token(&store, "nope") catch true
   testing.expect(!missing, "revoking an unknown token reports not found")
   found := revoke_door_token(&store, "t_ok") catch false
   testing.expect(found, "revoke existing token")
-  empty_14 := DoorTokenRecord{}
-  after := lookup_door_token(arena, &store, "raw-ok") catch empty_14
+  after := lookup_door_token(arena, &store, "raw-ok") catch .{}
   testing.expect(after.id.len == 0, "revoked token no longer authenticates")
-  empty_15 := DoorTokenRecord{}
-  byid := get_usable_door_token(arena, &store, "t_ok") catch empty_15
+  byid := get_usable_door_token(arena, &store, "t_ok") catch .{}
   testing.expect(byid.id.len == 0, "revoked token fails the JIT approval re-check")
 }
 
 fn test_strict_json_field_types() {
   arena := mem.arena_alloc(0)
   defer mem.arena_release(arena)
-  bad := json.parse(arena, "{\"ttl_secs\":\"10\",\"require_approval\":\"yes\",\"name\":7}") catch &json.Nil
+  bad := json.parse_borrowed(arena, "{\"ttl_secs\":\"10\",\"require_approval\":\"yes\",\"name\":7}") catch &json.Nil
   c1 := BodyCheck{ arena: arena }
   _ = bc_i64(&c1, bad, "ttl_secs", 86400)
-  testing.expect(bytes.contains(c1.error, "ttl_secs"), "string ttl_secs is an error, not a default")
+  testing.expect(strings.contains(c1.error, "ttl_secs"), "string ttl_secs is an error, not a default")
   c2 := BodyCheck{ arena: arena }
   _ = bc_bool(&c2, bad, "require_approval", false)
   testing.expect(c2.error.len > 0, "string bool is an error")
@@ -484,18 +463,18 @@ fn test_strict_json_field_types() {
   _ = bc_str(&c3, bad, "name", "")
   testing.expect(c3.error.len > 0, "numeric name is an error")
   c4 := BodyCheck{ arena: arena }
-  frac := json.parse(arena, "{\"ttl_secs\":1.5,\"huge\":99999999999999999999}") catch &json.Nil
+  frac := json.parse_borrowed(arena, "{\"ttl_secs\":1.5,\"huge\":99999999999999999999}") catch &json.Nil
   _ = bc_i64(&c4, frac, "ttl_secs", 1)
   testing.expect(c4.error.len > 0, "fractional ttl is an error")
   c5 := BodyCheck{ arena: arena }
   _ = bc_i64(&c5, frac, "huge", 1)
   testing.expect(c5.error.len > 0, "out-of-range integer is an error")
-  good := json.parse(arena, "{\"ttl_secs\":10,\"allowed_roles\":[\"dba\",\"sre\"]}") catch &json.Nil
+  good := json.parse_borrowed(arena, "{\"ttl_secs\":10,\"allowed_roles\":[\"dba\",\"sre\"]}") catch &json.Nil
   c6 := BodyCheck{ arena: arena }
   v := bc_i64(&c6, good, "ttl_secs", 1)
   roles := bc_roles(&c6, good, "allowed_roles", "admin")
   missing := bc_i64(&c6, good, "absent", 42)
-  testing.expect(c6.error.len == 0 && v == 10 && missing == 42 && bytes.equal(roles, "dba,sre"), "well-typed fields and defaults")
+  testing.expect(c6.error.len == 0 && v == 10 && missing == 42 && roles == "dba,sre", "well-typed fields and defaults")
 }
 
 fn test_audit_reanchor_after_investigation() {
@@ -515,28 +494,28 @@ fn test_audit_reanchor_after_investigation() {
   // A restored backup drops the newest row: verify fails on both checkpoints.
   exec_test_sql(arena, &store, "DELETE FROM audit_log WHERE id = 3;")
   bad := verify_door_audit_chain(arena, &store)
-  testing.expect(!bad.ok && bytes.contains(bad.error, "truncated"), "truncation detected")
+  testing.expect(!bad.ok && strings.contains(bad.error, "truncated"), "truncation detected")
   testing.expect(bad.head_hash.len == 64, "verify still reports the head hash")
 
   // A wrong confirm hash is refused and changes nothing.
   wrong := reanchor_door_audit(arena, &store, "0000", "root")
-  testing.expect(!wrong.ok && bytes.contains(wrong.error, "does not match"), wrong.error)
+  testing.expect(!wrong.ok && strings.contains(wrong.error, "does not match"), wrong.error)
   testing.expect(!verify_door_audit_chain(arena, &store).ok, "a refused re-anchor leaves verify failing")
 
   // The operator confirms the reported head: checkpoints move, and the re-anchor is audited.
   r := reanchor_door_audit(arena, &store, bad.head_hash, "root")
-  testing.expect(r.ok && r.last_id == 2 && !bytes.equal(r.previous, "none"), r.error)
+  testing.expect(r.ok && r.last_id == 2 && r.previous != "none", r.error)
   good := verify_door_audit_chain(arena, &store)
   // AUTOINCREMENT never reuses the deleted id, so the re-anchor row lands after it.
-  testing.expect(good.ok && bytes.equal(good.checkpoint, "meta+file") && good.last_id > r.last_id, good.error)
+  testing.expect(good.ok && good.checkpoint == "meta+file" && good.last_id > r.last_id, good.error)
   rows := list_door_audit(arena, &store, 1) catch []
-  testing.expect(rows.len == 1 && bytes.equal(rows[0].action, "audit_reanchor"), "re-anchor is recorded in the audit log")
+  testing.expect(rows.len == 1 && rows[0].action == "audit_reanchor", "re-anchor is recorded in the audit log")
 
   // Rewritten rows break the chain itself, which re-anchoring must never paper over.
   exec_test_sql(arena, &store, "UPDATE audit_log SET detail = 'forged' WHERE id = 1;")
   broken := verify_door_audit_chain(arena, &store)
   forged := reanchor_door_audit(arena, &store, broken.head_hash, "root")
-  testing.expect(!forged.ok && bytes.contains(forged.error, "chain itself"), "a tampered chain cannot be re-anchored")
+  testing.expect(!forged.ok && strings.contains(forged.error, "chain itself"), "a tampered chain cannot be re-anchored")
   _ = fs.remove(path) catch {}
 }
 
@@ -552,18 +531,17 @@ fn api(arena: *mem.Arena, st: *DoorServerState, handler: fn(*http.Response, *con
   raw := strings.format(arena, "{} {} HTTP/1.1\r\nHost: door\r\n{}Content-Length: {}\r\n\r\n{}", method, path, auth, body.len, body)
   req := http.Request{ raw: raw, method: method, target: path, path: path, body: raw[raw.len - body.len..], header_length: raw.len - body.len }
   if id.len > 0 {
-    req.params[0] = http.Header{ name: "id", value: id }
+    req.params[0] = .{ name: "id", value: id }
     req.param_count = 1
   }
   storage := mem.push_bytes(arena, 64 * mem.KiB)
   buf := fmt.buffer(storage)
   res := http.Response{ output: io.buffer_writer(&buf) }
   handler(&res, &req, st) catch { testing.expect(false, "handler failed") }
-  out := storage[..buf.length]
-  sep := bytes.find(out, "\r\n\r\n") catch out.len
-  resp_body: str = ""
-  if sep + 4 <= out.len { resp_body = strings.clone(arena, out[sep + 4..]) }
-  return ApiCall{ status: res.status, body: resp_body }
+  out := fmt.text(&buf)
+  sep := strings.find(out, "\r\n\r\n") catch out.len
+  resp_body := if sep + 4 <= out.len { strings.clone(arena, out[sep + 4..]) } else { "" }
+  return .{ status: res.status, body: resp_body }
 }
 
 fn tok_auth(arena: *mem.Arena, raw: str) str {
@@ -576,17 +554,17 @@ fn cert_auth(arena: *mem.Arena, seed: []const u8, subject: str, target: str) str
   payload := strings.format(arena, "{{\"type\":\"dial-access-cert-v1\",\"subject\":{},\"principal\":{},\"targets\":[{}],\"iat\":{},\"exp\":{}}}", json.write_string(arena, subject), json.write_string(arena, subject), json.write_string(arena, target), now, now + 600)
   sig: [64]u8
   ed25519.sign(sig[..], payload, seed) catch {}
-  cert_json := strings.format(arena, "{{\"payload_b64\":{},\"signature\":{},\"algorithm\":\"ed25519\"}}", json.write_string(arena, base64.encode(arena, payload)), json.write_string(arena, base64.encode(arena, sig[..])))
-  return strings.format(arena, "X-Door-Cert: {}\r\n", base64.encode(arena, cert_json))
+  cert_json := strings.format(arena, "{{\"payload_b64\":{},\"signature\":{},\"algorithm\":\"ed25519\"}}", json.write_string(arena, base64_encode_text(arena, payload)), json.write_string(arena, base64_encode_str(arena, sig[..])))
+  return strings.format(arena, "X-Door-Cert: {}\r\n", base64_encode_text(arena, cert_json))
 }
 
 fn jstr(arena: *mem.Arena, body: str, key: str) str {
-  p := json.parse(arena, body) catch &json.Nil
+  p := json.parse_borrowed(arena, body) catch &json.Nil
   return json.get<str>(p, key) catch ""
 }
 
 fn jbool(arena: *mem.Arena, body: str, key: str) bool {
-  p := json.parse(arena, body) catch &json.Nil
+  p := json.parse_borrowed(arena, body) catch &json.Nil
   return json.get<bool>(p, key) catch false
 }
 
@@ -619,12 +597,12 @@ fn test_jit_pickup_bound_to_requesting_credential() {
 
   // Another token with the same subject sees the request but cannot collect the grant.
   other := api(arena, &st, d_request_get, "GET", "/v1/requests/:id", b2, rid, "")
-  testing.expect(other.status == 403 && !bytes.contains(other.body, "grant_token"), other.body)
+  testing.expect(other.status == 403 && !strings.contains(other.body, "grant_token"), other.body)
 
   // The requester lost access to the target after approval: no grant.
   jit_target(&store, "sre")
   lost := api(arena, &st, d_request_get, "GET", "/v1/requests/:id", b1, rid, "")
-  testing.expect(lost.status == 403 && !bytes.contains(lost.body, "grant_token"), lost.body)
+  testing.expect(lost.status == 403 && !strings.contains(lost.body, "grant_token"), lost.body)
 
   jit_target(&store, "dba")
   got := api(arena, &st, d_request_get, "GET", "/v1/requests/:id", b1, rid, "")
@@ -641,15 +619,14 @@ fn test_jit_pickup_bound_to_requesting_credential() {
   gone := api(arena, &st, d_request_get, "GET", "/v1/requests/:id", b1, rid2, "")
   testing.expect(gone.status == 401, gone.body)
   sib := api(arena, &st, d_request_get, "GET", "/v1/requests/:id", b2, rid2, "")
-  testing.expect(sib.status == 403 && !bytes.contains(sib.body, "grant_token"), sib.body)
+  testing.expect(sib.status == 403 && !strings.contains(sib.body, "grant_token"), sib.body)
 
   // A request with no recorded requester credential cannot be approved.
   _ = create_access_request(&store, &AccessRequestRecord{ id: "req_nocred", subject: "bob", target_name: "db", status: "pending", created_at: now_unix_secs() }) catch {}
   lg := api(arena, &st, d_request_approve, "POST", "/v1/requests/:id/approve", adm, "req_nocred", "{}")
   testing.expect(lg.status == 403, lg.body)
-  empty_l := AccessRequestRecord{}
-  still := get_access_request(arena, &store, "req_nocred") catch empty_l
-  testing.expect(bytes.equal(still.status, "pending"), "a request without a requester credential is left pending")
+  still := get_access_request(arena, &store, "req_nocred") catch .{}
+  testing.expect(still.status == "pending", "a request without a requester credential is left pending")
 }
 
 // A dial-cert caller is `dial:<subject>` everywhere ownership is compared, and
@@ -667,14 +644,14 @@ fn test_dial_cert_identity_and_roles() {
   random.fill(seed[..]) catch {}
   pub_k: [32]u8
   ed25519.public_key(pub_k[..], seed[..]) catch {}
-  st := DoorServerState{ store: &store, tunnel_port: 9202, dial_ca_pubkey: base64.encode(arena, pub_k[..]), roles: cfg.config.roles, lock: sync.mutex() }
+  st := DoorServerState{ store: &store, tunnel_port: 9202, dial_ca_pubkey: base64_encode_str(arena, pub_k[..]), roles: cfg.config.roles, lock: sync.mutex() }
   adm := tok_auth(arena, "raw-admin")
   root_cert := cert_auth(arena, seed[..], "root", "db")
   alice := cert_auth(arena, seed[..], "alice", "db")
   mallory := cert_auth(arena, seed[..], "mallory", "db")
 
   who := api(arena, &st, d_whoami, "GET", "/v1/whoami", root_cert, "", "")
-  testing.expect(who.status == 200 && bytes.equal(jstr(arena, who.body, "subject"), "dial:root") && bytes.equal(jstr(arena, who.body, "roles"), "dba") && !jbool(arena, who.body, "admin"), who.body)
+  testing.expect(who.status == 200 && jstr(arena, who.body, "subject") == "dial:root" && jstr(arena, who.body, "roles") == "dba" && !jbool(arena, who.body, "admin"), who.body)
 
   // The bootstrap admin ("root" token) owns these rows; a cert subject "root" must not see them.
   now := now_unix_secs()
@@ -683,9 +660,9 @@ fn test_dial_cert_identity_and_roles() {
   rec := api(arena, &st, d_session_recording, "GET", "/v1/sessions/:id/recording", root_cert, "sess_admin", "")
   testing.expect(rec.status == 403, rec.body)
   ls := api(arena, &st, d_sessions_list, "GET", "/v1/sessions", root_cert, "", "")
-  testing.expect(ls.status == 200 && !bytes.contains(ls.body, "sess_admin"), ls.body)
+  testing.expect(ls.status == 200 && !strings.contains(ls.body, "sess_admin"), ls.body)
   au := api(arena, &st, d_audit_list, "GET", "/v1/audit", root_cert, "", "")
-  testing.expect(au.status == 200 && !bytes.contains(au.body, "secret_admin_action"), au.body)
+  testing.expect(au.status == 200 && !strings.contains(au.body, "secret_admin_action"), au.body)
 
   // Roles come from the roles block: alice (dba) may request the target, mallory may not.
   denied := api(arena, &st, d_session_authorize, "POST", "/v1/sessions/authorize", mallory, "", "{\"target\":\"db\"}")
@@ -693,9 +670,8 @@ fn test_dial_cert_identity_and_roles() {
   r := api(arena, &st, d_session_authorize, "POST", "/v1/sessions/authorize", alice, "", "{\"target\":\"db\"}")
   testing.expect(r.status == 202, r.body)
   rid := jstr(arena, r.body, "request_id")
-  empty_r := AccessRequestRecord{}
-  ar := get_access_request(arena, &store, rid) catch empty_r
-  testing.expect(bytes.equal(ar.subject, "dial:alice") && ar.via_cert, "cert request is owned by dial:alice")
+  ar := get_access_request(arena, &store, rid) catch .{}
+  testing.expect(ar.subject == "dial:alice" && ar.via_cert, "cert request is owned by dial:alice")
   ap := api(arena, &st, d_request_approve, "POST", "/v1/requests/:id/approve", adm, rid, "{}")
   testing.expect(ap.status == 200, ap.body)
   // A cert for a different subject cannot see or collect it; alice's cert can.
@@ -703,9 +679,8 @@ fn test_dial_cert_identity_and_roles() {
   testing.expect(peek.status == 404, peek.body)
   got := api(arena, &st, d_request_get, "GET", "/v1/requests/:id", alice, rid, "")
   testing.expect(got.status == 200 && jstr(arena, got.body, "grant_token").len > 0, got.body)
-  empty_s := SessionRecord{}
-  sess := get_session(arena, &store, jstr(arena, ap.body, "session_id")) catch empty_s
-  testing.expect(bytes.equal(sess.subject, "dial:alice"), "JIT session is owned by dial:alice")
+  sess := get_session(arena, &store, jstr(arena, ap.body, "session_id")) catch .{}
+  testing.expect(sess.subject == "dial:alice", "JIT session is owned by dial:alice")
 
   // Token subjects may not impersonate the cert namespace.
   tk := api(arena, &st, d_token_create, "POST", "/v1/tokens", adm, "", "{\"subject\":\"dial:alice\",\"roles\":\"dba\"}")
@@ -718,22 +693,19 @@ fn test_dial_cert_identity_and_roles() {
   _ = create_access_request(&store, &AccessRequestRecord{ id: "req_old_tok", subject: "carol", target_name: "db", status: "pending", created_at: now, requester_token_id: "dtok_c" }) catch {}
   migrate_door_schema(&store) catch { testing.expect(false, "migrate") }
   migrate_door_schema(&store) catch { testing.expect(false, "migrate again") }
-  empty_m := AccessRequestRecord{}
-  mc := get_access_request(arena, &store, "req_old_cert") catch empty_m
-  testing.expect(bytes.equal(mc.subject, "dial:carol"), mc.subject)
-  empty_n := AccessRequestRecord{}
-  mt := get_access_request(arena, &store, "req_old_tok") catch empty_n
-  testing.expect(bytes.equal(mt.subject, "carol"), "token requests keep their subject")
-  empty_o := SessionRecord{}
-  ms := get_session(arena, &store, "sess_old_cert") catch empty_o
-  testing.expect(bytes.equal(ms.subject, "dial:carol"), ms.subject)
+  mc := get_access_request(arena, &store, "req_old_cert") catch .{}
+  testing.expect(mc.subject == "dial:carol", mc.subject)
+  mt := get_access_request(arena, &store, "req_old_tok") catch .{}
+  testing.expect(mt.subject == "carol", "token requests keep their subject")
+  ms := get_session(arena, &store, "sess_old_cert") catch .{}
+  testing.expect(ms.subject == "dial:carol", ms.subject)
 }
 
 fn slot_registered(ts: *TunnelServer, sid: str) bool {
   found := false
   sync.lock(&ts.slots_lock)
   for i in 0..ts.slots.len {
-    if ts.slots[i].in_use && bytes.equal(ts.slots[i].session_id[..ts.slots[i].session_id_len], sid) { found = true }
+    if ts.slots[i].in_use && fixed_str(ts.slots[i].session_id[..], ts.slots[i].session_id_len) == sid { found = true }
   }
   sync.unlock(&ts.slots_lock)
   return found
@@ -754,8 +726,7 @@ fn test_terminate_inside_register_activate_window() {
   hold_addr := loopback_addr(arena, listening_port(hl.descriptor, 0))
   hs := HoldSrv{ lock: sync.mutex(), listener: hl }
   sync.lock(&hs.lock)
-  no_t: *posix.Thread = nil
-  hth := posix.spawn<HoldSrv>(arena, hold_srv_loop, &hs, thread.SpawnOptions{ stack_size: 256 * mem.KiB }) catch no_t
+  hth := posix.spawn<HoldSrv>(arena, hold_srv_loop, &hs, .{ stack_size: 256 * mem.KiB }) catch nil
   sync.unlock(&hs.lock)
 
   store := open_mem_store(arena)
@@ -794,7 +765,7 @@ fn test_terminate_inside_register_activate_window() {
   sync.unlock(&gate)
 
   reply := read_reply(arena, &c)
-  testing.expect(!bytes.equal(reply, "OK"), "tunnel terminated inside the window never opens")
+  testing.expect(reply != "OK", "tunnel terminated inside the window never opens")
   net.connection_close(&c)
   released := false
   for _ in 0..500 {
@@ -806,20 +777,19 @@ fn test_terminate_inside_register_activate_window() {
   }
   testing.expect(released, "handshake finished")
   sync.lock(&st.lock)
-  empty_s := SessionRecord{}
-  s := get_session(arena, &store, "sess_race") catch empty_s
+  s := get_session(arena, &store, "sess_race") catch .{}
   audit := list_door_audit(arena, &store, 100) catch []
   sync.unlock(&st.lock)
-  testing.expect(bytes.equal(s.status, "terminated"), s.status)
+  testing.expect(s.status == "terminated", s.status)
   connected := false
   for e in audit {
-    if bytes.equal(e.action, "session_connect") { connected = true }
+    if e.action == "session_connect" { connected = true }
   }
   testing.expect(!connected, "no session_connect is recorded for the terminated session")
   ts.test_gate = nil
 
   atomic.store_u32(&hs.stop, 1, atomic.SeqCst)
-  w := net.connect_tcp_ipv4(&haddr) catch net.Connection{}
+  w := net.connect_tcp_ipv4(&haddr) catch .{}
   if w.descriptor > 0 { net.connection_close(&w) }
   if hth != nil {
     _ = posix.join(hth) catch {}
@@ -836,23 +806,19 @@ fn test_admin_token_revocation_survives_restart() {
   defer close_door_store(&store)
   i1 := install_admin_token(arena, &store, "s3cret") catch false
   testing.expect(i1, "admin token installed")
-  empty_1 := DoorTokenRecord{}
-  t1 := lookup_door_token(arena, &store, "s3cret") catch empty_1
-  testing.expect(bytes.equal(t1.id, "admin") && bytes.equal(t1.subject, "root"), "admin token authenticates")
+  t1 := lookup_door_token(arena, &store, "s3cret") catch .{}
+  testing.expect(t1.id == "admin" && t1.subject == "root", "admin token authenticates")
   _ = revoke_door_token(&store, "admin") catch false
   i2 := install_admin_token(arena, &store, "s3cret") catch true
   testing.expect(!i2, "restart with the revoked admin token is refused")
   _ = upsert_door_token(arena, &store, "admin", "root", "admin", "s3cret", 0) catch {}
-  empty_2 := DoorTokenRecord{}
-  t2 := lookup_door_token(arena, &store, "s3cret") catch empty_2
+  t2 := lookup_door_token(arena, &store, "s3cret") catch .{}
   testing.expect(t2.id.len == 0, "re-storing the same value never clears the revocation")
   i3 := install_admin_token(arena, &store, "n3w-secret") catch false
   testing.expect(i3, "a rotated admin token is accepted")
-  empty_3 := DoorTokenRecord{}
-  t3 := lookup_door_token(arena, &store, "n3w-secret") catch empty_3
-  testing.expect(bytes.equal(t3.id, "admin"), "rotated admin token authenticates")
-  empty_4 := DoorTokenRecord{}
-  t4 := lookup_door_token(arena, &store, "s3cret") catch empty_4
+  t3 := lookup_door_token(arena, &store, "n3w-secret") catch .{}
+  testing.expect(t3.id == "admin", "rotated admin token authenticates")
+  t4 := lookup_door_token(arena, &store, "s3cret") catch .{}
   testing.expect(t4.id.len == 0, "the old admin token stays dead after rotation")
 }
 
@@ -880,7 +846,7 @@ fn head_row_hash(arena: *mem.Arena, store: *const DoorStore) str {
 // (or any writer bypassing record_door_audit) would.
 fn append_unchecked_row(arena: *mem.Arena, store: *const DoorStore, id: i64, prev: str) {
   ts := now_unix_secs()
-  eh := sha256_hex(arena, audit_preimage_v2(arena, id, prev, ts, "root", "old", "t", "ok", "d"))
+  eh := sha256_hex_str(arena, audit_preimage_v2(arena, id, prev, ts, "root", "old", "t", "ok", "d"))
   exec_test_sql(arena, store, strings.format(arena, "INSERT INTO audit_log (id, subject, action, target, outcome, detail, created_at, prev_hash, entry_hash, hash_version) VALUES ({}, 'root', 'old', 't', 'ok', 'd', {}, '{}', '{}', 2);", id, ts, prev, eh))
 }
 
@@ -899,26 +865,25 @@ fn test_audit_anchor_staleness() {
   h2 := head_row_hash(arena, &store)
   _ = record_door_audit(arena, &store, "root", "a", "t", "ok", "3") catch {}
   ok := verify_door_audit_chain(arena, &store)
-  testing.expect(ok.ok && bytes.equal(ok.checkpoint, "meta+file"), ok.error)
+  testing.expect(ok.ok && ok.checkpoint == "meta+file", ok.error)
 
   // The anchor update for row 3 was lost (failed write, crash, restored file).
-  fs.write_all(path, strings.format(arena, "2 2 {}\n", h2)) catch {}
+  fs.write_text(path, strings.format(arena, "2 2 {}\n", h2)) catch {}
   stale := verify_door_audit_chain(arena, &store)
-  testing.expect(!stale.ok && bytes.contains(stale.error, "audit anchor file is stale: at id 2, log head at id 3 (run `door audit reanchor` after investigating)"), stale.error)
+  testing.expect(!stale.ok && strings.contains(stale.error, "audit anchor file is stale: at id 2, log head at id 3 (run `door audit reanchor` after investigating)"), stale.error)
   testing.expect(stale.checked == 3 && stale.head_hash.len == 64, "stale anchor still reports the chain")
   // Later writes do not quietly advance a stale anchor.
   _ = record_door_audit(arena, &store, "root", "a", "t", "ok", "4") catch {}
   stale2 := verify_door_audit_chain(arena, &store)
-  testing.expect(!stale2.ok && bytes.contains(stale2.error, "at id 2, log head at id 4"), stale2.error)
+  testing.expect(!stale2.ok && strings.contains(stale2.error, "at id 2, log head at id 4"), stale2.error)
 
   // reanchor repairs the stale anchor and rewrites it in place.
   r := reanchor_door_audit(arena, &store, stale2.head_hash, "root")
   testing.expect(r.ok, r.error)
   good := verify_door_audit_chain(arena, &store)
-  testing.expect(good.ok && bytes.equal(good.checkpoint, "meta+file"), good.error)
-  empty_f: []u8
-  raw := fs.read_all(arena, path, 4096) catch empty_f
-  testing.expect(bytes.equal(raw, strings.format(arena, "{} {} {}\n", good.last_id, good.checked, good.head_hash)), "anchor file holds the head")
+  testing.expect(good.ok && good.checkpoint == "meta+file", good.error)
+  raw := fs.read_text(arena, path) catch ""
+  testing.expect(raw == strings.format(arena, "{} {} {}\n", good.last_id, good.checked, good.head_hash), "anchor file holds the head")
   // Atomic replacement leaves no temporary files behind.
   entries := fs.list(arena, dir) catch []
   testing.expect(entries.len == 1, "only the anchor file remains in its directory")
@@ -931,7 +896,7 @@ fn test_audit_anchor_staleness() {
   _ = record_door_audit(arena, &store2, "root", "a", "t", "ok", "2") catch {}
   append_unchecked_row(arena, &store2, 3, head_row_hash(arena, &store2))
   lag := verify_door_audit_chain(arena, &store2)
-  testing.expect(!lag.ok && bytes.contains(lag.error, "audit checkpoint (meta) is stale: at id 2, log head at id 3"), lag.error)
+  testing.expect(!lag.ok && strings.contains(lag.error, "audit checkpoint (meta) is stale: at id 2, log head at id 3"), lag.error)
   // In normal operation the meta checkpoint advances with every row.
   store3 := open_mem_store(arena)
   defer close_door_store(&store3)
@@ -952,35 +917,35 @@ fn test_audit_anchor_empty_file_and_unreadable() {
   _ = record_door_audit(arena, &store, "root", "a", "t", "ok", "1") catch {}
   _ = record_door_audit(arena, &store, "root", "a", "t", "ok", "2") catch {}
   path := strings.format(arena, "{}/empty.anchor", dir)
-  fs.write_all(path, "") catch {}
+  fs.write_text(path, "") catch {}
   set_audit_anchor_path(&store, arena, path) catch { testing.expect(false, "set empty anchor path") }
   v1 := verify_door_audit_chain(arena, &store)
-  testing.expect(v1.ok && bytes.equal(v1.checkpoint, "meta+file") && v1.last_id == 2, v1.error)
+  testing.expect(v1.ok && v1.checkpoint == "meta+file" && v1.last_id == 2, v1.error)
 
   ws := strings.format(arena, "{}/ws.anchor", dir)
-  fs.write_all(ws, " \n\t\n") catch {}
+  fs.write_text(ws, " \n\t\n") catch {}
   set_audit_anchor_path(&store, arena, ws) catch { testing.expect(false, "set whitespace anchor path") }
   v2 := verify_door_audit_chain(arena, &store)
-  testing.expect(v2.ok && bytes.equal(v2.checkpoint, "meta+file"), v2.error)
+  testing.expect(v2.ok && v2.checkpoint == "meta+file", v2.error)
 
   // An empty log with an empty anchor: nothing to anchor yet; the first row initialises it.
   fresh := open_mem_store(arena)
   defer close_door_store(&fresh)
   fp := strings.format(arena, "{}/fresh.anchor", dir)
-  fs.write_all(fp, "") catch {}
+  fs.write_text(fp, "") catch {}
   set_audit_anchor_path(&fresh, arena, fp) catch { testing.expect(false, "set fresh anchor path") }
   v3 := verify_door_audit_chain(arena, &fresh)
   testing.expect(v3.ok && v3.checked == 0, v3.error)
   _ = record_door_audit(arena, &fresh, "root", "a", "t", "ok", "1") catch {}
   v4 := verify_door_audit_chain(arena, &fresh)
-  testing.expect(v4.ok && bytes.equal(v4.checkpoint, "meta+file") && v4.last_id == 1, v4.error)
+  testing.expect(v4.ok && v4.checkpoint == "meta+file" && v4.last_id == 1, v4.error)
 
   // The anchor disappears: the chain is still walked and reported alongside the problem.
   _ = fs.remove(ws) catch {}
   gone := verify_door_audit_chain(arena, &store)
-  testing.expect(!gone.ok && gone.checked == 2 && gone.last_id == 2 && gone.head_hash.len == 64 && bytes.contains(gone.error, "missing"), gone.error)
+  testing.expect(!gone.ok && gone.checked == 2 && gone.last_id == 2 && gone.head_hash.len == 64 && strings.contains(gone.error, "missing"), gone.error)
   exec_test_sql(arena, &store, "UPDATE audit_log SET detail = 'forged' WHERE id = 1;")
   both := verify_door_audit_chain(arena, &store)
-  testing.expect(!both.ok && bytes.contains(both.error, "tampered at id 1") && bytes.contains(both.error, "anchor file"), both.error)
+  testing.expect(!both.ok && strings.contains(both.error, "tampered at id 1") && strings.contains(both.error, "anchor file"), both.error)
   remove_test_dir(arena, dir)
 }

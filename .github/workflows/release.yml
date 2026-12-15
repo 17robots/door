@@ -21,7 +21,7 @@ jobs:
       RELEASE_SIGNING_KEY: ${{ secrets.RELEASE_SIGNING_KEY }}
     with:
       tool: door
-      dyn_version: 0.1.0-preview.73
+      dyn_version: 0.1.0-preview.76
       apt_packages: libsqlite3-dev libssl-dev
       files: LICENSE README.md SECURITY.md
       sbom: true

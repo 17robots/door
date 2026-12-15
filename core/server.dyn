@@ -1,6 +1,5 @@
 // High-Speed Evented Control Plane + Zero-Trust Tunnel Server for door (`door server`).
 
-use "core/bytes"
 use "core/io"
 use "heap/encoding/base64"
 use json "heap/encoding/json"
@@ -104,16 +103,16 @@ struct RequestArena {
 // fresh arena only when called outside evented (e.g. in-process unit tests).
 fn request_arena(res: *http.Response) RequestArena {
   a := evented.arena(res)
-  if a != nil { return RequestArena{ arena: a, owned: false } }
-  return RequestArena{ arena: mem.arena_alloc(0), owned: true }
+  if a != nil { return .{ arena: a, owned: false } }
+  return .{ arena: mem.arena_alloc(0), owned: true }
 }
 
 fn request_arena_release(ra: RequestArena) {
   if ra.owned { mem.arena_release(ra.arena) }
 }
 
-fn send_json(res: *http.Response, status: u16, body: []const u8) !io.IoErr {
-  try http.respond(res, body, http.ResponseOptions{ status: status, content_type: "application/json" })
+fn send_json(res: *http.Response, status: u16, body: str) !io.IoErr {
+  try http.json(res, status, body)
 }
 
 fn json_err(arena: *mem.Arena, msg: str) str {
@@ -124,12 +123,11 @@ fn door_authenticate(arena: *mem.Arena, req: *const http.Request, st: *DoorServe
   // 1. Check short-lived Ed25519 `dial-access-cert-v1` header (`X-Door-Cert: <base64(cert_json)>`)
   cert_hdr := http.header(req.raw, "X-Door-Cert") catch ""
   if cert_hdr.len > 0 && st.dial_ca_pubkey.len > 0 {
-    empty_b: []u8
-    raw_cert := base64.decode(arena, trim_ascii(cert_hdr)) catch empty_b
+    raw_cert := base64.decode_str(arena, trim_ascii(cert_hdr)) catch []
     if raw_cert.len > 0 {
       vc := verify_dial_access_cert(arena, raw_cert, st.dial_ca_pubkey, now_unix_secs())
       if vc.ok {
-        return DoorAuthSubject{
+        return .{
           ok: true,
           subject: dial_identity(arena, vc.subject),
           // Roles come from door.dcf `roles { <role> { subjects = [...] } }`, keyed by the
@@ -143,20 +141,20 @@ fn door_authenticate(arena: *mem.Arena, req: *const http.Request, st: *DoorServe
   }
   // 2. Bearer token (or X-Door-Token) lookup in SQLite
   auth := http.header(req.raw, "Authorization") catch ""
-  raw_tok: str = ""
-  if bytes.starts_with(auth, "Bearer ") || bytes.starts_with(auth, "bearer ") {
-    raw_tok = trim_ascii(auth[7..])
+  raw_tok := if strings.starts_with(auth, "Bearer ") || strings.starts_with(auth, "bearer ") {
+    trim_ascii(auth[7..])
+  } else {
+    ""
   }
   if raw_tok.len == 0 {
     raw_tok = trim_ascii(http.header(req.raw, "X-Door-Token") catch "")
   }
-  if raw_tok.len == 0 { return DoorAuthSubject{ ok: false } }
+  if raw_tok.len == 0 { return .{ ok: false } }
   sync.lock(&st.lock)
-  empty_t := DoorTokenRecord{}
-  tok := lookup_door_token(arena, st.store, raw_tok) catch empty_t
+  tok := lookup_door_token(arena, st.store, raw_tok) catch .{}
   sync.unlock(&st.lock)
-  if tok.id.len == 0 { return DoorAuthSubject{ ok: false } }
-  return DoorAuthSubject{ ok: true, subject: tok.subject, roles: tok.roles, via_cert: false, token_id: tok.id, token_expires_at: tok.expires_at }
+  if tok.id.len == 0 { return .{ ok: false } }
+  return .{ ok: true, subject: tok.subject, roles: tok.roles, via_cert: false, token_id: tok.id, token_expires_at: tok.expires_at }
 }
 
 pub fn dial_identity(arena: *mem.Arena, cert_subject: str) str {
@@ -165,17 +163,16 @@ pub fn dial_identity(arena: *mem.Arena, cert_subject: str) str {
 
 // The certificate subject behind a `dial:<subject>` identity (for the roles block lookup).
 fn cert_subject_of(identity: str) str {
-  if bytes.starts_with(identity, DialIdentityPrefix) { return identity[DialIdentityPrefix.len..] }
-  return identity
+  return strings.strip_prefix(identity, DialIdentityPrefix)
 }
 
 // Whether the caller holds the credential that made the request: the very same token
 // (door_authenticate only accepts tokens that are not revoked or expired), or, for a request
 // made with a dial certificate, a certificate for the same subject.
 fn is_requesting_credential(s: *const DoorAuthSubject, ar: *const AccessRequestRecord) bool {
-  if !bytes.equal(s.subject, ar.subject) { return false }
+  if s.subject != ar.subject { return false }
   if ar.via_cert { return s.via_cert }
-  return !s.via_cert && ar.requester_token_id.len > 0 && bytes.equal(s.token_id, ar.requester_token_id)
+  return !s.via_cert && ar.requester_token_id.len > 0 && s.token_id == ar.requester_token_id
 }
 
 fn subject_is_admin(s: *const DoorAuthSubject) bool {
@@ -184,7 +181,7 @@ fn subject_is_admin(s: *const DoorAuthSubject) bool {
 
 // Admins see everything; other callers only items that belong to their own subject.
 fn subject_can_see(s: *const DoorAuthSubject, owner: str) bool {
-  return subject_is_admin(s) || bytes.equal(s.subject, owner)
+  return subject_is_admin(s) || s.subject == owner
 }
 
 // Identity policy for opening a tunnel: dial certs must also be scoped to the target,
@@ -271,12 +268,12 @@ fn bc_roles(c: *BodyCheck, obj: *const json.Value, key: str, fallback: str) str 
       strings.push(&b, e.text)
     }
   }
-  return strings.bytes(&b)
+  return strings.text(&b)
 }
 
 // Parses the request body as a JSON object; on failure sends 400 and returns nil.
 fn parse_object_body(arena: *mem.Arena, res: *http.Response, req: *const http.Request) *const json.Value!io.IoErr {
-  parsed := json.parse(arena, req.body) catch {
+  parsed := json.parse_borrowed_bytes(arena, req.body) catch {
     try send_json(res, 400, json_err(arena, "invalid JSON"))
     return nil
   }
@@ -289,43 +286,48 @@ fn parse_object_body(arena: *mem.Arena, res: *http.Response, req: *const http.Re
 
 fn d_web_ui(res: *http.Response, _req: *const http.Request, st: *DoorServerState) !io.IoErr {
   if !st.enable_ui {
-    try http.respond(res, "Door Web UI disabled (pass --ui)\n", http.ResponseOptions{ status: 404, content_type: "text/plain" })
+    try http.respond_str(res, "Door Web UI disabled (pass --ui)\n", .{ status: 404, content_type: "text/plain" })
     return
   }
-  hdrs: [4]http.Header = [
-    http.Header{ name: "X-Content-Type-Options", value: "nosniff" },
-    http.Header{ name: "X-Frame-Options", value: "DENY" },
-    http.Header{ name: "Referrer-Policy", value: "no-referrer" },
-    http.Header{ name: "Content-Security-Policy", value: "default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; connect-src 'self'; frame-ancestors 'none'" },
-  ]
-  try http.respond(res, DoorWebUiHtml, http.ResponseOptions{ status: 200, content_type: "text/html; charset=utf-8", headers: hdrs[..] })
+  try http.respond(res, DoorWebUiHtml, .{
+    status: 200,
+    content_type: "text/html; charset=utf-8",
+    headers: [
+      .{ name: "X-Content-Type-Options", value: "nosniff" },
+      .{ name: "X-Frame-Options", value: "DENY" },
+      .{ name: "Referrer-Policy", value: "no-referrer" },
+      .{ name: "Content-Security-Policy", value: "default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; connect-src 'self'; frame-ancestors 'none'" },
+    ],
+  })
 }
 
 fn d_web_ui_css(res: *http.Response, _req: *const http.Request, st: *DoorServerState) !io.IoErr {
   if !st.enable_ui {
-    try http.respond(res, "Door Web UI disabled (pass --ui)\n", http.ResponseOptions{ status: 404, content_type: "text/plain" })
+    try http.respond_str(res, "Door Web UI disabled (pass --ui)\n", .{ status: 404, content_type: "text/plain" })
     return
   }
-  hdrs: [1]http.Header = [
-    http.Header{ name: "X-Content-Type-Options", value: "nosniff" },
-  ]
-  try http.respond(res, kit.console_css(), http.ResponseOptions{ status: 200, content_type: "text/css; charset=utf-8", headers: hdrs[..] })
+  try http.respond(res, kit.console_css(), .{
+    status: 200,
+    content_type: "text/css; charset=utf-8",
+    headers: [.{ name: "X-Content-Type-Options", value: "nosniff" }],
+  })
 }
 
 fn d_web_ui_js(res: *http.Response, _req: *const http.Request, st: *DoorServerState) !io.IoErr {
   if !st.enable_ui {
-    try http.respond(res, "Door Web UI disabled (pass --ui)\n", http.ResponseOptions{ status: 404, content_type: "text/plain" })
+    try http.respond_str(res, "Door Web UI disabled (pass --ui)\n", .{ status: 404, content_type: "text/plain" })
     return
   }
-  hdrs: [1]http.Header = [
-    http.Header{ name: "X-Content-Type-Options", value: "nosniff" },
-  ]
-  try http.respond(res, kit.console_js(), http.ResponseOptions{ status: 200, content_type: "application/javascript; charset=utf-8", headers: hdrs[..] })
+  try http.respond(res, kit.console_js(), .{
+    status: 200,
+    content_type: "application/javascript; charset=utf-8",
+    headers: [.{ name: "X-Content-Type-Options", value: "nosniff" }],
+  })
 }
 
 fn d_web_ui_suite(res: *http.Response, _req: *const http.Request, st: *DoorServerState) !io.IoErr {
   if !st.enable_ui {
-    try http.respond(res, "Door Web UI disabled (pass --ui)\n", http.ResponseOptions{ status: 404, content_type: "text/plain" })
+    try http.respond_str(res, "Door Web UI disabled (pass --ui)\n", .{ status: 404, content_type: "text/plain" })
     return
   }
   ra := request_arena(res)
@@ -339,10 +341,8 @@ fn d_health(res: *http.Response, _req: *const http.Request, st: *DoorServerState
   ra := request_arena(res)
   defer request_arena_release(ra)
   arena := ra.arena
-  has_ca: str = "false"
-  if st.dial_ca_pubkey.len > 0 { has_ca = "true" }
-  tls_s: str = "false"
-  if st.tls_on { tls_s = "true" }
+  has_ca := if st.dial_ca_pubkey.len > 0 { "true" } else { "false" }
+  tls_s := if st.tls_on { "true" } else { "false" }
   links := kit.suite_links_from_env(arena)
   suite_json := kit.suite_links_json(arena, &links)
   try send_json(res, 200, strings.format(arena, "{{\"status\":\"ok\",\"version\":{},\"tunnel_port\":{},\"connector_port\":{},\"tls\":{},\"dial_ca_configured\":{},\"suite\":{}}}", json.write_string(arena, door_version()), st.tunnel_port, st.connector_port, tls_s, has_ca, suite_json))
@@ -369,15 +369,14 @@ fn d_metrics(res: *http.Response, _req: *const http.Request, st: *DoorServerStat
   defer request_arena_release(ra)
   arena := ra.arena
   sync.lock(&st.lock)
-  empty_m := DoorMetrics{}
-  m := get_door_metrics(st.store) catch empty_m
+  m := get_door_metrics(st.store) catch .{}
   sync.unlock(&st.lock)
   body := strings.format(arena, "# TYPE door_targets_total gauge\ndoor_targets_total {}\n# TYPE door_sessions_total gauge\ndoor_sessions_total {}\n# TYPE door_sessions_active gauge\ndoor_sessions_active {}\n", m.targets_total, m.sessions_total, m.sessions_active)
-  try http.respond(res, body, http.ResponseOptions{ status: 200, content_type: "text/plain; version=0.0.4" })
+  try http.respond_str(res, body, .{ status: 200, content_type: "text/plain; version=0.0.4" })
 }
 
 fn d_fallback(res: *http.Response, req: *const http.Request, st: *DoorServerState) !io.IoErr {
-  if bytes.starts_with(req.path, "/app/") || bytes.equal(req.path, "/app") {
+  if strings.starts_with(req.path, "/app/") || req.path == "/app" {
     try d_app_proxy(res, req, st)
     return
   }
@@ -392,7 +391,7 @@ fn door_dispatch(res: *http.Response, req: *const http.Request, table: *http.Rou
 // this is its one-listener path (the one it takes itself where SO_REUSEPORT cannot balance).
 fn serve_api_ipv6(arena: *mem.Arena, workers: []evented.Worker, bind: *const BindAddr, port: u16,
   config: evented.Config, router: *http.Router<DoorServerState>) !io.IoErr {
-  signals := try signal.watch(signal.Set{ interrupt: true, terminate: true })
+  signals := try signal.watch(.{ interrupt: true, terminate: true })
   defer signal.close(&signals)
   listener := try bind_listen(bind, port, 1024)
   defer net.listener_close(&listener)

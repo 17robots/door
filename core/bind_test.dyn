@@ -1,6 +1,5 @@
 // `door server --bind`: parsing, and listeners that really sit on the address given.
 
-use "core/bytes"
 use "heap/mem"
 use "std/net"
 use "std/net/socket"
@@ -14,8 +13,7 @@ fn bind_host_of(arena: *mem.Arena, text: str) str {
 
 // The parsed address, or an empty one (0.0.0.0) when it does not parse.
 fn bind_or_empty(text: str) BindAddr {
-  b := parse_bind_addr(text) catch { return BindAddr{} }
-  return b
+  return parse_bind_addr(text) catch .{}
 }
 
 fn bind_valid(text: str) bool {
@@ -27,16 +25,17 @@ fn test_bind_addr_parsing() {
   arena := mem.arena_alloc(0)
   defer mem.arena_release(arena)
 
-  testing.expect(bytes.equal(bind_host_of(arena, "127.0.0.1"), "127.0.0.1"), "default")
-  testing.expect(bytes.equal(bind_host_of(arena, "localhost"), "127.0.0.1"), "localhost is 127.0.0.1")
-  testing.expect(bytes.equal(bind_host_of(arena, "10.20.30.40"), "10.20.30.40"), "any IPv4 address")
-  testing.expect(bytes.equal(bind_host_of(arena, "0.0.0.0"), "0.0.0.0"), "IPv4 wildcard")
-  testing.expect(bytes.equal(bind_host_of(arena, "::"), "[::]"), "IPv6 wildcard")
-  testing.expect(bytes.equal(bind_host_of(arena, "::1"), "[::1]"), "IPv6 loopback")
-  testing.expect(bytes.equal(bind_host_of(arena, "[2001:DB8:0:0::5]"), "[2001:db8::5]"), "bracketed, printed in RFC 5952 form")
+  testing.expect(bind_host_of(arena, "127.0.0.1") == "127.0.0.1", "default")
+  testing.expect(bind_host_of(arena, "localhost") == "127.0.0.1", "localhost is 127.0.0.1")
+  testing.expect(bind_host_of(arena, "10.20.30.40") == "10.20.30.40", "any IPv4 address")
+  testing.expect(bind_host_of(arena, "0.0.0.0") == "0.0.0.0", "IPv4 wildcard")
+  testing.expect(bind_host_of(arena, "::") == "[::]", "IPv6 wildcard")
+  testing.expect(bind_host_of(arena, "::1") == "[::1]", "IPv6 loopback")
+  testing.expect(bind_host_of(arena, "[2001:DB8:0:0::5]") == "[2001:db8::5]", "bracketed, printed in RFC 5952 form")
 
-  bad: [9]str = ["", "door.internal", "10.0.0", "10.0.0.256", "10.0.0.5:9200", "fe80::1%eth0", "::1::2", "[::1", "1.2.3.4.5"]
-  for t in bad { testing.expect(!bind_valid(t), t) }
+  for t in ["", "door.internal", "10.0.0", "10.0.0.256", "10.0.0.5:9200", "fe80::1%eth0", "::1::2", "[::1", "1.2.3.4.5"] {
+    testing.expect(!bind_valid(t), t)
+  }
 
   lo := bind_or_empty("127.9.9.9")
   testing.expect(bind_is_loopback(&lo) && !bind_is_wildcard(&lo), "127/8 is loopback")
@@ -77,8 +76,7 @@ fn test_bind_listeners_use_the_given_address() {
   ip6 := socket.address_ip(&a)
   testing.expect(ip6.length == 16 && ip6.bytes[15] == 1 && ip6.port == hub.port, "hub listens on ::1")
   addr6 := socket.ipv6(ip6.bytes, hub.port, 0)
-  empty_c := net.Connection{}
-  c := net.connect_tcp_ipv6(&addr6) catch empty_c
+  c := net.connect_tcp_ipv6(&addr6) catch .{}
   testing.expect(c.descriptor > 0, "the hub accepts on ::1")
   if c.descriptor > 0 { net.connection_close(&c) }
   stop_connector_hub(hub)

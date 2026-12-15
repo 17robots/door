@@ -2,7 +2,6 @@
 // Just-In-Time (JIT) break-glass access request routes (`/v1/requests*`).
 // Routing, auth, and BodyCheck live in server.dyn.
 
-use "core/bytes"
 use "core/io"
 use json "heap/encoding/json"
 use "heap/mem"
@@ -30,7 +29,7 @@ pub fn issue_session_in_store(arena: *mem.Arena, store: *const DoorStore, subjec
   grant_hash: str = ""
   if with_grant {
     grant = strings.format(arena, "gr_{}", random_hex(arena, 16))
-    grant_hash = sha256_hex(arena, grant)
+    grant_hash = sha256_hex_str(arena, grant)
   }
   now := now_unix_secs()
   // Bounded before the addition, so `now + ttl` cannot overflow even for legacy rows.
@@ -51,7 +50,7 @@ pub fn issue_session_in_store(arena: *mem.Arena, store: *const DoorStore, subjec
   }
   _ = create_session(store, &rec) catch {}
   _ = record_door_audit(arena, store, subject, "session_authorize", tgt.name, "ok", strings.format(arena, "sid={}", sid)) catch {}
-  return struct_grant{ session_id: sid, grant_token: grant, expires_at: rec.expires_at }
+  return .{ session_id: sid, grant_token: grant, expires_at: rec.expires_at }
 }
 
 fn d_session_authorize(res: *http.Response, req: *const http.Request, st: *DoorServerState) !io.IoErr {
@@ -78,8 +77,7 @@ fn d_session_authorize(res: *http.Response, req: *const http.Request, st: *DoorS
   }
 
   sync.lock(&st.lock)
-  empty_t := TargetRecord{}
-  tgt := get_target(arena, st.store, tname) catch empty_t
+  tgt := get_target(arena, st.store, tname) catch .{}
   if tgt.name.len == 0 {
     sync.unlock(&st.lock)
     try send_json(res, 404, json_err(arena, strings.format(arena, "target '{}' not found", tname)))
@@ -167,7 +165,7 @@ fn d_sessions_list(res: *http.Response, req: *const http.Request, st: *DoorServe
     )
   }
   strings.push(&b, "]}")
-  try send_json(res, 200, strings.bytes(&b))
+  try send_json(res, 200, strings.text(&b))
 }
 
 fn d_session_terminate(res: *http.Response, req: *const http.Request, st: *DoorServerState) !io.IoErr {
@@ -181,8 +179,7 @@ fn d_session_terminate(res: *http.Response, req: *const http.Request, st: *DoorS
   }
   sid := http.param(req, "id") catch ""
   sync.lock(&st.lock)
-  empty_s := SessionRecord{}
-  s := get_session(arena, st.store, sid) catch empty_s
+  s := get_session(arena, st.store, sid) catch .{}
   if s.id.len == 0 {
     sync.unlock(&st.lock)
     try send_json(res, 404, json_err(arena, "session not found"))
@@ -206,8 +203,7 @@ fn d_session_recording(res: *http.Response, req: *const http.Request, st: *DoorS
   }
   sid := http.param(req, "id") catch ""
   sync.lock(&st.lock)
-  empty_s := SessionRecord{}
-  s := get_session(arena, st.store, sid) catch empty_s
+  s := get_session(arena, st.store, sid) catch .{}
   sync.unlock(&st.lock)
   if s.id.len == 0 {
     try send_json(res, 404, json_err(arena, "session not found"))
@@ -247,7 +243,7 @@ fn d_requests_list(res: *http.Response, req: *const http.Request, st: *DoorServe
     push_request_json(arena, &b, &reqs[i])
   }
   strings.push(&b, "]}")
-  try send_json(res, 200, strings.bytes(&b))
+  try send_json(res, 200, strings.text(&b))
 }
 
 // GET /v1/requests/:id — the request's status. When the caller is the requester and the
@@ -263,18 +259,16 @@ fn d_request_get(res: *http.Response, req: *const http.Request, st: *DoorServerS
   }
   rid := http.param(req, "id") catch ""
   sync.lock(&st.lock)
-  empty_r := AccessRequestRecord{}
-  ar := get_access_request(arena, st.store, rid) catch empty_r
+  ar := get_access_request(arena, st.store, rid) catch .{}
   if ar.id.len == 0 || !subject_can_see(&sub, ar.subject) {
     sync.unlock(&st.lock)
     try send_json(res, 404, json_err(arena, "request not found"))
     return
   }
   grant_part: str = ""
-  if bytes.equal(sub.subject, ar.subject) && bytes.equal(ar.status, "approved") && ar.session_id.len > 0 {
-    empty_s := SessionRecord{}
-    s := get_session(arena, st.store, ar.session_id) catch empty_s
-    if s.id.len > 0 && bytes.equal(s.status, "authorized") && s.grant_hash.len == 0 && now_unix_secs() < s.expires_at {
+  if sub.subject == ar.subject && ar.status == "approved" && ar.session_id.len > 0 {
+    s := get_session(arena, st.store, ar.session_id) catch .{}
+    if s.id.len > 0 && s.status == "authorized" && s.grant_hash.len == 0 && now_unix_secs() < s.expires_at {
       // The grant goes only to the credential that made the request, and only while that
       // credential is still allowed to reach the target.
       if !is_requesting_credential(&sub, &ar) {
@@ -283,8 +277,7 @@ fn d_request_get(res: *http.Response, req: *const http.Request, st: *DoorServerS
         try send_json(res, 403, json_err(arena, "the grant can only be collected with the credential that made the request"))
         return
       }
-      empty_t := TargetRecord{}
-      tgt := get_target(arena, st.store, ar.target_name) catch empty_t
+      tgt := get_target(arena, st.store, ar.target_name) catch .{}
       if tgt.name.len == 0 || !access_allowed(sub.roles, sub.via_cert, sub.cert_targets, &tgt) {
         _ = record_door_audit(arena, st.store, sub.subject, "jit_grant_pickup", ar.target_name, "denied", strings.format(arena, "req={} requester no longer allowed", ar.id)) catch {}
         sync.unlock(&st.lock)
@@ -292,7 +285,7 @@ fn d_request_get(res: *http.Response, req: *const http.Request, st: *DoorServerS
         return
       }
       grant := strings.format(arena, "gr_{}", random_hex(arena, 16))
-      claimed := set_session_grant_once(st.store, s.id, sha256_hex(arena, grant)) catch false
+      claimed := set_session_grant_once(st.store, s.id, sha256_hex_str(arena, grant)) catch false
       if claimed {
         _ = record_door_audit(arena, st.store, sub.subject, "jit_grant_pickup", ar.target_name, "ok", strings.format(arena, "req={} sid={}", ar.id, s.id)) catch {}
         grant_part = strings.format(arena, ",\"grant_token\":{},\"tunnel_port\":{},\"protocol\":{},\"expires_at\":{}", json.write_string(arena, grant), st.tunnel_port, json.write_string(arena, s.protocol), s.expires_at)
@@ -324,13 +317,12 @@ fn d_request_approve(res: *http.Response, req: *const http.Request, st: *DoorSer
     try send_json(res, 404, json_err(arena, "request not found"))
     return
   }
-  if !bytes.equal(ar.status, "pending") {
+  if ar.status != "pending" {
     sync.unlock(&st.lock)
     try send_json(res, 409, json_err(arena, strings.format(arena, "request is {}, not pending", ar.status)))
     return
   }
-  empty_t := TargetRecord{}
-  tgt := get_target(arena, st.store, ar.target_name) catch empty_t
+  tgt := get_target(arena, st.store, ar.target_name) catch .{}
   if tgt.name.len == 0 {
     sync.unlock(&st.lock)
     try send_json(res, 404, json_err(arena, strings.format(arena, "target '{}' no longer exists", ar.target_name)))
@@ -344,9 +336,8 @@ fn d_request_approve(res: *http.Response, req: *const http.Request, st: *DoorSer
     roles = roles_for_subject(arena, st.roles, cert_subject_of(ar.subject))
     cert_targets = strings.split(arena, ar.requester_cert_targets, ",")
   } else {
-    empty_k := DoorTokenRecord{}
-    tok := get_usable_door_token(arena, st.store, ar.requester_token_id) catch empty_k
-    if tok.id.len == 0 || !bytes.equal(tok.subject, ar.subject) {
+    tok := get_usable_door_token(arena, st.store, ar.requester_token_id) catch .{}
+    if tok.id.len == 0 || tok.subject != ar.subject {
       _ = record_door_audit(arena, st.store, sub.subject, "jit_approve", ar.target_name, "denied", strings.format(arena, "req={} requester credential no longer valid", rid)) catch {}
       sync.unlock(&st.lock)
       try send_json(res, 403, json_err(arena, "requester's token is revoked, expired or unknown"))
@@ -384,14 +375,13 @@ fn d_request_deny(res: *http.Response, req: *const http.Request, st: *DoorServer
   }
   rid := http.param(req, "id") catch ""
   sync.lock(&st.lock)
-  empty_r := AccessRequestRecord{}
-  ar := get_access_request(arena, st.store, rid) catch empty_r
+  ar := get_access_request(arena, st.store, rid) catch .{}
   if ar.id.len == 0 {
     sync.unlock(&st.lock)
     try send_json(res, 404, json_err(arena, "request not found"))
     return
   }
-  if bytes.equal(ar.status, "pending") {
+  if ar.status == "pending" {
     ok := transition_access_request(st.store, rid, "pending", "denied", sub.subject) catch false
     if ok {
       _ = record_door_audit(arena, st.store, sub.subject, "jit_deny", ar.target_name, "denied", strings.format(arena, "req={}", rid)) catch {}
@@ -404,7 +394,7 @@ fn d_request_deny(res: *http.Response, req: *const http.Request, st: *DoorServer
     try send_json(res, 200, strings.format(arena, "{{\"denied\":true,\"request_id\":{}}}", json.write_string(arena, rid)))
     return
   }
-  if bytes.equal(ar.status, "approved") {
+  if ar.status == "approved" {
     // Changing one's mind after approval revokes the session and cuts any live tunnel.
     ok := transition_access_request(st.store, rid, "approved", "revoked", sub.subject) catch false
     if !ok {
@@ -412,9 +402,8 @@ fn d_request_deny(res: *http.Response, req: *const http.Request, st: *DoorServer
       try send_json(res, 409, json_err(arena, "request is no longer approved"))
       return
     }
-    empty_s := SessionRecord{}
-    s := get_session(arena, st.store, ar.session_id) catch empty_s
-    if s.id.len > 0 && (bytes.equal(s.status, "authorized") || bytes.equal(s.status, "active")) {
+    s := get_session(arena, st.store, ar.session_id) catch .{}
+    if s.id.len > 0 && (s.status == "authorized" || s.status == "active") {
       _ = update_session_state(st.store, s.id, "terminated", s.bytes_in, s.bytes_out, "", now_unix_secs()) catch {}
     }
     _ = record_door_audit(arena, st.store, sub.subject, "jit_revoke", ar.target_name, "ok", strings.format(arena, "req={} sid={}", rid, ar.session_id)) catch {}

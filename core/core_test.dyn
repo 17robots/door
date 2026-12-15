@@ -3,9 +3,7 @@
 //   - Ed25519 `dial-access-cert-v1` cryptographic verification & tamper/expiry/scope rejection
 //   - Live zero-trust full-duplex audited TCP tunnel with recording, single-use grant rejection, & audit chain verification
 
-use "core/bytes"
 use "core/crypto/ed25519"
-use "heap/encoding/base64"
 use json "heap/encoding/json"
 use "heap/mem"
 use "heap/strings"
@@ -15,7 +13,6 @@ use "std/net"
 use "std/net/socket"
 use "std/sync"
 use "std/testing"
-use "std/thread"
 use "std/thread/posix"
 use sq "vendor/sqlite"
 
@@ -26,7 +23,7 @@ fn test_door_dcf_config_and_rbac() {
   src := "name = homelab-gw\ntargets {\n  \"prod-db\" {\n    protocol = postgres\n    address = \"10.0.1.20:5432\"\n    require_approval = true\n    record_session = true\n    allowed_roles = [\"dba\", \"sre\"]\n  }\n  \"ssh-box\" {\n    protocol = ssh\n    address = \"192.168.1.50:22\"\n    allowed_roles = [\"admin\"]\n  }\n}\nroles {\n  dba { subjects = [\"bob\"] }\n}\n"
   res := parse_door_config_source(arena, src)
   testing.expect(res.ok && res.config.targets.len == 2, res.error)
-  testing.expect(bytes.equal(res.config.targets[0].protocol, "postgres") && res.config.targets[0].require_approval, "prod-db JIT decoded")
+  testing.expect(res.config.targets[0].protocol == "postgres" && res.config.targets[0].require_approval, "prod-db JIT decoded")
   testing.expect(roles_csv_allows("dba", "dba,sre"), "dba allowed")
   testing.expect(!roles_csv_allows("viewer", "dba,sre"), "viewer denied")
   testing.expect(roles_csv_allows("admin", "dba"), "admin allowed")
@@ -36,11 +33,11 @@ fn test_starter_config_and_init() {
   arena := mem.arena_alloc(0)
   defer mem.arena_release(arena)
 
-  testing.expect(bytes.starts_with(StarterConfigSrc, "//@schema $door/config\n"), "starter config has schema header")
+  testing.expect(strings.starts_with(StarterConfigSrc, "//@schema $door/config\n"), "starter config has schema header")
   res := parse_door_config_source(arena, StarterConfigSrc)
   testing.expect(res.ok, res.error)
-  testing.expect(res.config.roles.len == 1 && bytes.equal(res.config.roles[0].name, "admin"), "starter config defines admin role")
-  testing.expect(res.config.targets.len == 1 && bytes.equal(res.config.targets[0].protocol, "http"), "starter config defines sample http target")
+  testing.expect(res.config.roles.len == 1 && res.config.roles[0].name == "admin", "starter config defines admin role")
+  testing.expect(res.config.targets.len == 1 && res.config.targets[0].protocol == "http", "starter config defines sample http target")
 
   rand_b: [8]u8
   random.fill(rand_b[..]) catch {}
@@ -64,16 +61,16 @@ fn test_dial_access_cert_verification() {
   random.fill(seed[..]) catch {}
   pub_k: [32]u8
   ed25519.public_key(pub_k[..], seed[..]) catch {}
-  pub_b64 := base64.encode(arena, pub_k[..])
+  pub_b64 := base64_encode_str(arena, pub_k[..])
 
   now := now_unix_secs()
   payload := strings.format(arena, "{{\"type\":\"dial-access-cert-v1\",\"subject\":\"alice\",\"principal\":\"alice\",\"targets\":[\"prod-db\"],\"iat\":{},\"exp\":{}}}", now, now + 3600)
   sig: [64]u8
   ed25519.sign(sig[..], payload, seed[..]) catch {}
-  cert_json := strings.format(arena, "{{\"payload_b64\":{},\"signature\":{},\"algorithm\":\"ed25519\"}}", json.write_string(arena, base64.encode(arena, payload)), json.write_string(arena, base64.encode(arena, sig[..])))
+  cert_json := strings.format(arena, "{{\"payload_b64\":{},\"signature\":{},\"algorithm\":\"ed25519\"}}", json.write_string(arena, base64_encode_text(arena, payload)), json.write_string(arena, base64_encode_str(arena, sig[..])))
 
   ok_v := verify_dial_access_cert(arena, cert_json, pub_b64, now + 10)
-  testing.expect(ok_v.ok && bytes.equal(ok_v.subject, "alice") && cert_allows_target(ok_v.targets, "prod-db") && !cert_allows_target(ok_v.targets, "other"), "valid dial access cert verified")
+  testing.expect(ok_v.ok && ok_v.subject == "alice" && cert_allows_target(ok_v.targets, "prod-db") && !cert_allows_target(ok_v.targets, "other"), "valid dial access cert verified")
 
   // Expired cert MUST be rejected
   exp_v := verify_dial_access_cert(arena, cert_json, pub_b64, now + 7200)
@@ -114,8 +111,7 @@ fn test_live_audited_zero_trust_tunnel_and_audit_chain() {
   echo_addr := loopback_addr(arena, listening_port(el.descriptor, 0))
   es := EchoSrv{ lock: sync.mutex(), listener: el }
   sync.lock(&es.lock)
-  no_t: *posix.Thread = nil
-  eth := posix.spawn<EchoSrv>(arena, echo_srv_once, &es, thread.SpawnOptions{ stack_size: 256 * mem.KiB }) catch no_t
+  eth := posix.spawn<EchoSrv>(arena, echo_srv_once, &es, .{ stack_size: 256 * mem.KiB }) catch nil
   sync.unlock(&es.lock)
   testing.expect(eth != nil, "echo thread spawned")
 
@@ -143,7 +139,7 @@ fn test_live_audited_zero_trust_tunnel_and_audit_chain() {
     target_name: "private-echo",
     target_address: echo_addr,
     protocol: "tcp",
-    grant_hash: sha256_hex(arena, grant),
+    grant_hash: sha256_hex_str(arena, grant),
     status: "authorized",
     expires_at: now + 600,
     created_at: now,
@@ -164,7 +160,7 @@ fn test_live_audited_zero_trust_tunnel_and_audit_chain() {
   _ = net.connection_write(&cli, "DOOR-V1 sess_test_1 gr_test_single_use_secret\n") catch {}
   lbuf: [64]u8
   ln := read_line_conn(&cli, lbuf[..])
-  testing.expect(bytes.equal(lbuf[..ln], "OK"), "tunnel handshake OK")
+  testing.expect(#cast(str, lbuf[..ln]) == "OK", "tunnel handshake OK")
 
   _ = net.connection_write(&cli, "SELECT 1;") catch {}
   rbuf: [64]u8
@@ -175,7 +171,7 @@ fn test_live_audited_zero_trust_tunnel_and_audit_chain() {
     rn += k
   }
   net.connection_close(&cli)
-  testing.expect(bytes.equal(rbuf[..rn], "ECHO:SELECT 1;"), "proxied payload through zero-trust tunnel")
+  testing.expect(#cast(str, rbuf[..rn]) == "ECHO:SELECT 1;", "proxied payload through zero-trust tunnel")
 
   if eth != nil {
     _ = posix.join(eth) catch {}
@@ -187,13 +183,12 @@ fn test_live_audited_zero_trust_tunnel_and_audit_chain() {
   closed_s := SessionRecord{}
   for _ in 0..1000 {
     sync.lock(&slock)
-    empty_s := SessionRecord{}
-    closed_s = get_session(arena, &store, "sess_test_1") catch empty_s
+    closed_s = get_session(arena, &store, "sess_test_1") catch .{}
     sync.unlock(&slock)
-    if bytes.equal(closed_s.status, "closed") { break }
+    if closed_s.status == "closed" { break }
     time.sleep(10 * time.Millisecond)
   }
-  testing.expect(bytes.equal(closed_s.status, "closed") && closed_s.bytes_in > 0 && bytes.contains(closed_s.recording, "SELECT 1;"), "session closed with recorded transcript")
+  testing.expect(closed_s.status == "closed" && closed_s.bytes_in > 0 && strings.contains(closed_s.recording, "SELECT 1;"), "session closed with recorded transcript")
 
   // Replay of single-use grant MUST be rejected!
   cli2 := net.connect_tcp_ipv4(&taddr) catch {
@@ -203,26 +198,25 @@ fn test_live_audited_zero_trust_tunnel_and_audit_chain() {
   defer net.connection_close(&cli2)
   _ = net.connection_write(&cli2, "DOOR-V1 sess_test_1 gr_test_single_use_secret\n") catch {}
   ln2 := read_line_conn(&cli2, lbuf[..])
-  testing.expect(bytes.starts_with(lbuf[..ln2], "ERR"), "single-use grant replay rejected")
+  testing.expect(strings.starts_with(#cast(str, lbuf[..ln2]), "ERR"), "single-use grant replay rejected")
 
   // Verify SHA-256 audit hash chain + tamper detection
   vr := verify_door_audit_chain(arena, &store)
   testing.expect(vr.ok && vr.checked >= 2, vr.error)
-  tsql := "UPDATE audit_log SET detail = 'forged' WHERE id = 1;"
-  tbuf := mem.push_bytes(arena, tsql.len + 1)
-  _ = sq.execute(store.db, tsql, tbuf) catch {}
+  _ = sq.execute_str(store.db, "UPDATE audit_log SET detail = 'forged' WHERE id = 1;") catch {}
   vr_bad := verify_door_audit_chain(arena, &store)
   testing.expect(!vr_bad.ok && vr_bad.broken_id == 1, "door audit tamper detected")
 
-  testing.expect(DoorWebUiHtml.len > 4000 && bytes.contains(DoorWebUiHtml, "/v1/sessions"), "embedded Door Web UI intact")
-  testing.expect(bytes.contains(DoorWebUiHtml, "id=\"target-form-panel\" class=\"panel\" data-closable"), "collapsible target form panel present")
-  testing.expect(bytes.contains(DoorWebUiHtml, "id=\"conn-form-panel\" class=\"panel\" data-closable"), "collapsible connector form panel present")
-  testing.expect(bytes.contains(DoorWebUiHtml, "id=\"token-form-panel\" class=\"panel\" data-closable"), "collapsible token form panel present")
-  testing.expect(bytes.contains(DoorWebUiHtml, "data-shortcut-search"), "keyboard search shortcut wired")
-  testing.expect(bytes.contains(DoorWebUiHtml, "KitUI.initShortcuts"), "KitUI.initShortcuts wired")
-  testing.expect(bytes.contains(DoorWebUiHtml, "KitUI.confirmInline"), "KitUI.confirmInline wired")
-  testing.expect(bytes.contains(DoorWebUiHtml, "actions-cell"), "single-line actions-cell wired")
-  testing.expect(!bytes.contains(DoorWebUiHtml, "confirm("), "no browser confirm() dialogs remain")
+  ui_html := DoorWebUiHtml
+  testing.expect(ui_html.len > 4000 && strings.contains(ui_html, "/v1/sessions"), "embedded Door Web UI intact")
+  testing.expect(strings.contains(ui_html, "id=\"target-form-panel\" class=\"panel\" data-closable"), "collapsible target form panel present")
+  testing.expect(strings.contains(ui_html, "id=\"conn-form-panel\" class=\"panel\" data-closable"), "collapsible connector form panel present")
+  testing.expect(strings.contains(ui_html, "id=\"token-form-panel\" class=\"panel\" data-closable"), "collapsible token form panel present")
+  testing.expect(strings.contains(ui_html, "data-shortcut-search"), "keyboard search shortcut wired")
+  testing.expect(strings.contains(ui_html, "KitUI.initShortcuts"), "KitUI.initShortcuts wired")
+  testing.expect(strings.contains(ui_html, "KitUI.confirmInline"), "KitUI.confirmInline wired")
+  testing.expect(strings.contains(ui_html, "actions-cell"), "single-line actions-cell wired")
+  testing.expect(!strings.contains(ui_html, "confirm("), "no browser confirm() dialogs remain")
 }
 
 struct EchoSrvN {
@@ -257,7 +251,7 @@ fn add_test_session(arena: *mem.Arena, store: *DoorStore, id: str, grant: str, a
     target_name: "multi-echo",
     target_address: addr,
     protocol: "tcp",
-    grant_hash: sha256_hex(arena, grant),
+    grant_hash: sha256_hex_str(arena, grant),
     status: "authorized",
     expires_at: now + 600,
     created_at: now,
@@ -289,8 +283,7 @@ fn test_local_tunnels_run_concurrently_one_session_each() {
   echo_addr := loopback_addr(arena, listening_port(el.descriptor, 0))
   es := EchoSrvN{ lock: sync.mutex(), listener: el, count: 2 }
   sync.lock(&es.lock)
-  no_t: *posix.Thread = nil
-  eth := posix.spawn<EchoSrvN>(arena, echo_srv_n, &es, thread.SpawnOptions{ stack_size: 256 * mem.KiB }) catch no_t
+  eth := posix.spawn<EchoSrvN>(arena, echo_srv_n, &es, .{ stack_size: 256 * mem.KiB }) catch nil
   sync.unlock(&es.lock)
   testing.expect(eth != nil, "echo thread spawned")
 
@@ -344,7 +337,7 @@ fn test_local_tunnels_run_concurrently_one_session_each() {
   n2 := read_all_conn(&c2, b2[..])
   net.connection_close(&c1)
   net.connection_close(&c2)
-  testing.expect(bytes.equal(b1[..n1], "ECHO:one") && bytes.equal(b2[..n2], "ECHO:two"), "both concurrent tunnels carried their own bytes")
+  testing.expect(#cast(str, b1[..n1]) == "ECHO:one" && #cast(str, b2[..n2]) == "ECHO:two", "both concurrent tunnels carried their own bytes")
 
   // A third connection over an already-used grant is refused by the gateway: one tunnel per session.
   c3 := net.connect_tcp_ipv4(&laddr) catch {
@@ -386,8 +379,7 @@ fn loopback_addr(arena: *mem.Arena, port: u16) str {
 // for addresses that must refuse connections; a test's own listeners bind port 0 directly.
 fn free_port() u16 {
   addr := socket.ipv4(127, 0, 0, 1, 0)
-  empty_l := net.Listener{}
-  l := net.listen_tcp_ipv4(&addr, 1) catch empty_l
+  l := net.listen_tcp_ipv4(&addr, 1) catch .{}
   if l.descriptor <= 0 { return 0 }
   p := listening_port(l.descriptor, 0)
   net.listener_close(&l)

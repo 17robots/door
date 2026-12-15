@@ -36,14 +36,12 @@ pub fn tls_stream_accept(_arena: *mem.Arena, _s: *DoorStream, _ctx: rawptr, _tim
 }
 
 fn client_anchors(arena: *mem.Arena, opts: *const ClientTlsOpts) []const []const u8 {
-  empty_r: []const []const u8
   if opts.ca_file.len > 0 {
-    empty_b: []u8
-    raw := fs.read_all(arena, opts.ca_file, 4 * mem.MiB) catch empty_b
-    if raw.len == 0 { return empty_r }
-    return tls13.load_pem_roots(arena, raw) catch empty_r
+    raw := fs.read_all(arena, opts.ca_file, 4 * mem.MiB) catch []
+    if raw.len == 0 { return [] }
+    return tls13.load_pem_roots(arena, raw) catch []
   }
-  return tls13.load_system_roots(arena) catch empty_r
+  return tls13.load_system_roots(arena) catch []
 }
 
 pub fn tls_stream_connect(arena: *mem.Arena, s: *DoorStream, opts: *const ClientTlsOpts, host: str, timeout_ns: i64) str {
@@ -62,14 +60,12 @@ pub fn tls_stream_connect(arena: *mem.Arena, s: *DoorStream, opts: *const Client
     _ = socket.receive_timeout(fd, timeout_ns) catch {}
     _ = socket.send_timeout(fd, timeout_ns) catch {}
   }
-  cfg := tls13.ClientConfig{
+  sess := tls13.client_handshake(ta, net.connection_reader(&s.conn), net.connection_writer(&s.conn), .{
     hostname: host,
-    alpn: "",
     anchors: anchors,
     now_unix: time.realtime_now().seconds,
     insecure_skip_verify: false,
-  }
-  sess := tls13.client_handshake(ta, net.connection_reader(&s.conn), net.connection_writer(&s.conn), cfg) catch err {
+  }) catch err {
     mem.arena_release(ta)
     if err == .PermissionDenied { return "server certificate not trusted" }
     return "TLS handshake failed (is the server speaking TLS?)"
@@ -87,10 +83,10 @@ pub fn tls_stream_read(s: *DoorStream, dst: []u8, timeout_ns: i64) StreamRead!io
   sess := #cast(*tls13.Session, s.tls)
   if sess.read_pos >= sess.read_len && timeout_ns >= 0 {
     ev := try socket.wait(s.conn.descriptor, socket.PollReadable, timeout_ns)
-    if ev == 0 { return StreamRead{ timed_out: true } }
+    if ev == 0 { return .{ timed_out: true } }
   }
   n := try tls13.read(sess, dst)
-  return StreamRead{ count: n }
+  return .{ count: n }
 }
 
 pub fn tls_stream_write_all(s: *DoorStream, data: []const u8) !io.IoErr {

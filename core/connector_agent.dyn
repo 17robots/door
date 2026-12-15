@@ -13,7 +13,6 @@
 // needs no access to the gateway's API or tunnel port. See connector.dyn for the protocol;
 // the gateway decides what the connector may reach (its roles), not the allowlist.
 
-use "core/bytes"
 use "core/parse"
 use "core/slice"
 use "core/sync/atomic"
@@ -26,7 +25,6 @@ use "std/net"
 use "std/net/dns"
 use "std/net/socket"
 use "std/sync"
-use "std/thread"
 use "std/thread/posix"
 use "std/time"
 
@@ -77,32 +75,32 @@ pub fn parse_client_tunnels(arena: *mem.Arena, text: str) ClientTunnelList {
     if entry.len == 0 { continue }
     sp := ClientTunnelSpec{}
     body := entry
-    if body.len > 4 && eq_fold(body[..4], "udp:") {
+    if body.len > 4 && strings.equal_ascii_fold(body[..4], "udp:") {
       sp.udp = true
       body = body[4..]
-    } else if body.len > 4 && eq_fold(body[..4], "tcp:") {
+    } else if body.len > 4 && strings.equal_ascii_fold(body[..4], "tcp:") {
       body = body[4..]
     }
     eq := find_byte(body, '=')
     if eq >= body.len {
-      return ClientTunnelList{ error: strings.format(arena, "client tunnel '{}' needs [udp:]<target>=127.0.0.1:<port>", entry) }
+      return .{ error: strings.format(arena, "client tunnel '{}' needs [udp:]<target>=127.0.0.1:<port>", entry) }
     }
     target := trim_ascii(body[..eq])
     listen := trim_ascii(body[eq + 1..])
     if !valid_target_ref(target) {
-      return ClientTunnelList{ error: strings.format(arena, "client tunnel '{}': bad target name '{}'", entry, target) }
+      return .{ error: strings.format(arena, "client tunnel '{}': bad target name '{}'", entry, target) }
     }
     col := find_byte(listen, ':')
     if col == 0 || col >= listen.len - 1 || find_byte(listen[col + 1..], ':') < listen.len - col - 1 {
-      return ClientTunnelList{ error: strings.format(arena, "client tunnel '{}': listen address must be <loopback IPv4>:<port>", entry) }
+      return .{ error: strings.format(arena, "client tunnel '{}': listen address must be <loopback IPv4>:<port>", entry) }
     }
     host := listen[..col]
     port := parse.value<u16>(listen[col + 1..]) catch 0
     if port == 0 {
-      return ClientTunnelList{ error: strings.format(arena, "client tunnel '{}': bad port '{}'", entry, listen[col + 1..]) }
+      return .{ error: strings.format(arena, "client tunnel '{}': bad port '{}'", entry, listen[col + 1..]) }
     }
     ip: u32 = 0
-    if eq_fold(host, "localhost") {
+    if strings.equal_ascii_fold(host, "localhost") {
       ip = (127 << 24) | 1
     } else {
       ip_ok := true
@@ -111,7 +109,7 @@ pub fn parse_client_tunnels(arena: *mem.Arena, text: str) ClientTunnelList {
         break 0
       }
       if !ip_ok || (ip >> 24) != 127 {
-        return ClientTunnelList{ error: strings.format(arena, "client tunnel '{}': listen address '{}' must be loopback (127.0.0.0/8 or localhost)", entry, host) }
+        return .{ error: strings.format(arena, "client tunnel '{}': listen address '{}' must be loopback (127.0.0.0/8 or localhost)", entry, host) }
       }
     }
     sp.target = strings.clone(arena, target)
@@ -122,23 +120,22 @@ pub fn parse_client_tunnels(arena: *mem.Arena, text: str) ClientTunnelList {
     sp.port = port
     for prev in items.items {
       if prev.udp == sp.udp && prev.port == sp.port && prev.ip[0] == sp.ip[0] && prev.ip[1] == sp.ip[1] && prev.ip[2] == sp.ip[2] && prev.ip[3] == sp.ip[3] {
-        return ClientTunnelList{ error: strings.format(arena, "client tunnel '{}': {} listens on that address already", entry, prev.target) }
+        return .{ error: strings.format(arena, "client tunnel '{}': {} listens on that address already", entry, prev.target) }
       }
     }
     if items.items.len >= MaxClientTunnels {
-      return ClientTunnelList{ error: strings.format(arena, "at most {} client tunnels", MaxClientTunnels) }
+      return .{ error: strings.format(arena, "at most {} client tunnels", MaxClientTunnels) }
     }
     array.push(&items, sp)
   }
   out := mem.push_array<ClientTunnelSpec>(arena, items.items.len)
   _ = slice.copy(out, items.items)
-  return ClientTunnelList{ items: out }
+  return .{ items: out }
 }
 
 // "udp:wazuh=127.0.0.1:1514" (for logs).
 pub fn client_tunnel_text(arena: *mem.Arena, sp: *const ClientTunnelSpec) str {
-  proto: str = "tcp"
-  if sp.udp { proto = "udp" }
+  proto := if sp.udp { "udp" } else { "tcp" }
   return strings.format(arena, "{} -> {}:{}.{}.{}.{}:{}", sp.target, proto, sp.ip[0], sp.ip[1], sp.ip[2], sp.ip[3], sp.port)
 }
 
@@ -252,7 +249,7 @@ fn agent_stopped(agent: *ConnectorAgent) bool {
 }
 
 fn agent_log(agent: *ConnectorAgent, msg: str) {
-  console.println("door connector[{}]: {}", agent.name[..agent.name_len], msg)
+  console.println("door connector[{}]: {}", fixed_str(agent.name[..], agent.name_len), msg)
 }
 
 // Opens a stream to the gateway's connector port (TLS per config). "" on success.
@@ -265,7 +262,7 @@ fn agent_dial_gateway(arena: *mem.Arena, agent: *ConnectorAgent, s: *DoorStream)
     terr := tls_stream_connect(arena, s, &agent.cfg.tls_opts, host_of(agent.cfg.gateway), 15 * time.Second)
     if terr.len > 0 {
       stream_close(s)
-      if bytes.contains(terr, "handshake") {
+      if strings.contains(terr, "handshake") {
         return strings.format(arena, "{} (is the gateway serving TLS? connectors refuse plain-TCP gateways unless --insecure-dev)", terr)
       }
       return terr
@@ -293,7 +290,7 @@ struct OpenCtx {
 fn open_refuse(ctx: *OpenCtx, reason: str) {
   _ = atomic.fetch_add_u32(&ctx.agent.refused, 1, atomic.SeqCst)
   agent_log(ctx.agent, strings.format(ctx.arena, "refused sid={} target={}: {}", ctx.sid, ctx.target, reason))
-  stream_write_all(&ctx.link.stream, strings.format(ctx.arena, "REFUSED {} {} {}\n", ctx.sid, ctx.nonce, reason)) catch {}
+  stream_write_str(&ctx.link.stream, strings.format(ctx.arena, "REFUSED {} {} {}\n", ctx.sid, ctx.nonce, reason)) catch {}
 }
 
 fn agent_open_thread(ctx: *OpenCtx) {
@@ -308,9 +305,8 @@ fn agent_open_thread(ctx: *OpenCtx) {
     thread_arena_release(arena)
   }
   // "udp:host:port" asks for a UDP session.
-  want_udp := bytes.starts_with(ctx.target, "udp:")
-  taddr := ctx.target
-  if want_udp { taddr = ctx.target[4..] }
+  want_udp := strings.starts_with(ctx.target, "udp:")
+  taddr := if want_udp { ctx.target[4..] } else { ctx.target }
   host: str = ""
   port := split_target_address(taddr, &host)
   if host.len == 0 || port == 0 {
@@ -319,12 +315,10 @@ fn agent_open_thread(ctx: *OpenCtx) {
   }
   // An IPv6 literal is never looked up as IPv4, and IPv6 lookups only happen when an IPv6
   // rule could match or the name has no IPv4 address.
-  is_v6_literal := find_byte(host, ':') < host.len
-  empty_u32: []u32
-  ips := empty_u32
+  is_v6_literal := strings.contains(host, ":")
+  ips: []u32
   if !is_v6_literal {
-    empty_ips: []dns.Ipv4
-    resolved := dns.lookup_ipv4(arena, host, 5 * time.Second) catch empty_ips
+    resolved := dns.lookup_ipv4(arena, host, 5 * time.Second) catch []
     if resolved.len > 0 {
       ips = mem.push_array<u32>(arena, resolved.len)
       for i in 0..resolved.len {
@@ -333,10 +327,9 @@ fn agent_open_thread(ctx: *OpenCtx) {
       }
     }
   }
-  empty_ips6: []dns.Ipv6
-  ips6 := empty_ips6
+  ips6: []dns.Ipv6
   if is_v6_literal || allow_has_v6(&agent.cfg.allow) || ips.len == 0 {
-    ips6 = dns.lookup_ipv6(arena, host, 5 * time.Second) catch empty_ips6
+    ips6 = dns.lookup_ipv6(arena, host, 5 * time.Second) catch []
   }
   d := allow_decide_proto(&agent.cfg.allow, host, port, ips, ips6, want_udp)
   if !d.ok {
@@ -385,7 +378,7 @@ fn agent_open_thread(ctx: *OpenCtx) {
     return
   }
   defer stream_close(&data)
-  stream_write_all(&data, strings.format(arena, "DOOR-CONN-DATA {} {}\n", ctx.sid, ctx.nonce)) catch {
+  stream_write_str(&data, strings.format(arena, "DOOR-CONN-DATA {} {}\n", ctx.sid, ctx.nonce)) catch {
     open_refuse(ctx, "data connection failed")
     return
   }
@@ -424,7 +417,7 @@ fn agent_open_udp(ctx: *OpenCtx, d: *const AllowDecision, port: u16, link_held: 
     return
   }
   defer stream_close(&data)
-  stream_write_all(&data, strings.format(arena, "DOOR-CONN-DATA {} {}\n", ctx.sid, ctx.nonce)) catch {
+  stream_write_str(&data, strings.format(arena, "DOOR-CONN-DATA {} {}\n", ctx.sid, ctx.nonce)) catch {
     open_refuse(ctx, "data connection failed")
     return
   }
@@ -448,8 +441,7 @@ fn agent_spawn_open(agent: *ConnectorAgent, link: *AgentLink, sid: str, nonce: s
   ctx.ready_lock = sync.mutex()
   sync.lock(&ctx.ready_lock)
   _ = atomic.fetch_add_u32(&link.users, 1, atomic.SeqCst)
-  no_t: *posix.Thread = nil
-  t := posix.spawn<OpenCtx>(a, agent_open_thread, ctx, thread.SpawnOptions{ stack_size: 256 * mem.KiB }) catch no_t
+  t := posix.spawn<OpenCtx>(a, agent_open_thread, ctx, .{ stack_size: 256 * mem.KiB }) catch nil
   sync.unlock(&ctx.ready_lock)
   if t == nil {
     _ = atomic.fetch_sub_u32(&link.users, 1, atomic.SeqCst)
@@ -493,7 +485,7 @@ fn split_fields(arena: *mem.Arena, line: str) []str {
 fn agent_link_once(arena: *mem.Arena, agent: *ConnectorAgent) LinkResult {
   link := mem.push<AgentLink>(arena)
   derr := agent_dial_gateway(arena, agent, &link.stream)
-  if derr.len > 0 { return LinkResult{ error: derr } }
+  if derr.len > 0 { return .{ error: derr } }
   sync.lock(&agent.lock)
   agent.link = &link.stream
   sync.unlock(&agent.lock)
@@ -525,31 +517,28 @@ fn agent_link_once(arena: *mem.Arena, agent: *ConnectorAgent) LinkResult {
 
 fn agent_link_serve(arena: *mem.Arena, agent: *ConnectorAgent, link: *AgentLink) LinkResult {
   s := &link.stream
-  stream_write_all(s, strings.format(arena, "DOOR-CONN-V1 {} {}\n", agent.cfg.token, door_version())) catch {
-    return LinkResult{ error: "gateway closed the connection" }
+  stream_write_str(s, strings.format(arena, "DOOR-CONN-V1 {} {}\n", agent.cfg.token, door_version())) catch {
+    return .{ error: "gateway closed the connection" }
   }
   lb := mem.push<LineBuf>(arena)
   lr := line_buf_read(s, lb, 15 * time.Second)
-  if !lr.ok { return LinkResult{ error: "no answer from the gateway (is this its connector port?)" } }
+  if !lr.ok { return .{ error: "no answer from the gateway (is this its connector port?)" } }
   first := trim_ascii(lr.line)
-  if bytes.starts_with(first, "ERR unauthorized") {
-    return LinkResult{ rejected: true, error: "gateway rejected the connector token (revoked or unknown)" }
+  if strings.starts_with(first, "ERR unauthorized") {
+    return .{ rejected: true, error: "gateway rejected the connector token (revoked or unknown)" }
   }
   f := split_fields(arena, first)
-  if f.len < 3 || !bytes.equal(f[0], "OK") {
-    return LinkResult{ error: strings.format(arena, "unexpected gateway answer: {}", first) }
+  if f.len < 3 || f[0] != "OK" {
+    return .{ error: strings.format(arena, "unexpected gateway answer: {}", first) }
   }
   // "clients=<n>": the gateway serves this connector's client tunnels, at most n at once.
   cmax: u32 = 0
-  if f.len >= 4 && bytes.starts_with(f[3], "clients=") {
+  if f.len >= 4 && strings.starts_with(f[3], "clients=") {
     cmax = parse.value<u32>(f[3][8..]) catch 0
     if cmax > MaxAgentClientSessions { cmax = MaxAgentClientSessions }
   }
   sync.lock(&agent.lock)
-  n := f[1].len
-  if n > 64 { n = 64 }
-  for k in 0..n { agent.name[k] = f[1][k] }
-  agent.name_len = n
+  agent.name_len = copy_into(agent.name[..], f[1])
   agent.cur = link
   agent.client_max = cmax
   sync.unlock(&agent.lock)
@@ -569,46 +558,41 @@ fn agent_link_serve(arena: *mem.Arena, agent: *ConnectorAgent, link: *AgentLink)
     if r.ok {
       last_rx = now
       line := trim_ascii(r.line)
-      if bytes.starts_with(line, "OPEN ") {
+      if strings.starts_with(line, "OPEN ") {
         open_mark := mem.arena_mark(arena)
         of := split_fields(arena, line)
         if of.len == 4 {
           agent_spawn_open(agent, link, of[1], of[2], of[3])
         }
         mem.arena_rewind(arena, open_mark)
-      } else if bytes.starts_with(line, "CLIENT-OK ") || bytes.starts_with(line, "CLIENT-ERR ") {
+      } else if strings.starts_with(line, "CLIENT-OK ") || strings.starts_with(line, "CLIENT-ERR ") {
         agent_client_answer(agent, line)
       }
-    } else if !r.timed_out { return LinkResult{ authed: true, error: "gateway closed the link" } }
+    } else if !r.timed_out { return .{ authed: true, error: "gateway closed the link" } }
     if now >= next_ping {
-      if now - last_rx > 3 * hb_ns {
-        return LinkResult{ authed: true, error: "gateway missed heartbeats" }
-      }
-      stream_write_all(s, "PING\n") catch {
-        return LinkResult{ authed: true, error: "gateway closed the link" }
+      if now - last_rx > 3 * hb_ns { return .{ authed: true, error: "gateway missed heartbeats" } }
+      stream_write_str(s, "PING\n") catch {
+        return .{ authed: true, error: "gateway closed the link" }
       }
       next_ping = now + hb_ns
     }
   }
-  return LinkResult{ authed: true, error: "stopped" }
+  return .{ authed: true, error: "stopped" }
 }
 
 // --- Client sessions over the gateway link ---
 
 // "CLIENT-OK <id> <sid> <grant>" or "CLIENT-ERR <id> <reason>": completes the request.
-fn agent_client_answer(agent: *ConnectorAgent, line: []const u8) {
-  ok := bytes.starts_with(line, "CLIENT-OK ")
-  rest := line[10..]
-  if !ok { rest = line[11..] }
-  rest = trim_ascii(rest)
+fn agent_client_answer(agent: *ConnectorAgent, line: str) {
+  ok := strings.starts_with(line, "CLIENT-OK ")
+  rest := trim_ascii(if ok { line[10..] } else { line[11..] })
   sp := find_byte(rest, ' ')
   id := rest[..sp]
-  tail: []const u8 = ""
-  if sp < rest.len { tail = trim_ascii(rest[sp + 1..]) }
+  tail := if sp < rest.len { trim_ascii(rest[sp + 1..]) } else { "" }
   sync.lock(&agent.lock)
   for i in 0..agent.reqs.len {
     r := &agent.reqs[i]
-    if !r.in_use || r.done || !bytes.equal(r.id[..], id) { continue }
+    if !r.in_use || r.done || fixed_str(r.id[..], r.id.len) != id { continue }
     r.done = true
     r.ok = false
     if ok {
@@ -672,7 +656,7 @@ fn agent_client_open(arena: *mem.Arena, agent: *ConnectorAgent, target: str, tra
     return "too many client sessions opening"
   }
   r := &agent.reqs[#cast(usize, idx)]
-  r.* = ClientReq{}
+  r.* = .{}
   r.in_use = true
   id := random_hex(arena, 8)
   _ = copy_into(r.id[..], id)
@@ -680,7 +664,7 @@ fn agent_client_open(arena: *mem.Arena, agent: *ConnectorAgent, target: str, tra
   _ = atomic.fetch_add_u32(&link.users, 1, atomic.SeqCst)
   sync.unlock(&agent.lock)
   wrote := true
-  stream_write_all(&link.stream, strings.format(arena, "CLIENT {} {} {}\n", id, target, transport)) catch { wrote = false }
+  stream_write_str(&link.stream, strings.format(arena, "CLIENT {} {} {}\n", id, target, transport)) catch { wrote = false }
   _ = atomic.fetch_sub_u32(&link.users, 1, atomic.SeqCst)
 
   sync.lock(&agent.lock)
@@ -693,21 +677,20 @@ fn agent_client_open(arena: *mem.Arena, agent: *ConnectorAgent, target: str, tra
   }
   done := r.done
   ok := r.ok
-  sid := strings.clone(arena, r.sid[..r.sid_len])
-  grant := strings.clone(arena, r.grant[..r.grant_len])
-  why := strings.clone(arena, r.err[..r.err_len])
+  sid := strings.clone(arena, fixed_str(r.sid[..], r.sid_len))
+  grant := strings.clone(arena, fixed_str(r.grant[..], r.grant_len))
+  why := strings.clone(arena, fixed_str(r.err[..], r.err_len))
   r.in_use = false
   sync.unlock(&agent.lock)
   if !wrote { return "the gateway link dropped" }
   if !done {
-    if agent_stopped(agent) { return "connector stopping" }
-    return "no answer from the gateway"
+    return if agent_stopped(agent) { "connector stopping" } else { "no answer from the gateway" }
   }
   if !ok { return why }
 
   derr := agent_dial_gateway(arena, agent, gw)
   if derr.len > 0 { return strings.format(arena, "data connection failed: {}", derr) }
-  stream_write_all(gw, strings.format(arena, "DOOR-CONN-CLIENT {} {} {}\n", sid, grant, transport)) catch {
+  stream_write_str(gw, strings.format(arena, "DOOR-CONN-CLIENT {} {} {}\n", sid, grant, transport)) catch {
     stream_close(gw)
     return "data connection failed"
   }
@@ -715,9 +698,9 @@ fn agent_client_open(arena: *mem.Arena, agent: *ConnectorAgent, target: str, tra
   rbuf: [256]u8
   lr := stream_read_line(gw, rbuf[..], 60 * time.Second)
   resp := trim_ascii(lr.line)
-  if !lr.ok || !bytes.equal(resp, "OK") {
+  if !lr.ok || resp != "OK" {
     stream_close(gw)
-    if bytes.starts_with(resp, "ERR ") { return strings.clone(arena, resp[4..]) }
+    if strings.starts_with(resp, "ERR ") { return strings.clone(arena, resp[4..]) }
     if resp.len == 0 { return "the gateway closed the session" }
     return strings.clone(arena, resp)
   }
@@ -825,8 +808,7 @@ fn agent_ct_accept_loop(ctx: *CtListenCtx) {
     c.ready_lock = sync.mutex()
     sync.lock(&c.ready_lock)
     _ = atomic.fetch_add_u32(&agent.ct_conns, 1, atomic.SeqCst)
-    no_t: *posix.Thread = nil
-    t := posix.spawn<CtConnCtx>(a, agent_ct_conn_thread, c, thread.SpawnOptions{ stack_size: 256 * mem.KiB }) catch no_t
+    t := posix.spawn<CtConnCtx>(a, agent_ct_conn_thread, c, .{ stack_size: 256 * mem.KiB }) catch nil
     sync.unlock(&c.ready_lock)
     if t == nil {
       _ = atomic.fetch_sub_u32(&agent.ct_conns, 1, atomic.SeqCst)
@@ -892,10 +874,9 @@ pub fn connector_client_tunnels_bind(arena: *mem.Arena, agent: *ConnectorAgent) 
       agent.ct_udp_fds[i] = fd
     } else {
       addr := socket.ipv4(sp.ip[0], sp.ip[1], sp.ip[2], sp.ip[3], sp.port)
-      empty_l := net.Listener{}
       l := net.listen_tcp_ipv4(&addr, 16) catch {
         ok = false
-        break empty_l
+        break .{}
       }
       agent.ct_listeners[i] = l
     }
@@ -928,11 +909,10 @@ fn agent_ct_start(arena: *mem.Arena, agent: *ConnectorAgent) {
     ctx.idx = i
     ctx.ready_lock = sync.mutex()
     sync.lock(&ctx.ready_lock)
-    no_t: *posix.Thread = nil
-    if agent.cfg.client_tunnels[i].udp {
-      agent.ct_threads[i] = posix.spawn<CtListenCtx>(arena, agent_ct_udp_loop, ctx, thread.SpawnOptions{ stack_size: 256 * mem.KiB }) catch no_t
+    agent.ct_threads[i] = if agent.cfg.client_tunnels[i].udp {
+      posix.spawn<CtListenCtx>(arena, agent_ct_udp_loop, ctx, .{ stack_size: 256 * mem.KiB }) catch nil
     } else {
-      agent.ct_threads[i] = posix.spawn<CtListenCtx>(arena, agent_ct_accept_loop, ctx, thread.SpawnOptions{ stack_size: 256 * mem.KiB }) catch no_t
+      posix.spawn<CtListenCtx>(arena, agent_ct_accept_loop, ctx, .{ stack_size: 256 * mem.KiB }) catch nil
     }
     sync.unlock(&ctx.ready_lock)
     if agent.ct_threads[i] == nil {
@@ -994,8 +974,7 @@ pub fn run_connector(arena: *mem.Arena, agent: *ConnectorAgent) i32 {
 }
 
 fn run_connector_links(arena: *mem.Arena, agent: *ConnectorAgent) i32 {
-  cap := agent.cfg.max_backoff_secs
-  if cap <= 0 { cap = 30 }
+  cap := if agent.cfg.max_backoff_secs > 0 { agent.cfg.max_backoff_secs } else { 30 }
   backoff: i64 = 1
   for !agent_stopped(agent) {
     la := thread_arena_alloc()

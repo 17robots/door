@@ -20,20 +20,18 @@ fn push_connector_json(arena: *mem.Arena, b: *strings.Builder, st: *DoorServerSt
     version = live.version
     remote = live.remote
   }
-  status: str = "disconnected"
-  if c.revoked {
-    status = "revoked"
+  status := if c.revoked {
+    "revoked"
   } else if c.token_hash.len == 0 {
-    status = "no token"
+    "no token"
   } else if live.connected {
-    status = "connected"
+    "connected"
+  } else {
+    "disconnected"
   }
-  b2s := "false"
-  if live.connected { b2s = "true" }
-  ht := "false"
-  if connector_token_active(c) { ht = "true" }
-  rv := "false"
-  if c.revoked { rv = "true" }
+  b2s := if live.connected { "true" } else { "false" }
+  ht := if connector_token_active(c) { "true" } else { "false" }
+  rv := if c.revoked { "true" } else { "false" }
   strings.push_format(
     b,
     "{{\"name\":{},\"description\":{},\"source\":{},\"status\":{},\"connected\":{},\"has_token\":{},\"revoked\":{},\"created_at\":{},\"token_issued_at\":{},\"connected_at\":{},\"last_seen\":{},\"version\":{},\"remote_addr\":{},\"roles\":{},\"max_client_sessions\":{},\"client_sessions\":{}}}",
@@ -75,7 +73,7 @@ fn d_connectors_list(res: *http.Response, req: *const http.Request, st: *DoorSer
     push_connector_json(arena, &b, st, &cons[i])
   }
   strings.push(&b, "]}")
-  try send_json(res, 200, strings.bytes(&b))
+  try send_json(res, 200, strings.text(&b))
 }
 
 // A fresh connector token: "dcn_" + 32 random bytes as hex. Fails rather than ever
@@ -175,8 +173,7 @@ fn d_connector_revoke(res: *http.Response, req: *const http.Request, st: *DoorSe
   // Its client sessions end as terminated (and audited); then every tunnel it carries or opened is cut.
   _ = tunnel_recheck_connector_sessions(st.tunnel, arena)
   cut := tunnel_kill_connector(st.tunnel, name)
-  ds: str = "false"
-  if dropped { ds = "true" }
+  ds := if dropped { "true" } else { "false" }
   try send_json(res, 200, strings.format(arena, "{{\"revoked\":true,\"name\":{},\"link_dropped\":{},\"tunnels_cut\":{}}}", json.write_string(arena, name), ds, cut))
 }
 

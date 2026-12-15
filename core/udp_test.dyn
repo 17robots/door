@@ -2,7 +2,6 @@
 // protocol/transport rules, `udp:` connector allowlist rules, and a live in-process gateway
 // carrying datagrams to a UDP echo target (oversized frames, wrong transports, kill switch).
 
-use "core/bytes"
 use "core/sync/atomic"
 use "heap/mem"
 use "heap/strings"
@@ -37,7 +36,7 @@ fn decode_all(arena: *mem.Arena, wire: []const u8, chunk: usize) DecodedFrames {
       off += st.consumed
       if st.oversized { out.oversized += 1 }
       if st.frame && out.count < out.frames.len {
-        out.frames[out.count] = strings.clone(arena, dec.buf[..st.len])
+        out.frames[out.count] = strings.clone(arena, #cast(str, dec.buf[..st.len]))
         out.count += 1
       }
     }
@@ -72,8 +71,8 @@ fn test_udp_framing() {
     d := decode_all(arena, wire[..n], sz)
     testing.expect(d.oversized == 1, "the oversized frame is skipped")
     testing.expect(d.count == 4, strings.format(arena, "four frames at chunk size {}", sz))
-    testing.expect(bytes.equal(d.frames[0], "hello") && d.frames[1].len == 0, "payloads survive any split")
-    testing.expect(d.frames[2].len == MaxUdpDatagram && bytes.equal(d.frames[3], "bye"), "max-size frame and the one after it")
+    testing.expect(d.frames[0] == "hello" && d.frames[1].len == 0, "payloads survive any split")
+    testing.expect(d.frames[2].len == MaxUdpDatagram && d.frames[3] == "bye", "max-size frame and the one after it")
   }
 
   over := mem.push_bytes(arena, MaxUdpDatagram + 1)
@@ -161,25 +160,21 @@ fn test_allowlist_udp_rules() {
   defer mem.arena_release(arena)
   ip_10_1_2_3: u32 = (10 << 24) | (1 << 16) | (2 << 8) | 3
   ip_10_0_0_5: u32 = (10 << 24) | 5
-  one: [1]u32 = [ip_10_1_2_3]
-  five: [1]u32 = [ip_10_0_0_5]
-  no6: []dns.Ipv6
   al := parse_allowlist(arena, "udp:10.0.0.0/8:514, 10.0.0.5:22, tcp:10.0.0.5:53, UDP:[2001:db8::/32]:53")
   testing.expect(al.error.len == 0 && al.rules.len == 4, al.error)
-  testing.expect(allow_decide_proto(&al, "10.1.2.3", 514, one[..], no6, true).ok, "a udp: rule allows UDP")
-  testing.expect(!allow_decide_proto(&al, "10.1.2.3", 514, one[..], no6, false).ok, "a udp: rule never allows TCP")
-  testing.expect(!allow_decide(&al, "10.1.2.3", 514, one[..]).ok, "the TCP check ignores udp: rules")
-  testing.expect(allow_decide(&al, "10.0.0.5", 22, five[..]).ok, "an unprefixed rule allows TCP")
-  udp22 := allow_decide_proto(&al, "10.0.0.5", 22, five[..], no6, true)
-  testing.expect(!udp22.ok && bytes.contains(udp22.reason, "udp"), "an unprefixed (TCP) rule never allows UDP")
-  testing.expect(!allow_decide_proto(&al, "10.0.0.5", 53, five[..], no6, true).ok, "a tcp: rule never allows UDP")
-  v6: [1]dns.Ipv6 = [dns.Ipv6{}]
+  testing.expect(allow_decide_proto(&al, "10.1.2.3", 514, [ip_10_1_2_3], [], true).ok, "a udp: rule allows UDP")
+  testing.expect(!allow_decide_proto(&al, "10.1.2.3", 514, [ip_10_1_2_3], [], false).ok, "a udp: rule never allows TCP")
+  testing.expect(!allow_decide(&al, "10.1.2.3", 514, [ip_10_1_2_3]).ok, "the TCP check ignores udp: rules")
+  testing.expect(allow_decide(&al, "10.0.0.5", 22, [ip_10_0_0_5]).ok, "an unprefixed rule allows TCP")
+  udp22 := allow_decide_proto(&al, "10.0.0.5", 22, [ip_10_0_0_5], [], true)
+  testing.expect(!udp22.ok && strings.contains(udp22.reason, "udp"), "an unprefixed (TCP) rule never allows UDP")
+  testing.expect(!allow_decide_proto(&al, "10.0.0.5", 53, [ip_10_0_0_5], [], true).ok, "a tcp: rule never allows UDP")
+  v6: [1]dns.Ipv6 = [.{}]
   v6[0].bytes[0] = 0x20
   v6[0].bytes[1] = 0x01
   v6[0].bytes[2] = 0x0d
   v6[0].bytes[3] = 0xb8
-  none: []u32
-  testing.expect(allow_decide_proto(&al, "x", 53, none, v6[..], true).is_v6, "udp: works with IPv6 rules")
+  testing.expect(allow_decide_proto(&al, "x", 53, [], v6[..], true).is_v6, "udp: works with IPv6 rules")
   bad := parse_allowlist(arena, "udp:")
   testing.expect(bad.error.len > 0, "a bare udp: prefix is an error")
   bad2 := parse_allowlist(arena, "udp:10.0.0.1")
@@ -209,7 +204,7 @@ fn udp_echo_loop(e: *UdpEchoSrv) {
     n := socket.receive_from(e.fd, buf[..], 0, from[..], &alen) catch 0
     if n == 0 { continue }
     reply: [2100]u8
-    if bytes.equal(buf[..n], "big") {
+    if #cast(str, buf[..n]) == "big" {
       // A reply over MaxUdpDatagram: the gateway must drop it.
       _ = socket.send_to(e.fd, big[..], 0, from[..alen]) catch 0
       continue
@@ -228,10 +223,13 @@ fn udp_handshake(arena: *mem.Arena, port: u16, sid: str, grant: str, transport: 
   addr := socket.ipv4(127, 0, 0, 1, port)
   c := net.connect_tcp_ipv4(&addr) catch {
     testing.expect(false, "connect tunnel failed")
-    return net.Connection{}
+    return .{}
   }
-  line := strings.format(arena, "DOOR-V1 {} {} {}\n", sid, grant, transport)
-  if transport.len == 0 { line = strings.format(arena, "DOOR-V1 {} {}\n", sid, grant) }
+  line := if transport.len > 0 {
+    strings.format(arena, "DOOR-V1 {} {} {}\n", sid, grant, transport)
+  } else {
+    strings.format(arena, "DOOR-V1 {} {}\n", sid, grant)
+  }
   _ = net.connection_write(&c, line) catch {}
   return c
 }
@@ -261,21 +259,20 @@ fn recv_frame(arena: *mem.Arena, c: *net.Connection, ok: *bool) str {
   body := mem.push_bytes(arena, n)
   if !read_exact(c, body) { return "" }
   ok.* = true
-  return body
+  return #cast(str, body)
 }
 
 fn add_udp_session(arena: *mem.Arena, store: *DoorStore, sid: str, grant: str, target: str, addr: str, protocol: str) {
   now := now_unix_secs()
-  _ = create_session(store, &SessionRecord{ id: sid, subject: "alice", target_name: target, target_address: addr, protocol: protocol, grant_hash: sha256_hex(arena, grant), status: "authorized", expires_at: now + 600, created_at: now }) catch {}
+  _ = create_session(store, &SessionRecord{ id: sid, subject: "alice", target_name: target, target_address: addr, protocol: protocol, grant_hash: sha256_hex_str(arena, grant), status: "authorized", expires_at: now + 600, created_at: now }) catch {}
 }
 
 fn audit_has(arena: *mem.Arena, store: *DoorStore, slock: *sync.Mutex, needle: str) bool {
   sync.lock(slock)
-  empty_a: []AuditRecord
-  rows := list_door_audit(arena, store, 200) catch empty_a
+  rows := list_door_audit(arena, store, 200) catch []
   sync.unlock(slock)
   for r in rows {
-    if bytes.contains(r.detail, needle) { return true }
+    if strings.contains(r.detail, needle) { return true }
   }
   return false
 }
@@ -294,8 +291,7 @@ fn test_live_udp_tunnel_direct_target() {
   defer socket.close(efd)
   es := UdpEchoSrv{ lock: sync.mutex(), fd: efd }
   sync.lock(&es.lock)
-  no_t: *posix.Thread = nil
-  eth := posix.spawn<UdpEchoSrv>(arena, udp_echo_loop, &es, thread.SpawnOptions{ stack_size: 256 * mem.KiB }) catch no_t
+  eth := posix.spawn<UdpEchoSrv>(arena, udp_echo_loop, &es, .{ stack_size: 256 * mem.KiB }) catch nil
   sync.unlock(&es.lock)
   testing.expect(eth != nil, "echo thread spawned")
 
@@ -316,31 +312,30 @@ fn test_live_udp_tunnel_direct_target() {
 
   // A UDP-only target never gets a TCP stream; a TCP target never gets datagrams.
   ct := udp_handshake(arena, ts.port, "sess_u2", "gu2", "")
-  testing.expect(bytes.contains(read_reply(arena, &ct), "UDP only"), "a TCP tunnel to a udp target is refused")
+  testing.expect(strings.contains(read_reply(arena, &ct), "UDP only"), "a TCP tunnel to a udp target is refused")
   net.connection_close(&ct)
   cu := udp_handshake(arena, ts.port, "sess_u3", "gu3", "udp")
-  testing.expect(bytes.contains(read_reply(arena, &cu), "does not carry UDP"), "a UDP tunnel to a TCP target is refused")
+  testing.expect(strings.contains(read_reply(arena, &cu), "does not carry UDP"), "a UDP tunnel to a TCP target is refused")
   net.connection_close(&cu)
   cx := udp_handshake(arena, ts.port, "sess_u1", "gu1", "sctp")
-  testing.expect(bytes.contains(read_reply(arena, &cx), "unknown transport"), "an unknown transport is refused")
+  testing.expect(strings.contains(read_reply(arena, &cx), "unknown transport"), "an unknown transport is refused")
   net.connection_close(&cx)
 
   c := udp_handshake(arena, ts.port, "sess_u1", "gu1", "udp")
-  testing.expect(bytes.equal(read_reply(arena, &c), "OK"), "the UDP tunnel opens")
+  testing.expect(read_reply(arena, &c) == "OK", "the UDP tunnel opens")
   ok := false
   send_frame(&c, "one")
-  testing.expect(bytes.equal(recv_frame(arena, &c, &ok), "UDP-ECHO:one"), "a datagram goes to the target and its reply comes back")
+  testing.expect(recv_frame(arena, &c, &ok) == "UDP-ECHO:one", "a datagram goes to the target and its reply comes back")
   // An oversized frame from the client is skipped; the frame after it still works.
-  hdr: [2]u8 = [0x50, 0x00]
-  _ = net.connection_write(&c, hdr[..]) catch {}
+  _ = net.connection_write(&c, [0x50, 0x00]) catch {}
   junk := mem.push_bytes(arena, 0x5000)
   _ = net.connection_write(&c, junk) catch {}
   send_frame(&c, "two")
-  testing.expect(bytes.equal(recv_frame(arena, &c, &ok), "UDP-ECHO:two"), "framing stays in sync after an oversized frame")
+  testing.expect(recv_frame(arena, &c, &ok) == "UDP-ECHO:two", "framing stays in sync after an oversized frame")
   // An oversized reply from the target is dropped too.
   send_frame(&c, "big")
   send_frame(&c, "three")
-  testing.expect(bytes.equal(recv_frame(arena, &c, &ok), "UDP-ECHO:three"), "an oversized reply is dropped")
+  testing.expect(recv_frame(arena, &c, &ok) == "UDP-ECHO:three", "an oversized reply is dropped")
 
   testing.expect(tunnel_kill_session(ts, "sess_u1"), "the kill switch finds the UDP tunnel")
   _ = recv_frame(arena, &c, &ok)
@@ -351,8 +346,7 @@ fn test_live_udp_tunnel_direct_target() {
   testing.expect(audit_has(arena, &store, &slock, "sid=sess_u1 transport=udp"), "session_connect records the transport")
   testing.expect(audit_has(arena, &store, &slock, "transport=udp datagrams_in=4 datagrams_out=3 dropped=2"), audit_dump(arena, &store, &slock))
   sync.lock(&slock)
-  empty_s := SessionRecord{}
-  s1 := get_session(arena, &store, "sess_u1") catch empty_s
+  s1 := get_session(arena, &store, "sess_u1") catch .{}
   sync.unlock(&slock)
   testing.expect(s1.bytes_in == 14 && s1.bytes_out == 38, strings.format(arena, "payload bytes metered (in={} out={})", s1.bytes_in, s1.bytes_out))
 
@@ -382,11 +376,11 @@ fn test_live_udp_tunnel_direct_target() {
   testing.expect(ev > 0, "a reply reaches the peer")
   pb: [64]u8
   pn := socket.receive(pfd, pb[..], 0) catch 0
-  testing.expect(bytes.equal(pb[..pn], "UDP-ECHO:four"), strings.format(arena, "the peer got its reply ({})", pb[..pn]))
+  testing.expect(#cast(str, pb[..pn]) == "UDP-ECHO:four", strings.format(arena, "the peer got its reply ({})", pb[..pn]))
   testing.expect(udp_peer_offer(t, idx, "five", time.monotonic_ns()) == UdpOfferSent, "later datagrams go straight onto the open tunnel")
   ev2: i16 = socket.wait(pfd, socket.PollReadable, 5 * time.Second) catch -1
   pn2 := socket.receive(pfd, pb[..], 0) catch 0
-  testing.expect(ev2 > 0 && bytes.equal(pb[..pn2], "UDP-ECHO:five"), "second reply")
+  testing.expect(ev2 > 0 && #cast(str, pb[..pn2]) == "UDP-ECHO:five", "second reply")
   expired: usize = 0
   for _ in 0..100 {
     expired += udp_peer_expire(t, time.monotonic_ns())
@@ -406,8 +400,7 @@ fn test_live_udp_tunnel_direct_target() {
 
 fn audit_dump(arena: *mem.Arena, store: *DoorStore, slock: *sync.Mutex) str {
   sync.lock(slock)
-  empty_a: []AuditRecord
-  rows := list_door_audit(arena, store, 200) catch empty_a
+  rows := list_door_audit(arena, store, 200) catch []
   sync.unlock(slock)
   b := strings.Builder{ arena: arena }
   for r in rows {
@@ -416,5 +409,5 @@ fn audit_dump(arena: *mem.Arena, store: *DoorStore, slock: *sync.Mutex) str {
     strings.push(&b, r.detail)
     strings.push(&b, "\n")
   }
-  return strings.bytes(&b)
+  return strings.text(&b)
 }
