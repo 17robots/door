@@ -13,12 +13,13 @@
 
 use "core/bytes"
 use "core/io"
+use "core/slice"
 use "heap/container/array"
-use json "heap/encoding/json"
 use "heap/mem"
 use "heap/strings"
 use "std/net"
 use "std/net/http"
+use "std/net/http/evented"
 use "std/net/socket"
 use "std/sync"
 use "std/time"
@@ -89,9 +90,7 @@ pub fn strip_cookie_from_header(arena: *mem.Arena, raw_cookie_hdr: str, drop_nam
     }
     if part.len == 0 { continue }
     eq := find_byte(part, '=')
-    if eq < part.len && bytes.equal(trim_ascii(part[..eq]), drop_name) {
-      continue
-    }
+    if eq < part.len && bytes.equal(trim_ascii(part[..eq]), drop_name) { continue }
     if !first { strings.push(&b, "; ") }
     first = false
     strings.push(&b, part)
@@ -107,9 +106,7 @@ pub fn rewrite_proxy_location(arena: *mem.Arena, location: str, target_name: str
   if loc.len == 0 { return loc }
   prefix := strings.format(arena, "/app/{}", target_name)
   prefix_slash := strings.format(arena, "/app/{}/", target_name)
-  if bytes.equal(loc, prefix) || bytes.starts_with(loc, prefix_slash) {
-    return loc
-  }
+  if bytes.equal(loc, prefix) || bytes.starts_with(loc, prefix_slash) { return loc }
   if loc[0] == '/' {
     // Do not rewrite protocol-relative URLs like `//example.com/...`.
     if loc.len >= 2 && loc[1] == '/' { return loc }
@@ -117,9 +114,7 @@ pub fn rewrite_proxy_location(arena: *mem.Arena, location: str, target_name: str
   }
   if upstream_host.len > 0 {
     http_up := strings.format(arena, "http://{}", upstream_host)
-    if bytes.equal(loc, http_up) {
-      return prefix_slash
-    }
+    if bytes.equal(loc, http_up) { return prefix_slash }
     http_up_slash := strings.format(arena, "http://{}/", upstream_host)
     if bytes.starts_with(loc, http_up_slash) {
       return strings.format(arena, "{}{}", prefix, loc[http_up.len..])
@@ -165,7 +160,8 @@ fn proxy_header_value_ok(value: []const u8) bool {
 }
 
 fn collect_connection_tokens(arena: *mem.Arena, head: []const u8) []str {
-  tokens := array.make_in<str>(arena)
+  tokens := array.make_borrowing<str>(arena)
+  defer array.release(&tokens)
   at := find_crlf(head, 0) + 2
   for at + 1 < head.len {
     end := find_crlf(head, at)
@@ -177,12 +173,18 @@ fn collect_connection_tokens(arena: *mem.Arena, head: []const u8) []str {
     name := trim_ascii(line[..colon])
     if !bytes.equal_ascii_fold(name, "Connection") { continue }
     val := trim_ascii(line[colon + 1..])
-    for part in strings.split(arena, val, ",") {
-      t := trim_ascii(part)
+    pos: usize = 0
+    for pos < val.len {
+      e := pos
+      for e < val.len && val[e] != ',' { e += 1 }
+      t := trim_ascii(val[pos..e])
       if t.len > 0 { array.push(&tokens, t) }
+      pos = e + 1
     }
   }
-  return tokens.items
+  out := mem.push_array<str>(arena, tokens.items.len)
+  _ = slice.copy(out, tokens.items)
+  return out
 }
 
 fn find_crlf(buf: []const u8, from: usize) usize {
@@ -239,8 +241,9 @@ fn door_authenticate_app_proxy(arena: *mem.Arena, req: *const http.Request, st: 
 
 // POST /v1/ui/session — exchanges a valid bearer token / cert for a `door_app_session` cookie.
 fn d_ui_session_create(res: *http.Response, req: *const http.Request, st: *DoorServerState) !io.IoErr {
-  arena := mem.arena_alloc(0)
-  defer mem.arena_release(arena)
+  ra := request_arena(res)
+  defer request_arena_release(ra)
+  arena := ra.arena
   sub := door_authenticate(arena, req, st)
   if !sub.ok {
     try send_json(res, 401, json_err(arena, "unauthorized"))
@@ -269,7 +272,7 @@ fn d_ui_session_create(res: *http.Response, req: *const http.Request, st: *DoorS
     ttl,
   ) catch 0
   if exp > 0 {
-    _ = record_door_audit(st.store, sub.subject, "ui_session_create", "app_proxy", "ok", strings.format(arena, "ttl={}", ttl)) catch {}
+    _ = record_door_audit(arena, st.store, sub.subject, "ui_session_create", "app_proxy", "ok", strings.format(arena, "ttl={}", ttl)) catch {}
   }
   sync.unlock(&st.lock)
   if exp == 0 {
@@ -297,8 +300,9 @@ fn d_ui_session_create(res: *http.Response, req: *const http.Request, st: *DoorS
 
 // POST /v1/ui/logout — clears the `door_app_session` cookie and invalidates server-side sessions.
 fn d_ui_session_logout(res: *http.Response, req: *const http.Request, st: *DoorServerState) !io.IoErr {
-  arena := mem.arena_alloc(0)
-  defer mem.arena_release(arena)
+  ra := request_arena(res)
+  defer request_arena_release(ra)
+  arena := ra.arena
   cookie_val := http.cookie(req, AppSessionCookieName) catch ""
   sub := door_authenticate(arena, req, st)
   sync.lock(&st.lock)
@@ -311,7 +315,7 @@ fn d_ui_session_logout(res: *http.Response, req: *const http.Request, st: *DoorS
     } else {
       delete_ui_sessions_for_subject(st.store, sub.subject) catch {}
     }
-    _ = record_door_audit(st.store, sub.subject, "ui_session_logout", "app_proxy", "ok", "cleared") catch {}
+    _ = record_door_audit(arena, st.store, sub.subject, "ui_session_logout", "app_proxy", "ok", "cleared") catch {}
   }
   sync.unlock(&st.lock)
   hdrs: [1]http.Header = [http.Header{ name: "Cache-Control", value: "no-store" }]
@@ -352,86 +356,29 @@ fn proxy_http_exchange(arena: *mem.Arena, input: io.Reader, output: io.Writer, r
   return true
 }
 
-// Reverse-proxies `/app/<target>[/<rest>]` to a registered `protocol == "http"` target.
-fn d_app_proxy(res: *http.Response, req: *const http.Request, st: *DoorServerState) !io.IoErr {
-  arena := mem.arena_alloc(0)
-  defer mem.arena_release(arena)
+struct AppProxyJob {
+  st: *DoorServerState,
+  req: http.Request,
+  arena: *mem.Arena,
+  subject: str,
+  roles: str,
+  tgt_name: str,
+  tgt_via: str,
+  upstream_addr: str,
+  upstream_target: str,
+  up: http.ClientResponse,
+  up_ok: bool,
+  dial_failed: bool,
+  up_err: str,
+}
 
-  parsed := parse_app_proxy_path(req.path)
-  if !parsed.ok {
-    try send_json(res, 404, json_err(arena, "not found"))
-    return
-  }
-
-  sub := door_authenticate_app_proxy(arena, req, st)
-  if !sub.ok {
-    if bytes.equal(req.method, "GET") && st.enable_ui {
-      hdrs: [2]http.Header = [
-        http.Header{ name: "Location", value: "/ui" },
-        http.Header{ name: "Cache-Control", value: "no-store" },
-      ]
-      try http.respond(res, "", http.ResponseOptions{ status: http.StatusFound, headers: hdrs[..] })
-      return
-    }
-    try send_json(res, 401, json_err(arena, "unauthorized"))
-    return
-  }
-
-  sync.lock(&st.lock)
-  empty_t := TargetRecord{}
-  tgt := get_target(arena, st.store, parsed.target) catch empty_t
-  if tgt.name.len == 0 {
-    sync.unlock(&st.lock)
-    try send_json(res, 404, json_err(arena, strings.format(arena, "target '{}' not found", parsed.target)))
-    return
-  }
-
-  // Zero SSRF: only targets explicitly registered with `protocol == "http"` may be proxied.
-  if !bytes.equal(tgt.protocol, "http") {
-    _ = record_door_audit(st.store, sub.subject, "app_proxy", tgt.name, "denied", strings.format(arena, "non-http protocol '{}'", tgt.protocol)) catch {}
-    sync.unlock(&st.lock)
-    try send_json(res, 400, json_err(arena, strings.format(arena, "target '{}' uses protocol '{}', not http; browser app proxy only allows http targets", tgt.name, tgt.protocol)))
-    return
-  }
-
-  // Enforce RBAC and Dial-cert target scope.
-  if !access_allowed(sub.roles, sub.via_cert, sub.cert_targets, &tgt) {
-    _ = record_door_audit(st.store, sub.subject, "app_proxy", tgt.name, "denied", "RBAC/cert target scope denied") catch {}
-    sync.unlock(&st.lock)
-    try send_json(res, 403, json_err(arena, strings.format(arena, "access denied to target '{}'", tgt.name)))
-    return
-  }
-
-  // Enforce JIT break-glass approval gate.
-  if tgt.require_approval && !subject_is_admin(&sub) {
-    approved := has_active_jit_approval(st.store, sub.subject, tgt.name, sub.via_cert, sub.token_id, now_unix_secs()) catch false
-    if !approved {
-      _ = record_door_audit(st.store, sub.subject, "app_proxy", tgt.name, "denied", "JIT approval required") catch {}
-      sync.unlock(&st.lock)
-      try send_json(res, 403, json_err(arena, "JIT approval required; approve via door /ui or door connect"))
-      return
-    }
-  }
-  sync.unlock(&st.lock)
-
-  upstream_addr := normalize_http_upstream_addr(tgt.address)
-  if upstream_addr.len == 0 {
-    sync.lock(&st.lock)
-    _ = record_door_audit(st.store, sub.subject, "app_proxy", tgt.name, "failed", "invalid http upstream address") catch {}
-    sync.unlock(&st.lock)
-    try send_json(res, 502, json_err(arena, strings.format(arena, "target '{}' has an invalid http address", tgt.name)))
-    return
-  }
-
-  upstream_target := parsed.upstream_path
-  if req.query.len > 0 {
-    upstream_target = strings.format(arena, "{}?{}", parsed.upstream_path, req.query)
-  }
-
-  // Build safe forwarded request headers.
+// Runs the blocking upstream dial + HTTP/1.1 exchange (on a pool thread when offloaded via
+// evented.run, or inline in non-evented unit tests).
+fn app_proxy_do_upstream(arena: *mem.Arena, req: *const http.Request, st: *DoorServerState, subject: str, roles: str, tgt_name: str, tgt_via: str, upstream_addr: str, upstream_target: str, up_out: *http.ClientResponse, dial_failed_out: *bool, err_out: *str) bool {
   req_head := req.raw[..req.header_length]
   req_conn_tokens := collect_connection_tokens(arena, req_head)
   fwd_hdrs := array.make_borrowing<http.Header>(arena)
+  defer array.release(&fwd_hdrs)
 
   at := find_crlf(req_head, 0) + 2
   for at + 1 < req_head.len {
@@ -469,10 +416,10 @@ fn d_app_proxy(res: *http.Response, req: *const http.Request, st: *DoorServerSta
   proto_val: str = "http"
   if st.tls_on { proto_val = "https" }
   array.push(&fwd_hdrs, http.Header{ name: "X-Forwarded-Proto", value: proto_val })
-  array.push(&fwd_hdrs, http.Header{ name: "X-Forwarded-Prefix", value: strings.format(arena, "/app/{}", tgt.name) })
-  array.push(&fwd_hdrs, http.Header{ name: "X-Door-Subject", value: sub.subject })
-  if sub.roles.len > 0 {
-    array.push(&fwd_hdrs, http.Header{ name: "X-Door-Roles", value: sub.roles })
+  array.push(&fwd_hdrs, http.Header{ name: "X-Forwarded-Prefix", value: strings.format(arena, "/app/{}", tgt_name) })
+  array.push(&fwd_hdrs, http.Header{ name: "X-Door-Subject", value: subject })
+  if roles.len > 0 {
+    array.push(&fwd_hdrs, http.Header{ name: "X-Door-Roles", value: roles })
   }
 
   client_req := http.ClientRequest{
@@ -484,47 +431,62 @@ fn d_app_proxy(res: *http.Response, req: *const http.Request, st: *DoorServerSta
     keep_alive: false,
   }
 
-  // Dial upstream (via connector if configured, otherwise direct TCP) and run the HTTP/1.1 exchange.
-  up := http.ClientResponse{}
   up_ok := true
-  up_err: str = "upstream unreachable"
+  dial_failed_out.* = false
+  err_out.* = "upstream unreachable"
 
-  if tgt.via.len > 0 {
+  if tgt_via.len > 0 {
     proxy_sid := strings.format(arena, "app_{}", random_hex(arena, 8))
-    cu := connector_open(st.hub, arena, sub.subject, tgt.name, proxy_sid, tgt.via, upstream_addr)
+    cu := connector_open(st.hub, arena, subject, tgt_name, proxy_sid, tgt_via, upstream_addr)
     if !cu.ok {
       up_ok = false
-      up_err = cu.error
+      err_out.* = cu.error
     } else {
       s_reader := io.Reader{ data: cu.stream, read: door_stream_reader_read }
       s_writer := io.Writer{ data: cu.stream, write: door_stream_writer_write }
-      if !proxy_http_exchange(arena, s_reader, s_writer, client_req, &up) {
+      if !proxy_http_exchange(arena, s_reader, s_writer, client_req, up_out) {
         up_ok = false
-        up_err = "upstream HTTP exchange failed"
+        err_out.* = "upstream HTTP exchange failed"
       }
       stream_close(cu.stream)
       connector_open_done(st.hub, cu.pending)
     }
   } else {
+    dial_ok := true
+    empty_c := net.Connection{}
     conn := dial_host_port(arena, upstream_addr) catch {
-      sync.lock(&st.lock)
-      _ = record_door_audit(st.store, sub.subject, "app_proxy", tgt.name, "failed", strings.format(arena, "dial {} failed", upstream_addr)) catch {}
-      sync.unlock(&st.lock)
-      try send_json(res, 502, json_err(arena, strings.format(arena, "failed to reach upstream '{}'", tgt.name)))
-      return
+      dial_ok = false
+      break empty_c
+    }
+    if !dial_ok {
+      dial_failed_out.* = true
+      up_ok = false
+      err_out.* = strings.format(arena, "dial {} failed", upstream_addr)
+      return false
     }
     _ = socket.receive_timeout(conn.descriptor, AppProxyTimeoutNs) catch {}
     _ = socket.send_timeout(conn.descriptor, AppProxyTimeoutNs) catch {}
-    if !proxy_http_exchange(arena, net.connection_reader(&conn), net.connection_writer(&conn), client_req, &up) {
+    if !proxy_http_exchange(arena, net.connection_reader(&conn), net.connection_writer(&conn), client_req, up_out) {
       up_ok = false
-      up_err = "upstream HTTP exchange failed"
+      err_out.* = "upstream HTTP exchange failed"
     }
     net.connection_close(&conn)
+  }
+  return up_ok
+}
+
+fn app_proxy_send_result(arena: *mem.Arena, res: *http.Response, req: *const http.Request, st: *DoorServerState, subject: str, tgt_name: str, upstream_addr: str, upstream_target: str, up: *const http.ClientResponse, up_ok: bool, dial_failed: bool, up_err: str) !io.IoErr {
+  if dial_failed {
+    sync.lock(&st.lock)
+    _ = record_door_audit(arena, st.store, subject, "app_proxy", tgt_name, "failed", up_err) catch {}
+    sync.unlock(&st.lock)
+    try send_json(res, 502, json_err(arena, strings.format(arena, "failed to reach upstream '{}'", tgt_name)))
+    return
   }
 
   if !up_ok || up.status == 0 {
     sync.lock(&st.lock)
-    _ = record_door_audit(st.store, sub.subject, "app_proxy", tgt.name, "failed", up_err) catch {}
+    _ = record_door_audit(arena, st.store, subject, "app_proxy", tgt_name, "failed", up_err) catch {}
     sync.unlock(&st.lock)
     try send_json(res, 502, json_err(arena, up_err))
     return
@@ -534,7 +496,7 @@ fn d_app_proxy(res: *http.Response, req: *const http.Request, st: *DoorServerSta
   detail_target := upstream_target
   if detail_target.len > 200 { detail_target = detail_target[..200] }
   sync.lock(&st.lock)
-  _ = record_door_audit(st.store, sub.subject, "app_proxy", tgt.name, "ok", strings.format(arena, "{} {} -> {}", req.method, detail_target, up.status)) catch {}
+  _ = record_door_audit(arena, st.store, subject, "app_proxy", tgt_name, "ok", strings.format(arena, "{} {} -> {}", req.method, detail_target, up.status)) catch {}
   sync.unlock(&st.lock)
 
   // Parse upstream response headers, stripping hop-by-hop headers and rewriting redirects.
@@ -542,6 +504,7 @@ fn d_app_proxy(res: *http.Response, req: *const http.Request, st: *DoorServerSta
   up_head := up.raw[..up_head_len]
   up_conn_tokens := collect_connection_tokens(arena, up_head)
   resp_hdrs := array.make_borrowing<http.Header>(arena)
+  defer array.release(&resp_hdrs)
   resp_ct: str = ""
 
   rat := find_crlf(up_head, 0) + 2
@@ -564,7 +527,7 @@ fn d_app_proxy(res: *http.Response, req: *const http.Request, st: *DoorServerSta
       continue
     }
     if bytes.equal_ascii_fold(name, "Location") {
-      val = rewrite_proxy_location(arena, val, tgt.name, upstream_addr)
+      val = rewrite_proxy_location(arena, val, tgt_name, upstream_addr)
     }
     array.push(&resp_hdrs, http.Header{ name: name, value: val })
   }
@@ -580,4 +543,148 @@ fn d_app_proxy(res: *http.Response, req: *const http.Request, st: *DoorServerSta
     content_type: resp_ct,
     headers: resp_hdrs.items,
   })
+}
+
+fn app_proxy_work(job: *AppProxyJob) {
+  mem.arena_transfer(job.arena)
+  job.up_ok = app_proxy_do_upstream(
+    job.arena,
+    &job.req,
+    job.st,
+    job.subject,
+    job.roles,
+    job.tgt_name,
+    job.tgt_via,
+    job.upstream_addr,
+    job.upstream_target,
+    &job.up,
+    &job.dial_failed,
+    &job.up_err,
+  )
+}
+
+fn app_proxy_finish(res: *http.Response, req: *const http.Request, job: *AppProxyJob) !io.IoErr {
+  mem.arena_transfer(job.arena)
+  defer thread_arena_release(job.arena)
+  try app_proxy_send_result(
+    job.arena,
+    res,
+    req,
+    job.st,
+    job.subject,
+    job.tgt_name,
+    job.upstream_addr,
+    job.upstream_target,
+    &job.up,
+    job.up_ok,
+    job.dial_failed,
+    job.up_err,
+  )
+}
+
+// Reverse-proxies `/app/<target>[/<rest>]` to a registered `protocol == "http"` target.
+fn d_app_proxy(res: *http.Response, req: *const http.Request, st: *DoorServerState) !io.IoErr {
+  ra := request_arena(res)
+  defer request_arena_release(ra)
+  arena := ra.arena
+
+  parsed := parse_app_proxy_path(req.path)
+  if !parsed.ok {
+    try send_json(res, 404, json_err(arena, "not found"))
+    return
+  }
+
+  sub := door_authenticate_app_proxy(arena, req, st)
+  if !sub.ok {
+    if bytes.equal(req.method, "GET") && st.enable_ui {
+      hdrs: [2]http.Header = [
+        http.Header{ name: "Location", value: "/ui" },
+        http.Header{ name: "Cache-Control", value: "no-store" },
+      ]
+      try http.respond(res, "", http.ResponseOptions{ status: http.StatusFound, headers: hdrs[..] })
+      return
+    }
+    try send_json(res, 401, json_err(arena, "unauthorized"))
+    return
+  }
+
+  sync.lock(&st.lock)
+  empty_t := TargetRecord{}
+  tgt := get_target(arena, st.store, parsed.target) catch empty_t
+  if tgt.name.len == 0 {
+    sync.unlock(&st.lock)
+    try send_json(res, 404, json_err(arena, strings.format(arena, "target '{}' not found", parsed.target)))
+    return
+  }
+
+  // Zero SSRF: only targets explicitly registered with `protocol == "http"` may be proxied.
+  if !bytes.equal(tgt.protocol, "http") {
+    _ = record_door_audit(arena, st.store, sub.subject, "app_proxy", tgt.name, "denied", strings.format(arena, "non-http protocol '{}'", tgt.protocol)) catch {}
+    sync.unlock(&st.lock)
+    try send_json(res, 400, json_err(arena, strings.format(arena, "target '{}' uses protocol '{}', not http; browser app proxy only allows http targets", tgt.name, tgt.protocol)))
+    return
+  }
+
+  // Enforce RBAC and Dial-cert target scope.
+  if !access_allowed(sub.roles, sub.via_cert, sub.cert_targets, &tgt) {
+    _ = record_door_audit(arena, st.store, sub.subject, "app_proxy", tgt.name, "denied", "RBAC/cert target scope denied") catch {}
+    sync.unlock(&st.lock)
+    try send_json(res, 403, json_err(arena, strings.format(arena, "access denied to target '{}'", tgt.name)))
+    return
+  }
+
+  // Enforce JIT break-glass approval gate.
+  if tgt.require_approval && !subject_is_admin(&sub) {
+    approved := has_active_jit_approval(st.store, sub.subject, tgt.name, sub.via_cert, sub.token_id, now_unix_secs()) catch false
+    if !approved {
+      _ = record_door_audit(arena, st.store, sub.subject, "app_proxy", tgt.name, "denied", "JIT approval required") catch {}
+      sync.unlock(&st.lock)
+      try send_json(res, 403, json_err(arena, "JIT approval required; approve via door /ui or door connect"))
+      return
+    }
+  }
+  sync.unlock(&st.lock)
+
+  upstream_addr := normalize_http_upstream_addr(tgt.address)
+  if upstream_addr.len == 0 {
+    sync.lock(&st.lock)
+    _ = record_door_audit(arena, st.store, sub.subject, "app_proxy", tgt.name, "failed", "invalid http upstream address") catch {}
+    sync.unlock(&st.lock)
+    try send_json(res, 502, json_err(arena, strings.format(arena, "target '{}' has an invalid http address", tgt.name)))
+    return
+  }
+
+  upstream_target := parsed.upstream_path
+  if req.query.len > 0 {
+    upstream_target = strings.format(arena, "{}?{}", parsed.upstream_path, req.query)
+  }
+
+  // Offload blocking upstream I/O onto the worker pool so slow upstreams never stall the
+  // evented HTTP worker threads. Falls back to inline execution outside evented (unit tests).
+  job := evented.job<AppProxyJob>(res)
+  if job != nil {
+    j_arena := thread_arena_alloc()
+    job.* = AppProxyJob{
+      st: st,
+      req: req.*,
+      arena: j_arena,
+      subject: strings.clone(j_arena, sub.subject),
+      roles: strings.clone(j_arena, sub.roles),
+      tgt_name: strings.clone(j_arena, tgt.name),
+      tgt_via: strings.clone(j_arena, tgt.via),
+      upstream_addr: strings.clone(j_arena, upstream_addr),
+      upstream_target: strings.clone(j_arena, upstream_target),
+    }
+    evented.run<AppProxyJob>(res, job, app_proxy_work, app_proxy_finish) catch {
+      thread_arena_release(j_arena)
+      try send_json(res, 503, json_err(arena, "proxy busy; try again"))
+    }
+    return
+  }
+
+  up := http.ClientResponse{}
+  dial_failed := false
+  up_err: str = ""
+  up_ok := app_proxy_do_upstream(arena, req, st, sub.subject, sub.roles, tgt.name, tgt.via, upstream_addr, upstream_target, &up, &dial_failed, &up_err)
+  try app_proxy_send_result(arena, res, req, st, sub.subject, tgt.name, upstream_addr, upstream_target, &up, up_ok, dial_failed, up_err)
 }

@@ -271,65 +271,62 @@ fn serve_connect_udp(
       console.eprintln("error: receiving on udp 127.0.0.1:{} failed", lport)
       return 1
     }
-    // Per-datagram scratch: a long-running listener must not grow its arena forever.
-    scratch := mem.arena_alloc(0)
     if r.count > core.MaxUdpDatagram {
+      scratch := mem.arena_alloc(0)
       console.eprintln("door: dropped an oversized datagram from {} (more than {} bytes)", core.udp_addr_text(scratch, &from), core.MaxUdpDatagram)
       mem.arena_release(scratch)
       continue
     }
-    idx := core.udp_peer_find(t, &from)
+    // Fast path for existing peers: single lock acquisition, zero arena allocation.
+    if core.udp_peer_find_and_offer(t, &from, buf[..r.count], now) >= 0 { continue }
+    // Slow path for a new peer: authorize a session and spawn its tunnel.
+    if once && served { continue }
+    scratch := mem.arena_alloc(0)
+    idx := core.udp_peer_claim(t, &from, now)
     if idx < 0 {
-      if once && served {
-        mem.arena_release(scratch)
-        continue
-      }
-      idx = core.udp_peer_claim(t, &from, now)
-      if idx < 0 {
-        console.eprintln("door: dropped a datagram from {}: {} peers already open", core.udp_addr_text(scratch, &from), core.MaxUdpPeers)
-        mem.arena_release(scratch)
-        continue
-      }
-      sid := spare_sid
-      grant := spare_grant
-      tport := spare_tport
-      if sid.len > 0 && core.now_unix_secs() - spare_at > UpfrontGrantMaxAgeSecs {
-        // Too old to start a full-length session: authorize a fresh one instead.
-        sid = ""
-      }
-      spare_sid = ""
-      spare_grant = ""
-      if sid.len == 0 {
-        a := authorize_session(scratch, srv, tok, cert, target, reason)
-        if a.kind == AuthUnreachable {
-          console.eprintln("door: cannot reach door gateway at {}; dropped a datagram from {}", srv, core.udp_addr_text(scratch, &from))
-          core.udp_peer_abandon(t, idx)
-          mem.arena_release(scratch)
-          continue
-        }
-        if a.kind != AuthOk {
-          core.udp_peer_abandon(t, idx)
-          if a.kind == AuthPending {
-            console.eprintln("door: '{}' now requires approval; run door connect again to request it", target)
-          } else {
-            console.eprintln("door: authorization failed (HTTP {}): {}", a.status, a.body)
-          }
-          mem.arena_release(scratch)
-          return 1
-        }
-        sid = a.session_id
-        grant = a.grant_token
-        tport = a.tunnel_port
-      }
-      taddr := strings.format(scratch, "{}:{}", host, tport)
-      if !core.udp_peer_spawn(t, idx, taddr, sid, grant, tunnel_tls) {
-        console.eprintln("door: dropped a datagram from {}: cannot start its tunnel", core.udp_addr_text(scratch, &from))
-        mem.arena_release(scratch)
-        continue
-      }
-      served = true
-      console.println("door: udp peer {} -> session {} ({} open)", core.udp_addr_text(scratch, &from), sid, core.udp_peers_live(t))
+      console.eprintln("door: dropped a datagram from {}: {} peers already open", core.udp_addr_text(scratch, &from), core.MaxUdpPeers)
+      mem.arena_release(scratch)
+      continue
     }
+    sid := spare_sid
+    grant := spare_grant
+    tport := spare_tport
+    if sid.len > 0 && core.now_unix_secs() - spare_at > UpfrontGrantMaxAgeSecs {
+      // Too old to start a full-length session: authorize a fresh one instead.
+      sid = ""
+    }
+    spare_sid = ""
+    spare_grant = ""
+    if sid.len == 0 {
+      a := authorize_session(scratch, srv, tok, cert, target, reason)
+      if a.kind == AuthUnreachable {
+        console.eprintln("door: cannot reach door gateway at {}; dropped a datagram from {}", srv, core.udp_addr_text(scratch, &from))
+        core.udp_peer_abandon(t, idx)
+        mem.arena_release(scratch)
+        continue
+      }
+      if a.kind != AuthOk {
+        core.udp_peer_abandon(t, idx)
+        if a.kind == AuthPending {
+          console.eprintln("door: '{}' now requires approval; run door connect again to request it", target)
+        } else {
+          console.eprintln("door: authorization failed (HTTP {}): {}", a.status, a.body)
+        }
+        mem.arena_release(scratch)
+        return 1
+      }
+      sid = a.session_id
+      grant = a.grant_token
+      tport = a.tunnel_port
+    }
+    taddr := strings.format(scratch, "{}:{}", host, tport)
+    if !core.udp_peer_spawn(t, idx, taddr, sid, grant, tunnel_tls) {
+      console.eprintln("door: dropped a datagram from {}: cannot start its tunnel", core.udp_addr_text(scratch, &from))
+      mem.arena_release(scratch)
+      continue
+    }
+    served = true
+    console.println("door: udp peer {} -> session {} ({} open)", core.udp_addr_text(scratch, &from), sid, core.udp_peers_live(t))
     _ = core.udp_peer_offer(t, idx, buf[..r.count], now)
     mem.arena_release(scratch)
   }

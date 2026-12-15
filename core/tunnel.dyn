@@ -22,6 +22,7 @@ use "core/sync/atomic"
 use "core/bytes"
 use "core/io"
 use "core/parse"
+use "core/slice"
 use "heap/container/array"
 use "heap/mem"
 use "heap/strings"
@@ -135,17 +136,36 @@ pub fn host_of(addr: str) str {
   return parse_host_port(addr).host
 }
 
+const MsgPeek: usize = 2
+
 fn read_line_conn(conn: *net.Connection, buf: []u8) usize {
   n: usize = 0
-  one: [1]u8
+  peek: [512]u8
   for n < buf.len {
-    got := net.connection_read(conn, one[..]) catch { break }
+    got := socket.receive(conn.descriptor, peek[..], MsgPeek) catch { break }
     if got == 0 { break }
-    if one[0] == '\n' { break }
-    if one[0] != '\r' {
-      buf[n] = one[0]
-      n += 1
+    nl := find_byte(peek[..got], '\n')
+    consume := got
+    hit_nl := nl < got
+    if hit_nl { consume = nl + 1 }
+    // Consume exact bytes up to (and including) '\n' so bytes after '\n' stay in the socket.
+    done: usize = 0
+    for done < consume {
+      r := net.connection_read(conn, peek[done..consume]) catch { break }
+      if r == 0 { break }
+      done += r
     }
+    if done == 0 { break }
+    for i in 0..done {
+      c := peek[i]
+      if c == '\n' { return n }
+      if c != '\r' {
+        if n >= buf.len { return n }
+        buf[n] = c
+        n += 1
+      }
+    }
+    if hit_nl { break }
   }
   return n
 }
@@ -173,7 +193,7 @@ struct TunnelPipe {
 fn tunnel_pipe_loop(p: *TunnelPipe) {
   sync.lock(&p.lock)
   sync.unlock(&p.lock)
-  buf: [8192]u8
+  buf: [32768]u8
   for {
     n := stream_read(p.src, buf[..]) catch { break }
     if n == 0 { break }
@@ -205,7 +225,7 @@ fn tunnel_register_active(ts: *TunnelServer, sid: str, cfd: socket.Descriptor, u
   for i in 0..cap {
     if !ts.slots[i].in_use {
       ts.slots[i].in_use = true
-      for k in 0..sid.len { ts.slots[i].session_id[k] = sid[k] }
+      _ = slice.copy(ts.slots[i].session_id[..sid.len], sid)
       ts.slots[i].session_id_len = sid.len
       ts.slots[i].client_fd = cfd
       ts.slots[i].upstream_fd = ufd
@@ -213,11 +233,11 @@ fn tunnel_register_active(ts: *TunnelServer, sid: str, cfd: socket.Descriptor, u
       ts.slots[i].expired = false
       n := connector.len
       if n > 64 { n = 64 }
-      for k in 0..n { ts.slots[i].connector[k] = connector[k] }
+      _ = slice.copy(ts.slots[i].connector[..n], connector[..n])
       ts.slots[i].connector_len = n
       o := origin.len
       if o > 64 { o = 64 }
-      for k in 0..o { ts.slots[i].origin[k] = origin[k] }
+      _ = slice.copy(ts.slots[i].origin[..o], origin[..o])
       ts.slots[i].origin_len = o
       return #cast(isize, i)
     }
@@ -309,6 +329,7 @@ struct OriginSession {
 pub fn tunnel_recheck_connector_sessions(ts: *TunnelServer, arena: *mem.Arena) usize {
   if ts == nil { return 0 }
   live := array.make_borrowing<OriginSession>(arena)
+  defer array.release(&live)
   sync.lock(&ts.slots_lock)
   for i in 0..ts.slots.len {
     sl := &ts.slots[i]
@@ -327,7 +348,7 @@ pub fn tunnel_recheck_connector_sessions(ts: *TunnelServer, arena: *mem.Arena) u
     }
     if why.len > 0 {
       update_session_state(ts.store, o.sid, "terminated", sess.bytes_in, sess.bytes_out, "", now_unix_secs()) catch {}
-      record_door_audit(ts.store, "system", "session_terminate", sess.target_name, "ok", strings.format(arena, "sid={} subject={} {}", o.sid, sess.subject, why)) catch {}
+      record_door_audit(arena, ts.store, "system", "session_terminate", sess.target_name, "ok", strings.format(arena, "sid={} subject={} {}", o.sid, sess.subject, why)) catch {}
     }
     sync.unlock(ts.store_lock)
     if why.len > 0 && tunnel_kill_session(ts, o.sid) { n += 1 }
@@ -438,7 +459,7 @@ pub fn tunnel_serve_session(arena: *mem.Arena, ts: *TunnelServer, client: *DoorS
   }
   if wrong_transport.len > 0 {
     update_session_state(ts.store, sid, "failed", 0, 0, "", now_unix_secs()) catch {}
-    record_door_audit(ts.store, sess.subject, "session_connect", sess.target_name, "denied", strings.format(arena, "sid={} transport={} protocol={}", sid, transport, tgt.protocol)) catch {}
+    record_door_audit(arena, ts.store, sess.subject, "session_connect", sess.target_name, "denied", strings.format(arena, "sid={} transport={} protocol={}", sid, transport, tgt.protocol)) catch {}
     sync.unlock(ts.store_lock)
     stream_write_all(client, wrong_transport) catch {}
     return
@@ -522,7 +543,7 @@ pub fn tunnel_serve_session(arena: *mem.Arena, ts: *TunnelServer, client: *DoorS
   activated := false
   if denied.len > 0 {
     update_session_state(ts.store, sid, "terminated", 0, 0, "", now_unix_secs()) catch {}
-    record_door_audit(ts.store, sess.subject, "session_connect", sess.target_name, "denied", strings.format(arena, "sid={} {}", sid, denied)) catch {}
+    record_door_audit(arena, ts.store, sess.subject, "session_connect", sess.target_name, "denied", strings.format(arena, "sid={} {}", sid, denied)) catch {}
   } else {
     activated = activate_session(ts.store, sid) catch false
   }
@@ -534,7 +555,7 @@ pub fn tunnel_serve_session(arena: *mem.Arena, ts: *TunnelServer, client: *DoorS
     }
     if use_udp { detail = strings.format(arena, "{} transport=udp", detail) }
     if origin.len > 0 { detail = strings.format(arena, "{} origin=connector-link", detail) }
-    record_door_audit(ts.store, sess.subject, "session_connect", sess.target_name, "ok", detail) catch {}
+    record_door_audit(arena, ts.store, sess.subject, "session_connect", sess.target_name, "ok", detail) catch {}
   }
   sync.unlock(ts.store_lock)
   if denied.len > 0 {
@@ -602,7 +623,7 @@ fn tunnel_finish(arena: *mem.Arena, ts: *TunnelServer, sid: str, sess: *const Se
     final_st = "expired"
   }
   _ = update_session_state(ts.store, sid, final_st, bytes_in, bytes_out, rec_str, now_unix_secs()) catch {}
-  _ = record_door_audit(ts.store, sess.subject, "session_close", sess.target_name, "ok", strings.format(arena, "sid={} in={} out={} status={}{}", sid, bytes_in, bytes_out, final_st, extra)) catch {}
+  _ = record_door_audit(arena, ts.store, sess.subject, "session_close", sess.target_name, "ok", strings.format(arena, "sid={} in={} out={} status={}{}", sid, bytes_in, bytes_out, final_st, extra)) catch {}
   sync.unlock(ts.store_lock)
 }
 

@@ -44,8 +44,8 @@
 
 use "core/bytes"
 use "core/io"
+use "core/slice"
 use "core/sync/atomic"
-use "heap/container/array"
 use "heap/mem"
 use "heap/strings"
 use "std/console"
@@ -165,7 +165,7 @@ pub struct ConnectorUpstream {
 fn copy_into(dst: []u8, src: []const u8) usize {
   n := src.len
   if n > dst.len { n = dst.len }
-  for i in 0..n { dst[i] = src[i] }
+  if n > 0 { _ = slice.copy(dst[..n], src[..n]) }
   return n
 }
 
@@ -175,44 +175,63 @@ fn link_name(l: *const ConnectorLink) []const u8 {
 
 // The comma-separated `via` list as names.
 pub fn split_via(arena: *mem.Arena, via_csv: str) []str {
-  out := array.make_in<str>(arena)
+  count: usize = 0
   pos: usize = 0
   for pos < via_csv.len {
     e := pos
     for e < via_csv.len && via_csv[e] != ',' { e += 1 }
-    v := trim_ascii(via_csv[pos..e])
-    if v.len > 0 { array.push(&out, v) }
+    if trim_ascii(via_csv[pos..e]).len > 0 { count += 1 }
     pos = e + 1
   }
-  return out.items
+  out := mem.push_array<str>(arena, count)
+  idx: usize = 0
+  pos = 0
+  for pos < via_csv.len {
+    e := pos
+    for e < via_csv.len && via_csv[e] != ',' { e += 1 }
+    v := trim_ascii(via_csv[pos..e])
+    if v.len > 0 {
+      out[idx] = v
+      idx += 1
+    }
+    pos = e + 1
+  }
+  return out
 }
 
 // Connected connectors from `via_csv`, in the order to try them: round-robin across opens,
 // so two connectors (HA pair) share the load and either one alone serves everything.
 pub fn connector_candidates(arena: *mem.Arena, hub: *ConnectorHub, via_csv: str) []str {
   names := split_via(arena, via_csv)
-  live := array.make_in<str>(arena)
+  if names.len == 0 {
+    empty: []str
+    return empty
+  }
+  live := mem.push_array<str>(arena, names.len)
+  live_n: usize = 0
   sync.lock(&hub.lock)
   for n in names {
     for i in 0..hub.links.len {
       l := &hub.links[i]
       if l.in_use && !l.closing && bytes.equal(link_name(l), n) {
-        array.push(&live, n)
+        live[live_n] = n
+        live_n += 1
         break
       }
     }
   }
   start: usize = 0
-  if live.items.len > 0 {
-    start = hub.rr % live.items.len
+  if live_n > 0 {
+    start = hub.rr % live_n
     hub.rr += 1
   }
   sync.unlock(&hub.lock)
-  out := array.make_in<str>(arena)
-  for k in 0..live.items.len {
-    array.push(&out, live.items[(start + k) % live.items.len])
+  if start == 0 { return live[..live_n] }
+  out := mem.push_array<str>(arena, live_n)
+  for k in 0..live_n {
+    out[k] = live[(start + k) % live_n]
   }
-  return out.items
+  return out
 }
 
 pub fn hub_link_status(arena: *mem.Arena, hub: *ConnectorHub, name: str) ConnectorLinkStatus {
@@ -432,7 +451,7 @@ fn hub_client_request(hub: *ConnectorHub, arena: *mem.Arena, s: *DoorStream, nam
       grant = g.grant_token
       client_grant_set(hub, idx, sid, sha256_hex(arena, grant))
     } else {
-      record_door_audit(hub.store, subject, "session_authorize", target, "denied", strings.format(arena, "connector client tunnel transport={}: {}", transport, why)) catch {}
+      record_door_audit(arena, hub.store, subject, "session_authorize", target, "denied", strings.format(arena, "connector client tunnel transport={}: {}", transport, why)) catch {}
     }
     sync.unlock(hub.store_lock)
   }
@@ -609,9 +628,9 @@ pub fn connector_open_done(hub: *ConnectorHub, idx: isize) {
   sync.unlock(&hub.lock)
 }
 
-fn audit_open(hub: *ConnectorHub, _arena: *mem.Arena, subject: str, target: str, outcome: str, detail: str) {
+fn audit_open(hub: *ConnectorHub, arena: *mem.Arena, subject: str, target: str, outcome: str, detail: str) {
   sync.lock(hub.store_lock)
-  record_door_audit(hub.store, subject, "connector_open", target, outcome, detail) catch {}
+  record_door_audit(arena, hub.store, subject, "connector_open", target, outcome, detail) catch {}
   sync.unlock(hub.store_lock)
 }
 
@@ -694,7 +713,7 @@ fn hub_control(hub: *ConnectorHub, arena: *mem.Arena, s: *DoorStream, args: []co
   empty_c := ConnectorRecord{}
   rec := lookup_connector_by_token(arena, hub.store, token) catch empty_c
   if rec.name.len == 0 {
-    record_door_audit(hub.store, "connector", "connector_auth", "", "denied", strings.format(arena, "remote={}", remote)) catch {}
+    record_door_audit(arena, hub.store, "connector", "connector_auth", "", "denied", strings.format(arena, "remote={}", remote)) catch {}
     sync.unlock(hub.store_lock)
     stream_write_all(s, "ERR unauthorized connector\n") catch {}
     console.eprintln("door: refused a connector with an unknown or revoked token from {}", remote)
@@ -702,7 +721,7 @@ fn hub_control(hub: *ConnectorHub, arena: *mem.Arena, s: *DoorStream, args: []co
   }
   now := now_unix_secs()
   touch_connector(hub.store, rec.name, now, version, remote) catch {}
-  record_door_audit(hub.store, strings.format(arena, "connector:{}", rec.name), "connector_connect", rec.name, "ok", strings.format(arena, "remote={} version={}", remote, version)) catch {}
+  record_door_audit(arena, hub.store, strings.format(arena, "connector:{}", rec.name), "connector_connect", rec.name, "ok", strings.format(arena, "remote={} version={}", remote, version)) catch {}
   sync.unlock(hub.store_lock)
 
   // Register the link. A connector that connects again replaces its previous link.
@@ -775,10 +794,10 @@ fn hub_control(hub: *ConnectorHub, arena: *mem.Arena, s: *DoorStream, args: []co
       } else if bytes.starts_with(line, "REFUSED ") {
         hub_refused(hub, rec.name, line[8..])
       } else if bytes.starts_with(line, "CLIENT ") {
-        // Scratch per request: the link's own arena lives as long as the link.
-        ca := thread_arena_alloc()
-        hub_client_request(hub, ca, s, rec.name, line[7..])
-        thread_arena_release(ca)
+        // Rewind per request: the link's own arena lives as long as the link.
+        req_mark := mem.arena_mark(arena)
+        hub_client_request(hub, arena, s, rec.name, line[7..])
+        mem.arena_rewind(arena, req_mark)
       }
     }
   }
@@ -796,7 +815,7 @@ fn hub_control(hub: *ConnectorHub, arena: *mem.Arena, s: *DoorStream, args: []co
   if revoked_or_replaced { why = "dropped by the gateway" }
   sync.lock(hub.store_lock)
   touch_connector(hub.store, rec.name, now_unix_secs(), "", "") catch {}
-  record_door_audit(hub.store, strings.format(arena, "connector:{}", rec.name), "connector_disconnect", rec.name, "ok", strings.format(arena, "remote={} reason={}", remote, why)) catch {}
+  record_door_audit(arena, hub.store, strings.format(arena, "connector:{}", rec.name), "connector_disconnect", rec.name, "ok", strings.format(arena, "remote={} reason={}", remote, why)) catch {}
   sync.unlock(hub.store_lock)
   console.println("door: connector '{}' disconnected ({})", rec.name, why)
 }
@@ -937,7 +956,9 @@ pub fn stop_connector_hub(hub: *ConnectorHub) {
   sync.condition_broadcast(&hub.cond)
   sync.unlock(&hub.lock)
   bind_wake(&hub.bind, hub.port)
-  if hub.thread != nil { posix.join(hub.thread) catch {} }
+  if hub.thread != nil {
+    posix.join(hub.thread) catch {}
+  }
   for _ in 0..300 {
     if atomic.load_u32(&hub.active_conns, atomic.SeqCst) == 0 { break }
     time.sleep(10 * time.Millisecond)

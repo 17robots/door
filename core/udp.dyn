@@ -27,6 +27,7 @@
 
 use "core/bytes"
 use "core/io"
+use "core/slice"
 use "core/sync/atomic"
 use "heap/mem"
 use "heap/strings"
@@ -83,7 +84,7 @@ pub fn udp_encode_frame(dst: []u8, payload: []const u8) usize {
   if payload.len > MaxUdpDatagram || dst.len < payload.len + 2 { return 0 }
   dst[0] = (payload.len >> 8) & 255
   dst[1] = payload.len & 255
-  for i in 0..payload.len { dst[2 + i] = payload[i] }
+  if payload.len > 0 { _ = slice.copy(dst[2..2 + payload.len], payload) }
   return payload.len + 2
 }
 
@@ -127,7 +128,7 @@ pub fn udp_decode_step(d: *UdpFrameDecoder, input: []const u8) UdpDecodeStep {
       n := d.want - d.have
       if n > input.len - i { n = input.len - i }
       if !d.skipping {
-        for k in 0..n { d.buf[d.have + k] = input[i + k] }
+        _ = slice.copy(d.buf[d.have..d.have + n], input[i..i + n])
       }
       d.have += n
       i += n
@@ -418,12 +419,13 @@ const UdpPeerClosing: u8 = 3
 pub struct UdpPeer {
   state: u8,
   addr: socket.Address,
-  // Monotonic time of the last datagram either way.
-  last_active: i64,
+  // Monotonic time of the last datagram either way (atomic so replies need no mutex).
+  last_active: atomic.AtomicU64,
   // The peer's tunnel to the gateway (owned by its thread), set while Ready.
   stream: *DoorStream,
   // The main loop is writing a frame to `stream`; the thread waits before freeing it.
   writing: bool,
+  // Holds queued frames while Starting; reused as the single-writer TX frame buffer while Ready.
   pending: [32768]u8,
   pending_len: usize,
 }
@@ -466,20 +468,21 @@ pub fn udp_peer_table_init(t: *UdpPeerTable, fd: isize, max_peers: usize, idle_s
 
 fn addr_equal(a: *const socket.Address, b: *const socket.Address) bool {
   if a.length != b.length || a.length > a.bytes.len { return false }
-  for i in 0..a.length {
-    if a.bytes[i] != b.bytes[i] { return false }
+  return bytes.equal(a.bytes[..a.length], b.bytes[..b.length])
+}
+
+fn find_peer_locked(t: *const UdpPeerTable, addr: *const socket.Address) isize {
+  for i in 0..t.max_peers {
+    if t.peers[i].state != UdpPeerFree && addr_equal(&t.peers[i].addr, addr) { return #cast(isize, i) }
   }
-  return true
+  return -1
 }
 
 // The slot of the live peer at `addr`, or -1.
 pub fn udp_peer_find(t: *UdpPeerTable, addr: *const socket.Address) isize {
   sync.lock(&t.lock)
   defer sync.unlock(&t.lock)
-  for i in 0..t.max_peers {
-    if t.peers[i].state != UdpPeerFree && addr_equal(&t.peers[i].addr, addr) { return #cast(isize, i) }
-  }
-  return -1
+  return find_peer_locked(t, addr)
 }
 
 // Claims a slot for a new peer (state Starting); -1 when MaxUdpPeers are already live.
@@ -491,7 +494,7 @@ pub fn udp_peer_claim(t: *UdpPeerTable, addr: *const socket.Address, now: i64) i
     if p.state == UdpPeerFree {
       p.state = UdpPeerStarting
       p.addr = addr.*
-      p.last_active = now
+      atomic.store_u64(&p.last_active, #cast(u64, now), atomic.Relaxed)
       p.stream = nil
       p.writing = false
       p.pending_len = 0
@@ -546,7 +549,8 @@ pub fn udp_peer_expire(t: *UdpPeerTable, now: i64) usize {
   for i in 0..t.peers.len {
     p := &t.peers[i]
     if p.state != UdpPeerReady { continue }
-    if now - p.last_active <= t.idle_ns { continue }
+    last := #cast(i64, atomic.load_u64(&p.last_active, atomic.Relaxed))
+    if now - last <= t.idle_ns { continue }
     p.state = UdpPeerClosing
     if p.stream != nil { stream_shutdown(p.stream) }
     n += 1
@@ -555,13 +559,8 @@ pub fn udp_peer_expire(t: *UdpPeerTable, now: i64) usize {
   return n
 }
 
-// Sends one datagram from local peer `idx` toward its target: framed onto its tunnel when it
-// is open, held while it is opening (up to UdpPendingBytes), else dropped. Oversized and
-// empty datagrams are always dropped.
-pub fn udp_peer_offer(t: *UdpPeerTable, idx: isize, data: []const u8, now: i64) u8 {
-  if idx < 0 || data.len == 0 || data.len > MaxUdpDatagram { return UdpOfferDropped }
-  sync.lock(&t.lock)
-  p := &t.peers[#cast(usize, idx)]
+fn peer_offer_locked(t: *UdpPeerTable, idx: usize, data: []const u8, now: i64) u8 {
+  p := &t.peers[idx]
   if p.state == UdpPeerStarting {
     if p.pending_len + data.len + 2 > p.pending.len {
       sync.unlock(&t.lock)
@@ -569,7 +568,7 @@ pub fn udp_peer_offer(t: *UdpPeerTable, idx: isize, data: []const u8, now: i64) 
     }
     n := udp_encode_frame(p.pending[p.pending_len..], data)
     p.pending_len += n
-    p.last_active = now
+    atomic.store_u64(&p.last_active, #cast(u64, now), atomic.Relaxed)
     sync.unlock(&t.lock)
     return UdpOfferQueued
   }
@@ -578,19 +577,44 @@ pub fn udp_peer_offer(t: *UdpPeerTable, idx: isize, data: []const u8, now: i64) 
     return UdpOfferDropped
   }
   p.writing = true
-  p.last_active = now
+  atomic.store_u64(&p.last_active, #cast(u64, now), atomic.Relaxed)
   s := p.stream
   sync.unlock(&t.lock)
-  frame: [16386]u8
-  n := udp_encode_frame(frame[..], data)
+  // Once Ready, `p.pending` is no longer used for queuing and `p.writing == true` keeps the
+  // peer slot alive until we finish, so encoding directly into `p.pending` avoids zeroing a
+  // 16 KiB stack frame on every datagram.
+  n := udp_encode_frame(p.pending[..MaxUdpDatagram + 2], data)
   ok := true
-  stream_write_all(s, frame[..n]) catch { ok = false }
+  stream_write_all(s, p.pending[..n]) catch { ok = false }
   sync.lock(&t.lock)
   p.writing = false
-  sync.condition_broadcast(&t.cond)
+  if p.state != UdpPeerReady { sync.condition_broadcast(&t.cond) }
   sync.unlock(&t.lock)
   if !ok { return UdpOfferDropped }
   return UdpOfferSent
+}
+
+// Sends one datagram from local peer `idx` toward its target: framed onto its tunnel when it
+// is open, held while it is opening (up to UdpPendingBytes), else dropped. Oversized and
+// empty datagrams are always dropped.
+pub fn udp_peer_offer(t: *UdpPeerTable, idx: isize, data: []const u8, now: i64) u8 {
+  if idx < 0 || data.len == 0 || data.len > MaxUdpDatagram { return UdpOfferDropped }
+  sync.lock(&t.lock)
+  return peer_offer_locked(t, #cast(usize, idx), data, now)
+}
+
+// Finds an existing peer for `addr` and offers `data` in a single lock acquisition.
+// Returns the peer index (>= 0) when handled, or -1 when `addr` is not yet in the table.
+pub fn udp_peer_find_and_offer(t: *UdpPeerTable, addr: *const socket.Address, data: []const u8, now: i64) isize {
+  if data.len == 0 || data.len > MaxUdpDatagram { return -1 }
+  sync.lock(&t.lock)
+  idx := find_peer_locked(t, addr)
+  if idx < 0 {
+    sync.unlock(&t.lock)
+    return -1
+  }
+  _ = peer_offer_locked(t, #cast(usize, idx), data, now)
+  return idx
 }
 
 struct UdpPeerCtx {
@@ -615,7 +639,7 @@ fn udp_peer_flush(t: *UdpPeerTable, idx: usize, s: *DoorStream) bool {
     sync.lock(&t.lock)
     p := &t.peers[idx]
     n := p.pending_len
-    for k in 0..n { buf[k] = p.pending[k] }
+    if n > 0 { _ = slice.copy(buf[..n], p.pending[..n]) }
     p.pending_len = 0
     if n == 0 {
       if p.state == UdpPeerStarting {
@@ -634,15 +658,17 @@ fn udp_peer_flush(t: *UdpPeerTable, idx: usize, s: *DoorStream) bool {
 // Sends every whole frame in `data` (replies from the target) to the local peer at `to`.
 fn udp_peer_reply(t: *UdpPeerTable, idx: usize, to: *const socket.Address, dec: *UdpFrameDecoder, data: []const u8) {
   off: usize = 0
+  sent_any := false
   for off < data.len {
     st := udp_decode_step(dec, data[off..])
     off += st.consumed
     if st.frame && st.len > 0 {
       _ = socket.send_to(t.fd, dec.buf[..st.len], 0, to.bytes[..to.length]) catch 0
-      sync.lock(&t.lock)
-      t.peers[idx].last_active = time.monotonic_ns()
-      sync.unlock(&t.lock)
+      sent_any = true
     }
+  }
+  if sent_any {
+    atomic.store_u64(&t.peers[idx].last_active, #cast(u64, time.monotonic_ns()), atomic.Relaxed)
   }
 }
 

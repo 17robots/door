@@ -46,7 +46,9 @@ fn test_starter_config_and_init() {
   random.fill(rand_b[..]) catch {}
   path := strings.format(arena, "/tmp/door-init-test-{}.dcf", sha256_hex(arena, rand_b[..])[..16])
   _ = fs.remove(path) catch {}
-  defer { _ = fs.remove(path) catch {} }
+  defer {
+    _ = fs.remove(path) catch {}
+  }
 
   testing.expect(write_starter_config(path) == InitOk, "init writes new starter config")
   loaded := load_door_config_file(arena, path)

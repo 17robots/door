@@ -80,7 +80,7 @@ fn cmd_server(arena: *mem.Arena, args: [][]const u8) i32 {
     // A state DB that was once run with --dev must not keep accepting `door-dev-admin`.
     revoked := core.revoke_dev_admin_token(&store) catch 0
     if revoked > 0 {
-      _ = core.record_door_audit(&store, "system", "token_revoke", "admin", "ok", "well-known --dev admin token revoked on non-dev start") catch {}
+      _ = core.record_door_audit(arena, &store, "system", "token_revoke", "admin", "ok", "well-known --dev admin token revoked on non-dev start") catch {}
       console.println("door: revoked the well-known --dev admin token left in '{}'", state_path)
     }
   }

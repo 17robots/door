@@ -225,8 +225,8 @@ fn test_scoped_listings() {
   _ = create_session(&store, &SessionRecord{ id: "s_eve", subject: "eve", target_name: "t", target_address: "a:1", protocol: "tcp", grant_hash: "h", status: "closed", expires_at: now + 1, created_at: now }) catch {}
   _ = create_access_request(&store, &AccessRequestRecord{ id: "r_bob", subject: "bob", target_name: "t", created_at: now }) catch {}
   _ = create_access_request(&store, &AccessRequestRecord{ id: "r_eve", subject: "eve", target_name: "t", created_at: now }) catch {}
-  _ = record_door_audit(&store, "bob", "x", "t", "ok", "") catch {}
-  _ = record_door_audit(&store, "eve", "x", "t", "ok", "") catch {}
+  _ = record_door_audit(arena, &store, "bob", "x", "t", "ok", "") catch {}
+  _ = record_door_audit(arena, &store, "eve", "x", "t", "ok", "") catch {}
 
   bs := list_sessions_scoped(arena, &store, 100, "bob", false) catch []
   testing.expect(bs.len == 1 && bytes.equal(bs[0].id, "s_bob"), "non-admin sees only own sessions")
@@ -348,8 +348,8 @@ fn test_audit_chain_legacy_v2_and_checkpoints() {
   testing.expect(bytes.equal(v0.checkpoint, "meta"), "upgrade anchors the existing head")
 
   // New rows use v2 and chain on from the legacy head.
-  _ = record_door_audit(&store, "bob|x", "act", "t", "ok", "d") catch {}
-  _ = record_door_audit(&store, "root", "act", "t", "ok", "d2") catch {}
+  _ = record_door_audit(arena, &store, "bob|x", "act", "t", "ok", "d") catch {}
+  _ = record_door_audit(arena, &store, "root", "act", "t", "ok", "d2") catch {}
   v1 := verify_door_audit_chain(arena, &store)
   testing.expect(v1.ok && v1.checked == 4 && v1.last_id == 4 && v1.head_hash.len == 64, v1.error)
   rows := list_door_audit(arena, &store, 10) catch []
@@ -380,8 +380,8 @@ fn test_audit_chain_legacy_v2_and_checkpoints() {
   testing.expect(!v5.ok && bytes.contains(v5.error, "truncated"), "truncation detected via meta checkpoint")
 
   // Later audited writes (e.g. a restart) must not re-anchor over the truncation.
-  _ = record_door_audit(&store, "root", "after", "t", "ok", "d3") catch {}
-  _ = record_door_audit(&store, "root", "after", "t", "ok", "d4") catch {}
+  _ = record_door_audit(arena, &store, "root", "after", "t", "ok", "d3") catch {}
+  _ = record_door_audit(arena, &store, "root", "after", "t", "ok", "d4") catch {}
   v6 := verify_door_audit_chain(arena, &store)
   testing.expect(!v6.ok && bytes.contains(v6.error, "checkpoint"), "truncation stays detected after new audit rows")
 }
@@ -407,9 +407,9 @@ fn test_audit_anchor_file_detects_meta_rewrite() {
   defer close_door_store(&store)
   path := strings.format(arena, "/tmp/door-anchor-test-{}", random_hex(arena, 6))
   set_audit_anchor_path(&store, arena, path) catch { testing.expect(false, "set anchor path") }
-  _ = record_door_audit(&store, "root", "a", "t", "ok", "1") catch {}
-  _ = record_door_audit(&store, "root", "a", "t", "ok", "2") catch {}
-  _ = record_door_audit(&store, "root", "a", "t", "ok", "3") catch {}
+  _ = record_door_audit(arena, &store, "root", "a", "t", "ok", "1") catch {}
+  _ = record_door_audit(arena, &store, "root", "a", "t", "ok", "2") catch {}
+  _ = record_door_audit(arena, &store, "root", "a", "t", "ok", "3") catch {}
   ok := verify_door_audit_chain(arena, &store)
   testing.expect(ok.ok && bytes.equal(ok.checkpoint, "meta+file") && ok.last_id == 3, ok.error)
 
@@ -423,7 +423,7 @@ fn test_audit_anchor_file_detects_meta_rewrite() {
   testing.expect(!bad.ok && bytes.contains(bad.error, "anchor file"), "sidecar anchor detects truncation hidden from meta")
 
   // A new row chains on the forged meta checkpoint, but must not rewrite the sidecar.
-  _ = record_door_audit(&store, "root", "a", "t", "ok", "4") catch {}
+  _ = record_door_audit(arena, &store, "root", "a", "t", "ok", "4") catch {}
   still := verify_door_audit_chain(arena, &store)
   testing.expect(!still.ok && bytes.contains(still.error, "anchor file"), "sidecar keeps reporting after later writes")
   _ = fs.remove(path) catch {}
@@ -505,9 +505,9 @@ fn test_audit_reanchor_after_investigation() {
   defer close_door_store(&store)
   path := strings.format(arena, "/tmp/door-reanchor-test-{}", random_hex(arena, 6))
   set_audit_anchor_path(&store, arena, path) catch { testing.expect(false, "set anchor path") }
-  _ = record_door_audit(&store, "root", "a", "t", "ok", "1") catch {}
-  _ = record_door_audit(&store, "root", "a", "t", "ok", "2") catch {}
-  _ = record_door_audit(&store, "root", "a", "t", "ok", "3") catch {}
+  _ = record_door_audit(arena, &store, "root", "a", "t", "ok", "1") catch {}
+  _ = record_door_audit(arena, &store, "root", "a", "t", "ok", "2") catch {}
+  _ = record_door_audit(arena, &store, "root", "a", "t", "ok", "3") catch {}
 
   // An empty confirm or a consistent log: nothing to accept blindly.
   testing.expect(!reanchor_door_audit(arena, &store, "", "root").ok, "empty confirm hash refused")
@@ -679,7 +679,7 @@ fn test_dial_cert_identity_and_roles() {
   // The bootstrap admin ("root" token) owns these rows; a cert subject "root" must not see them.
   now := now_unix_secs()
   _ = create_session(&store, &SessionRecord{ id: "sess_admin", subject: "root", target_name: "db", target_address: "127.0.0.1:1", protocol: "tcp", grant_hash: "h", status: "closed", expires_at: now + 60, created_at: now }) catch {}
-  _ = record_door_audit(&store, "root", "secret_admin_action", "db", "ok", "") catch {}
+  _ = record_door_audit(arena, &store, "root", "secret_admin_action", "db", "ok", "") catch {}
   rec := api(arena, &st, d_session_recording, "GET", "/v1/sessions/:id/recording", root_cert, "sess_admin", "")
   testing.expect(rec.status == 403, rec.body)
   ls := api(arena, &st, d_sessions_list, "GET", "/v1/sessions", root_cert, "", "")
@@ -864,7 +864,9 @@ fn make_anchor_dir(arena: *mem.Arena) str {
 
 fn remove_test_dir(arena: *mem.Arena, dir: str) {
   entries := fs.list(arena, dir) catch []
-  for e in entries { _ = fs.remove(strings.format(arena, "{}/{}", dir, e.name)) catch {} }
+  for e in entries {
+    _ = fs.remove(strings.format(arena, "{}/{}", dir, e.name)) catch {}
+  }
   _ = fs.remove_directory(dir) catch {}
 }
 
@@ -892,10 +894,10 @@ fn test_audit_anchor_staleness() {
   dir := make_anchor_dir(arena)
   path := strings.format(arena, "{}/audit.anchor", dir)
   set_audit_anchor_path(&store, arena, path) catch { testing.expect(false, "set anchor path") }
-  _ = record_door_audit(&store, "root", "a", "t", "ok", "1") catch {}
-  _ = record_door_audit(&store, "root", "a", "t", "ok", "2") catch {}
+  _ = record_door_audit(arena, &store, "root", "a", "t", "ok", "1") catch {}
+  _ = record_door_audit(arena, &store, "root", "a", "t", "ok", "2") catch {}
   h2 := head_row_hash(arena, &store)
-  _ = record_door_audit(&store, "root", "a", "t", "ok", "3") catch {}
+  _ = record_door_audit(arena, &store, "root", "a", "t", "ok", "3") catch {}
   ok := verify_door_audit_chain(arena, &store)
   testing.expect(ok.ok && bytes.equal(ok.checkpoint, "meta+file"), ok.error)
 
@@ -905,7 +907,7 @@ fn test_audit_anchor_staleness() {
   testing.expect(!stale.ok && bytes.contains(stale.error, "audit anchor file is stale: at id 2, log head at id 3 (run `door audit reanchor` after investigating)"), stale.error)
   testing.expect(stale.checked == 3 && stale.head_hash.len == 64, "stale anchor still reports the chain")
   // Later writes do not quietly advance a stale anchor.
-  _ = record_door_audit(&store, "root", "a", "t", "ok", "4") catch {}
+  _ = record_door_audit(arena, &store, "root", "a", "t", "ok", "4") catch {}
   stale2 := verify_door_audit_chain(arena, &store)
   testing.expect(!stale2.ok && bytes.contains(stale2.error, "at id 2, log head at id 4"), stale2.error)
 
@@ -925,15 +927,17 @@ fn test_audit_anchor_staleness() {
   // The meta checkpoint lagging the head is reported the same way.
   store2 := open_mem_store(arena)
   defer close_door_store(&store2)
-  _ = record_door_audit(&store2, "root", "a", "t", "ok", "1") catch {}
-  _ = record_door_audit(&store2, "root", "a", "t", "ok", "2") catch {}
+  _ = record_door_audit(arena, &store2, "root", "a", "t", "ok", "1") catch {}
+  _ = record_door_audit(arena, &store2, "root", "a", "t", "ok", "2") catch {}
   append_unchecked_row(arena, &store2, 3, head_row_hash(arena, &store2))
   lag := verify_door_audit_chain(arena, &store2)
   testing.expect(!lag.ok && bytes.contains(lag.error, "audit checkpoint (meta) is stale: at id 2, log head at id 3"), lag.error)
   // In normal operation the meta checkpoint advances with every row.
   store3 := open_mem_store(arena)
   defer close_door_store(&store3)
-  for i in 0..5 { _ = record_door_audit(&store3, "root", "a", "t", "ok", strings.format(arena, "{}", i)) catch {} }
+  for i in 0..5 {
+    _ = record_door_audit(arena, &store3, "root", "a", "t", "ok", strings.format(arena, "{}", i)) catch {}
+  }
   testing.expect(verify_door_audit_chain(arena, &store3).ok, "meta tracks the head")
 }
 
@@ -945,8 +949,8 @@ fn test_audit_anchor_empty_file_and_unreadable() {
   dir := make_anchor_dir(arena)
   store := open_mem_store(arena)
   defer close_door_store(&store)
-  _ = record_door_audit(&store, "root", "a", "t", "ok", "1") catch {}
-  _ = record_door_audit(&store, "root", "a", "t", "ok", "2") catch {}
+  _ = record_door_audit(arena, &store, "root", "a", "t", "ok", "1") catch {}
+  _ = record_door_audit(arena, &store, "root", "a", "t", "ok", "2") catch {}
   path := strings.format(arena, "{}/empty.anchor", dir)
   fs.write_all(path, "") catch {}
   set_audit_anchor_path(&store, arena, path) catch { testing.expect(false, "set empty anchor path") }
@@ -967,7 +971,7 @@ fn test_audit_anchor_empty_file_and_unreadable() {
   set_audit_anchor_path(&fresh, arena, fp) catch { testing.expect(false, "set fresh anchor path") }
   v3 := verify_door_audit_chain(arena, &fresh)
   testing.expect(v3.ok && v3.checked == 0, v3.error)
-  _ = record_door_audit(&fresh, "root", "a", "t", "ok", "1") catch {}
+  _ = record_door_audit(arena, &fresh, "root", "a", "t", "ok", "1") catch {}
   v4 := verify_door_audit_chain(arena, &fresh)
   testing.expect(v4.ok && bytes.equal(v4.checkpoint, "meta+file") && v4.last_id == 1, v4.error)
 

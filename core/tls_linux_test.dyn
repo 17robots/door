@@ -44,7 +44,9 @@ fn tls_echo_loop(e: *TlsEchoSrv) {
       _ = atomic.fetch_add_u32(&e.handshakes_ok, 1, atomic.SeqCst)
       buf: [256]u8
       lr := stream_read_line(&s, buf[..], 5 * time.Second)
-      if lr.ok { stream_write_all(&s, strings.format(arena, "ECHO {}\n", lr.line)) catch {} }
+      if lr.ok {
+        stream_write_all(&s, strings.format(arena, "ECHO {}\n", lr.line)) catch {}
+      }
     }
     stream_close(&s)
   }
@@ -143,7 +145,9 @@ fn test_tls_trust_ca_and_pins() {
   atomic.store_u32(&srv.stop, 1, atomic.SeqCst)
   w := net.connect_tcp_ipv4(&addr) catch net.Connection{}
   if w.descriptor > 0 { net.connection_close(&w) }
-  if th != nil { _ = posix.join(th) catch {} }
+  if th != nil {
+    _ = posix.join(th) catch {}
+  }
   net.listener_close(&srv.listener)
 }
 
@@ -248,11 +252,15 @@ fn test_connector_tls_link_and_plain_gateway_refusal() {
   time.sleep(300 * time.Millisecond)
   testing.expect(atomic.load_u32(&r0.agent.connected, atomic.SeqCst) == 0, "a TLS connector does not link to a plain-TCP gateway")
   connector_agent_stop(&r0.agent)
-  if ath != nil { _ = posix.join(ath) catch {} }
+  if ath != nil {
+    _ = posix.join(ath) catch {}
+  }
   atomic.store_u32(&gw.stop, 1, atomic.SeqCst)
   wk := net.connect_tcp_ipv4(&gaddr) catch net.Connection{}
   if wk.descriptor > 0 { net.connection_close(&wk) }
-  if gth != nil { _ = posix.join(gth) catch {} }
+  if gth != nil {
+    _ = posix.join(gth) catch {}
+  }
   net.listener_close(&gw.listener)
   testing.expect(gw.seen_len > 0, "the connector did try to talk to the plain gateway")
   testing.expect(!bytes.contains(gw.seen[..gw.seen_len], "dcn_secret"), "the token never crossed the plain connection")
@@ -292,7 +300,11 @@ fn test_connector_tls_link_and_plain_gateway_refusal() {
   testing.expect(!hub_link_status(arena, hub, "tls-b").connected, "a connector with the wrong pin never links")
   connector_agent_stop(&ra.agent)
   connector_agent_stop(&rb.agent)
-  if tha != nil { _ = posix.join(tha) catch {} }
-  if thb != nil { _ = posix.join(thb) catch {} }
+  if tha != nil {
+    _ = posix.join(tha) catch {}
+  }
+  if thb != nil {
+    _ = posix.join(thb) catch {}
+  }
   stop_connector_hub(hub)
 }

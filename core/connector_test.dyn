@@ -538,12 +538,18 @@ fn test_live_connectors_route_failover_refuse_and_revoke() {
   testing.expect(atomic.load_u32(&rb.done, atomic.SeqCst) != 0 && rb.rc == 3, "a revoked connector's token is rejected and it exits with 3")
 
   connector_agent_stop(&rb.agent)
-  if tha != nil { _ = posix.join(tha) catch {} }
-  if thb != nil { _ = posix.join(thb) catch {} }
+  if tha != nil {
+    _ = posix.join(tha) catch {}
+  }
+  if thb != nil {
+    _ = posix.join(thb) catch {}
+  }
   stop_tunnel_server(ts)
   stop_connector_hub(hub)
   atomic.store_u32(&echo.stop, 1, atomic.SeqCst)
   w := net.connect_tcp_ipv4(&eaddr) catch net.Connection{}
   if w.descriptor > 0 { net.connection_close(&w) }
-  if eth != nil { _ = posix.join(eth) catch {} }
+  if eth != nil {
+    _ = posix.join(eth) catch {}
+  }
 }

@@ -12,6 +12,7 @@
 
 use "core/bytes"
 use "core/io"
+use "core/slice"
 use "heap/mem"
 use "heap/strings"
 use "std/net"
@@ -29,6 +30,11 @@ pub struct DoorStream {
   io_lock: sync.Mutex,
   // Whole writes are serialized so lines written by several threads never interleave.
   write_lock: sync.Mutex,
+  // Read-ahead buffer populated by stream_read_line; drained first by stream_read_timeout
+  // so pipelined bytes arriving after a handshake '\n' are never lost.
+  rx_buf: [512]u8,
+  rx_pos: usize,
+  rx_len: usize,
 }
 
 pub struct StreamRead {
@@ -52,15 +58,15 @@ pub fn stream_init_plain(s: *DoorStream, conn: net.Connection) {
   s.tls_arena = nil
   s.io_lock = sync.mutex()
   s.write_lock = sync.mutex()
+  s.rx_pos = 0
+  s.rx_len = 0
 }
 
 pub fn stream_fd(s: *const DoorStream) socket.Descriptor {
   return #cast(socket.Descriptor, s.conn.descriptor)
 }
 
-// Reads what is available, waiting at most `timeout_ns` (negative: forever).
-// count 0 without timed_out is the end of the stream.
-pub fn stream_read_timeout(s: *DoorStream, dst: []u8, timeout_ns: i64) StreamRead!io.IoErr {
+fn stream_read_raw_timeout(s: *DoorStream, dst: []u8, timeout_ns: i64) StreamRead!io.IoErr {
   if s.tls != nil { return try tls_stream_read(s, dst, timeout_ns) }
   if timeout_ns >= 0 {
     ev := try socket.wait(s.conn.descriptor, socket.PollReadable, timeout_ns)
@@ -68,6 +74,24 @@ pub fn stream_read_timeout(s: *DoorStream, dst: []u8, timeout_ns: i64) StreamRea
   }
   n := try net.connection_read(&s.conn, dst)
   return StreamRead{ count: n }
+}
+
+// Reads what is available, waiting at most `timeout_ns` (negative: forever).
+// count 0 without timed_out is the end of the stream.
+pub fn stream_read_timeout(s: *DoorStream, dst: []u8, timeout_ns: i64) StreamRead!io.IoErr {
+  if s.rx_pos < s.rx_len {
+    avail := s.rx_len - s.rx_pos
+    n := avail
+    if n > dst.len { n = dst.len }
+    _ = slice.copy(dst[..n], s.rx_buf[s.rx_pos..s.rx_pos + n])
+    s.rx_pos += n
+    if s.rx_pos == s.rx_len {
+      s.rx_pos = 0
+      s.rx_len = 0
+    }
+    return StreamRead{ count: n }
+  }
+  return try stream_read_raw_timeout(s, dst, timeout_ns)
 }
 
 pub fn stream_read(s: *DoorStream, dst: []u8) usize!io.IoErr {
@@ -115,24 +139,39 @@ pub struct LineRead {
 
 // Reads one '\n'-terminated line (without "\r\n") into `buf`, waiting at most `timeout_ns`
 // overall (negative: forever). ok=false on EOF, error, timeout, or a line longer than buf.
+// Refills `s.rx_buf` in chunks instead of 1-byte reads; any bytes read past '\n' stay in
+// `s.rx_buf` and are drained first by subsequent stream_read / stream_read_line calls.
 pub fn stream_read_line(s: *DoorStream, buf: []u8, timeout_ns: i64) LineRead {
   n: usize = 0
-  one: [1]u8
-  start := time.monotonic_ns()
+  start: i64 = 0
+  if timeout_ns >= 0 { start = time.monotonic_ns() }
   for {
+    for s.rx_pos < s.rx_len {
+      c := s.rx_buf[s.rx_pos]
+      s.rx_pos += 1
+      if c == '\n' {
+        if s.rx_pos == s.rx_len {
+          s.rx_pos = 0
+          s.rx_len = 0
+        }
+        return LineRead{ line: buf[..n], ok: true }
+      }
+      if c == '\r' { continue }
+      if n >= buf.len { return LineRead{} }
+      buf[n] = c
+      n += 1
+    }
+    s.rx_pos = 0
+    s.rx_len = 0
     left: i64 = -1
     if timeout_ns >= 0 {
       left = timeout_ns - (time.monotonic_ns() - start)
       if left <= 0 { return LineRead{ timed_out: true } }
     }
-    r := stream_read_timeout(s, one[..], left) catch { return LineRead{} }
+    r := stream_read_raw_timeout(s, s.rx_buf[..], left) catch { return LineRead{} }
     if r.timed_out { return LineRead{ timed_out: true } }
     if r.count == 0 { return LineRead{} }
-    if one[0] == '\n' { return LineRead{ line: buf[..n], ok: true } }
-    if one[0] == '\r' { continue }
-    if n >= buf.len { return LineRead{} }
-    buf[n] = one[0]
-    n += 1
+    s.rx_len = r.count
   }
   return LineRead{}
 }
@@ -180,11 +219,14 @@ pub fn equal_constant_time(a: []const u8, b: []const u8) bool {
 
 // Line reader for long-lived control connections: unlike stream_read_line, a timeout keeps
 // the bytes of a partial line, so a heartbeat timer can interrupt reading without ever
-// splitting a message.
+// splitting a message. Reads into an internal chunk buffer instead of 1 byte at a time.
 pub struct LineBuf {
   data: [1024]u8,
   len: usize,
   ready: bool,
+  rx: [2048]u8,
+  rx_pos: usize,
+  rx_len: usize,
 }
 
 // One line (without "\r\n") from `s`, valid until the next call. ok=false with timed_out on
@@ -194,25 +236,36 @@ pub fn line_buf_read(s: *DoorStream, lb: *LineBuf, timeout_ns: i64) LineRead {
     lb.len = 0
     lb.ready = false
   }
-  one: [1]u8
-  start := time.monotonic_ns()
+  start: i64 = 0
+  if timeout_ns >= 0 { start = time.monotonic_ns() }
   for {
+    for lb.rx_pos < lb.rx_len {
+      c := lb.rx[lb.rx_pos]
+      lb.rx_pos += 1
+      if c == '\n' {
+        if lb.rx_pos == lb.rx_len {
+          lb.rx_pos = 0
+          lb.rx_len = 0
+        }
+        lb.ready = true
+        return LineRead{ line: lb.data[..lb.len], ok: true }
+      }
+      if c == '\r' { continue }
+      if lb.len >= lb.data.len { return LineRead{} }
+      lb.data[lb.len] = c
+      lb.len += 1
+    }
+    lb.rx_pos = 0
+    lb.rx_len = 0
     left: i64 = -1
     if timeout_ns >= 0 {
       left = timeout_ns - (time.monotonic_ns() - start)
       if left < 0 { left = 0 }
     }
-    r := stream_read_timeout(s, one[..], left) catch { return LineRead{} }
+    r := stream_read_timeout(s, lb.rx[..], left) catch { return LineRead{} }
     if r.timed_out { return LineRead{ timed_out: true } }
     if r.count == 0 { return LineRead{} }
-    if one[0] == '\n' {
-      lb.ready = true
-      return LineRead{ line: lb.data[..lb.len], ok: true }
-    }
-    if one[0] == '\r' { continue }
-    if lb.len >= lb.data.len { return LineRead{} }
-    lb.data[lb.len] = one[0]
-    lb.len += 1
+    lb.rx_len = r.count
   }
   return LineRead{}
 }

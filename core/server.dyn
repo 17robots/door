@@ -2,7 +2,6 @@
 
 use "core/bytes"
 use "core/io"
-use "heap/container/array"
 use "heap/encoding/base64"
 use json "heap/encoding/json"
 use "heap/mem"
@@ -13,6 +12,7 @@ use "std/net/http"
 use "std/net/http/evented"
 use "std/process/signal"
 use "std/sync"
+use tasks "std/thread/pool"
 use "std/thread/posix"
 use kit "../deps/kit"
 
@@ -94,6 +94,23 @@ door_routes: [31]http.Route<DoorServerState> = [
   http.post("/v1/connectors/:name/revoke", d_connector_revoke),
   http.post("/v1/connectors/:name/roles", d_connector_roles),
 ]
+
+struct RequestArena {
+  arena: *mem.Arena,
+  owned: bool,
+}
+
+// Reuses the evented worker's per-request scratch arena (zero syscalls), falling back to a
+// fresh arena only when called outside evented (e.g. in-process unit tests).
+fn request_arena(res: *http.Response) RequestArena {
+  a := evented.arena(res)
+  if a != nil { return RequestArena{ arena: a, owned: false } }
+  return RequestArena{ arena: mem.arena_alloc(0), owned: true }
+}
+
+fn request_arena_release(ra: RequestArena) {
+  if ra.owned { mem.arena_release(ra.arena) }
+}
 
 fn send_json(res: *http.Response, status: u16, body: []const u8) !io.IoErr {
   try http.respond(res, body, http.ResponseOptions{ status: status, content_type: "application/json" })
@@ -240,16 +257,21 @@ fn bc_roles(c: *BodyCheck, obj: *const json.Value, key: str, fallback: str) str 
     bc_fail(c, key, "must be a string or an array of strings")
     return fallback
   }
-  items := array.make_in<str>(c.arena)
+  b := strings.Builder{ arena: c.arena }
+  first := true
   for i in 0..json.count(v) {
     e := json.at(v, i)
     if json.kind(e) != .String {
       bc_fail(c, key, "must contain only strings")
       return fallback
     }
-    if e.text.len > 0 { array.push(&items, e.text) }
+    if e.text.len > 0 {
+      if !first { strings.push(&b, ",") }
+      first = false
+      strings.push(&b, e.text)
+    }
   }
-  return join_csv(c.arena, items.items)
+  return strings.bytes(&b)
 }
 
 // Parses the request body as a JSON object; on failure sends 400 and returns nil.
@@ -306,15 +328,17 @@ fn d_web_ui_suite(res: *http.Response, _req: *const http.Request, st: *DoorServe
     try http.respond(res, "Door Web UI disabled (pass --ui)\n", http.ResponseOptions{ status: 404, content_type: "text/plain" })
     return
   }
-  arena := mem.arena_alloc(0)
-  defer mem.arena_release(arena)
+  ra := request_arena(res)
+  defer request_arena_release(ra)
+  arena := ra.arena
   links := kit.suite_links_from_env(arena)
   try send_json(res, 200, kit.suite_links_json(arena, &links))
 }
 
 fn d_health(res: *http.Response, _req: *const http.Request, st: *DoorServerState) !io.IoErr {
-  arena := mem.arena_alloc(0)
-  defer mem.arena_release(arena)
+  ra := request_arena(res)
+  defer request_arena_release(ra)
+  arena := ra.arena
   has_ca: str = "false"
   if st.dial_ca_pubkey.len > 0 { has_ca = "true" }
   tls_s: str = "false"
@@ -325,8 +349,9 @@ fn d_health(res: *http.Response, _req: *const http.Request, st: *DoorServerState
 }
 
 fn d_whoami(res: *http.Response, req: *const http.Request, st: *DoorServerState) !io.IoErr {
-  arena := mem.arena_alloc(0)
-  defer mem.arena_release(arena)
+  ra := request_arena(res)
+  defer request_arena_release(ra)
+  arena := ra.arena
   sub := door_authenticate(arena, req, st)
   if !sub.ok {
     try send_json(res, 401, json_err(arena, "unauthorized"))
@@ -340,17 +365,14 @@ fn d_whoami(res: *http.Response, req: *const http.Request, st: *DoorServerState)
 }
 
 fn d_metrics(res: *http.Response, _req: *const http.Request, st: *DoorServerState) !io.IoErr {
-  arena := mem.arena_alloc(0)
-  defer mem.arena_release(arena)
+  ra := request_arena(res)
+  defer request_arena_release(ra)
+  arena := ra.arena
   sync.lock(&st.lock)
-  tgts := list_targets(arena, st.store) catch []
-  sess := list_sessions(arena, st.store, 1000) catch []
+  empty_m := DoorMetrics{}
+  m := get_door_metrics(st.store) catch empty_m
   sync.unlock(&st.lock)
-  active_n: usize = 0
-  for s in sess {
-    if bytes.equal(s.status, "active") { active_n += 1 }
-  }
-  body := strings.format(arena, "# TYPE door_targets_total gauge\ndoor_targets_total {}\n# TYPE door_sessions_total gauge\ndoor_sessions_total {}\n# TYPE door_sessions_active gauge\ndoor_sessions_active {}\n", tgts.len, sess.len, active_n)
+  body := strings.format(arena, "# TYPE door_targets_total gauge\ndoor_targets_total {}\n# TYPE door_sessions_total gauge\ndoor_sessions_total {}\n# TYPE door_sessions_active gauge\ndoor_sessions_active {}\n", m.targets_total, m.sessions_total, m.sessions_active)
   try http.respond(res, body, http.ResponseOptions{ status: 200, content_type: "text/plain; version=0.0.4" })
 }
 
@@ -449,17 +471,28 @@ pub fn serve_door(store: *DoorStore, cfg: *const DoorServerConfig) !io.IoErr {
   defer hub_set_tunnel(st.hub, nil)
 
   spawner := posix.spawner()
+  pool := tasks.start_spawned(t_arena, 16, 256, 256 * mem.KiB, &spawner) catch {
+    console.eprintln("error: cannot start the app-proxy thread pool")
+    fail .Unsupported
+  }
+  defer tasks.stop(pool) catch {}
+
   router := http.router(door_routes[..], &st)
   router.fallback = d_fallback
 
   ecfg := evented.default_config()
   ecfg.spawner = &spawner
+  ecfg.pool = pool
+  ecfg.job_size = 1024
   ecfg.connections_per_worker = 128
   ecfg.send_size = 16 * mem.KiB
-  ecfg.overflow_send_size = 2 * mem.MiB
-  ecfg.overflow_send_count = 8
-  ecfg.upload_size = 2 * mem.MiB
-  ecfg.upload_count = 8
+  ecfg.overflow_send_size = 512 * mem.KiB
+  ecfg.overflow_send_count = 4
+  ecfg.upload_size = 512 * mem.KiB
+  ecfg.upload_count = 2
+  ecfg.inbox_messages = 128
+  ecfg.inbox_bytes = 16 * mem.KiB
+  ecfg.request_arena_size = 512 * mem.KiB
 
   api_tls := ApiTls{}
   scheme: str = "http"

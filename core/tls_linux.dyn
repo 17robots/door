@@ -4,6 +4,7 @@
 // `door connect`, `door connector run` and CLI API calls.
 
 use "core/io"
+use "core/slice"
 use "heap/mem"
 use "heap/strings"
 use "std/console"
@@ -33,6 +34,8 @@ extern fn c_x509_vpm_set1_host "X509_VERIFY_PARAM_set1_host"(param: rawptr, name
 extern fn c_x509_vpm_set1_ip_asc "X509_VERIFY_PARAM_set1_ip_asc"(param: rawptr, ipasc: *const u8) i32
 extern fn c_ssl_connect "SSL_connect"(ssl: rawptr) i32
 extern fn c_ssl_shutdown "SSL_shutdown"(ssl: rawptr) i32
+extern fn c_ssl_pending "SSL_pending"(ssl: rawptr) i32
+extern fn c_ssl_has_pending "SSL_has_pending"(ssl: rawptr) i32
 extern fn c_ssl_get_error "SSL_get_error"(ssl: rawptr, ret: i32) i32
 extern fn c_ssl_get_verify_result "SSL_get_verify_result"(ssl: rawptr) i64
 extern fn c_ssl_get1_peer_certificate "SSL_get1_peer_certificate"(ssl: rawptr) rawptr
@@ -53,7 +56,7 @@ const SslErrorWantWrite: i32 = 3
 
 // Upper bound for one wait on a TLS socket before the TLS call is retried. Bytes the other
 // half of a splice pulled into the TLS buffer are picked up within this slice.
-const TlsWaitSlice: i64 = 200 * time.Millisecond
+const TlsWaitSlice: i64 = 25 * time.Millisecond
 
 pub fn tls_server_supported() bool {
   return true
@@ -61,7 +64,7 @@ pub fn tls_server_supported() bool {
 
 fn c_z(arena: *mem.Arena, s: str) *const u8 {
   buf := mem.push_bytes(arena, s.len + 1)
-  for i in 0..s.len { buf[i] = s[i] }
+  if s.len > 0 { _ = slice.copy(buf[..s.len], s) }
   buf[s.len] = 0
   return #cast(*const u8, &buf[0])
 }
@@ -153,16 +156,46 @@ pub fn tls_stream_accept(arena: *mem.Arena, s: *DoorStream, ctx: rawptr, timeout
 
 // --- Client side ---
 
+// Process-wide cached client SSL_CTX instances for default system CAs (verify_chain=true)
+// and pin-only mode (verify_chain=false), avoiding SSL_CTX_new + reloading the OS CA bundle
+// on every outbound TLS connection. Custom --ca files still create a fresh context.
+client_ctx_lock: sync.Mutex = sync.Mutex{}
+cached_client_ctx_verify: rawptr = nil
+cached_client_ctx_noverify: rawptr = nil
+
+fn cached_default_client_ctx(verify_chain: bool) rawptr {
+  sync.lock(&client_ctx_lock)
+  defer sync.unlock(&client_ctx_lock)
+  if verify_chain {
+    if cached_client_ctx_verify != nil { return cached_client_ctx_verify }
+    ctx := c_ssl_ctx_new(c_tls_client_method())
+    if ctx == nil { return nil }
+    _ = c_ssl_ctx_ctrl(ctx, SslCtrlSetMinProtoVersion, Tls12Version, nil)
+    _ = c_ssl_ctx_default_verify_paths(ctx)
+    c_ssl_ctx_set_verify(ctx, SslVerifyPeer, nil)
+    cached_client_ctx_verify = ctx
+    return ctx
+  }
+  if cached_client_ctx_noverify != nil { return cached_client_ctx_noverify }
+  ctx := c_ssl_ctx_new(c_tls_client_method())
+  if ctx == nil { return nil }
+  _ = c_ssl_ctx_ctrl(ctx, SslCtrlSetMinProtoVersion, Tls12Version, nil)
+  c_ssl_ctx_set_verify(ctx, SslVerifyNone, nil)
+  cached_client_ctx_noverify = ctx
+  return ctx
+}
+
 struct ClientSsl {
   ctx: rawptr,
   ssl: rawptr,
   verify_chain: bool,
+  cached_ctx: bool,
   error: str,
 }
 
 fn client_ssl_release(cs: *ClientSsl) {
   if cs.ssl != nil { c_ssl_free(cs.ssl) }
-  if cs.ctx != nil { c_ssl_ctx_free(cs.ctx) }
+  if cs.ctx != nil && !cs.cached_ctx { c_ssl_ctx_free(cs.ctx) }
   cs.ssl = nil
   cs.ctx = nil
 }
@@ -170,27 +203,28 @@ fn client_ssl_release(cs: *ClientSsl) {
 fn client_ssl_new(arena: *mem.Arena, opts: *const ClientTlsOpts, fd: isize, host: str) ClientSsl {
   c_err_clear_error()
   cs := ClientSsl{}
-  cs.ctx = c_ssl_ctx_new(c_tls_client_method())
-  if cs.ctx == nil {
-    cs.error = "TLS client setup failed"
-    return cs
-  }
-  _ = c_ssl_ctx_ctrl(cs.ctx, SslCtrlSetMinProtoVersion, Tls12Version, nil)
   // A pin alone pins the key (like an SSH host key); --ca or no pin checks the chain.
   cs.verify_chain = opts.ca_file.len > 0 || !opts.has_pin
   if opts.ca_file.len > 0 {
+    cs.ctx = c_ssl_ctx_new(c_tls_client_method())
+    if cs.ctx == nil {
+      cs.error = "TLS client setup failed"
+      return cs
+    }
+    _ = c_ssl_ctx_ctrl(cs.ctx, SslCtrlSetMinProtoVersion, Tls12Version, nil)
     if c_ssl_ctx_load_verify_locations(cs.ctx, c_z(arena, opts.ca_file), nil) != 1 {
       cs.error = strings.format(arena, "cannot load CA file '{}'", opts.ca_file)
       client_ssl_release(&cs)
       return cs
     }
-  } else if cs.verify_chain {
-    _ = c_ssl_ctx_default_verify_paths(cs.ctx)
-  }
-  if cs.verify_chain {
     c_ssl_ctx_set_verify(cs.ctx, SslVerifyPeer, nil)
   } else {
-    c_ssl_ctx_set_verify(cs.ctx, SslVerifyNone, nil)
+    cs.ctx = cached_default_client_ctx(cs.verify_chain)
+    cs.cached_ctx = true
+    if cs.ctx == nil {
+      cs.error = "TLS client setup failed"
+      return cs
+    }
   }
   cs.ssl = c_ssl_new(cs.ctx)
   if cs.ssl == nil || c_ssl_set_fd(cs.ssl, #cast(i32, fd)) != 1 {
@@ -280,9 +314,9 @@ pub fn tls_stream_connect(arena: *mem.Arena, s: *DoorStream, opts: *const Client
     client_ssl_release(&cs)
     return chk
   }
-  // The stream owns the session; the context is reference-counted by OpenSSL, so it lives
-  // on with the session after this release of our reference.
-  c_ssl_ctx_free(cs.ctx)
+  // The stream owns the session; for non-cached contexts, OpenSSL ref-counts the context
+  // so it lives on with the session after releasing our reference.
+  if !cs.cached_ctx { c_ssl_ctx_free(cs.ctx) }
   s.tls = cs.ssl
   return ""
 }
@@ -290,19 +324,25 @@ pub fn tls_stream_connect(arena: *mem.Arena, s: *DoorStream, opts: *const Client
 // --- Stream I/O (nonblocking socket, TLS calls serialized by io_lock) ---
 
 pub fn tls_stream_read(s: *DoorStream, dst: []u8, timeout_ns: i64) StreamRead!io.IoErr {
-  start := time.monotonic_ns()
+  start: i64 = 0
+  if timeout_ns >= 0 { start = time.monotonic_ns() }
   for {
     failed := false
     err_v: io.IoErr = .System(0)
+    has_buffered := false
     sync.lock(&s.io_lock)
     att := tls.read(s.tls, dst) catch err {
       failed = true
       err_v = err
       break tls.Attempt{}
     }
+    if !failed && att.want == .Read {
+      has_buffered = c_ssl_pending(s.tls) > 0 || c_ssl_has_pending(s.tls) > 0
+    }
     sync.unlock(&s.io_lock)
     if failed { fail err_v }
     if att.want == .Nothing { return StreamRead{ count: att.count } }
+    if has_buffered { continue }
     ev := socket.PollReadable
     if att.want == .Write { ev = socket.PollWritable }
     wait_ns := TlsWaitSlice
@@ -403,7 +443,7 @@ fn api_tls_dial(arena: *mem.Arena, user: rawptr, conn: *net.Connection, host: []
     client_ssl_release(&cs)
     fail .PermissionDenied
   }
-  c_ssl_ctx_free(cs.ctx)
+  if !cs.cached_ctx { c_ssl_ctx_free(cs.ctx) }
   holder := mem.push<ApiTlsConn>(arena)
   holder.ssl = cs.ssl
   return http.TlsTransport{

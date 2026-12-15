@@ -394,15 +394,23 @@ fn test_live_connector_client_tunnels() {
   testing.expect(hub_link_status(arena, hub, "srv").connected, "served traffic unaffected")
 
   connector_agent_stop(&rs.agent)
-  if ths != nil { _ = posix.join(ths) catch {} }
-  if thp != nil { _ = posix.join(thp) catch {} }
+  if ths != nil {
+    _ = posix.join(ths) catch {}
+  }
+  if thp != nil {
+    _ = posix.join(thp) catch {}
+  }
   hub_set_tunnel(hub, nil)
   stop_tunnel_server(ts)
   stop_connector_hub(hub)
   atomic.store_u32(&echo.stop, 1, atomic.SeqCst)
   w := net.connect_tcp_ipv4(&eaddr) catch net.Connection{}
   if w.descriptor > 0 { net.connection_close(&w) }
-  if eth != nil { _ = posix.join(eth) catch {} }
+  if eth != nil {
+    _ = posix.join(eth) catch {}
+  }
   atomic.store_u32(&ues.stop, 1, atomic.SeqCst)
-  if uth != nil { _ = posix.join(uth) catch {} }
+  if uth != nil {
+    _ = posix.join(uth) catch {}
+  }
 }

@@ -15,6 +15,7 @@
 
 use "core/bytes"
 use "core/parse"
+use "core/slice"
 use "core/sync/atomic"
 use "heap/container/array"
 use "heap/mem"
@@ -66,6 +67,7 @@ fn valid_target_ref(t: str) bool {
 // (127.0.0.0/8 or "localhost"): the connector never offers a door session to its network.
 pub fn parse_client_tunnels(arena: *mem.Arena, text: str) ClientTunnelList {
   items := array.make_borrowing<ClientTunnelSpec>(arena)
+  defer array.release(&items)
   pos: usize = 0
   for pos < text.len {
     e := pos
@@ -128,7 +130,9 @@ pub fn parse_client_tunnels(arena: *mem.Arena, text: str) ClientTunnelList {
     }
     array.push(&items, sp)
   }
-  return ClientTunnelList{ items: items.items }
+  out := mem.push_array<ClientTunnelSpec>(arena, items.items.len)
+  _ = slice.copy(out, items.items)
+  return ClientTunnelList{ items: out }
 }
 
 // "udp:wazuh=127.0.0.1:1514" (for logs).
@@ -316,22 +320,27 @@ fn agent_open_thread(ctx: *OpenCtx) {
   // An IPv6 literal is never looked up as IPv4, and IPv6 lookups only happen when an IPv6
   // rule could match or the name has no IPv4 address.
   is_v6_literal := find_byte(host, ':') < host.len
-  ips := array.make_in<u32>(arena)
+  empty_u32: []u32
+  ips := empty_u32
   if !is_v6_literal {
     empty_ips: []dns.Ipv4
     resolved := dns.lookup_ipv4(arena, host, 5 * time.Second) catch empty_ips
-    for r in resolved {
-      array.push(&ips, (#cast(u32, r.a) << 24) | (#cast(u32, r.b) << 16) | (#cast(u32, r.c) << 8) | #cast(u32, r.d))
+    if resolved.len > 0 {
+      ips = mem.push_array<u32>(arena, resolved.len)
+      for i in 0..resolved.len {
+        r := resolved[i]
+        ips[i] = (#cast(u32, r.a) << 24) | (#cast(u32, r.b) << 16) | (#cast(u32, r.c) << 8) | #cast(u32, r.d)
+      }
     }
   }
   empty_ips6: []dns.Ipv6
   ips6 := empty_ips6
-  if is_v6_literal || allow_has_v6(&agent.cfg.allow) || ips.items.len == 0 {
+  if is_v6_literal || allow_has_v6(&agent.cfg.allow) || ips.len == 0 {
     ips6 = dns.lookup_ipv6(arena, host, 5 * time.Second) catch empty_ips6
   }
-  d := allow_decide_proto(&agent.cfg.allow, host, port, ips.items, ips6, want_udp)
+  d := allow_decide_proto(&agent.cfg.allow, host, port, ips, ips6, want_udp)
   if !d.ok {
-    if ips.items.len == 0 && ips6.len == 0 && agent.cfg.allow.rules.len > 0 {
+    if ips.len == 0 && ips6.len == 0 && agent.cfg.allow.rules.len > 0 {
       open_refuse(ctx, "cannot resolve target host")
     } else {
       open_refuse(ctx, d.reason)
@@ -455,16 +464,29 @@ struct LinkResult {
 }
 
 fn split_fields(arena: *mem.Arena, line: str) []str {
-  out := array.make_in<str>(arena)
+  count: usize = 0
   pos: usize = 0
   for pos < line.len {
     for pos < line.len && line[pos] == ' ' { pos += 1 }
     e := pos
     for e < line.len && line[e] != ' ' { e += 1 }
-    if e > pos { array.push(&out, line[pos..e]) }
+    if e > pos { count += 1 }
     pos = e
   }
-  return out.items
+  out := mem.push_array<str>(arena, count)
+  idx: usize = 0
+  pos = 0
+  for pos < line.len {
+    for pos < line.len && line[pos] == ' ' { pos += 1 }
+    e := pos
+    for e < line.len && line[e] != ' ' { e += 1 }
+    if e > pos {
+      out[idx] = line[pos..e]
+      idx += 1
+    }
+    pos = e
+  }
+  return out
 }
 
 // One control-link lifetime: connect, authenticate, heartbeat and serve OPENs until it drops.
@@ -548,18 +570,16 @@ fn agent_link_serve(arena: *mem.Arena, agent: *ConnectorAgent, link: *AgentLink)
       last_rx = now
       line := trim_ascii(r.line)
       if bytes.starts_with(line, "OPEN ") {
-        la := thread_arena_alloc()
-        of := split_fields(la, line)
+        open_mark := mem.arena_mark(arena)
+        of := split_fields(arena, line)
         if of.len == 4 {
           agent_spawn_open(agent, link, of[1], of[2], of[3])
         }
-        thread_arena_release(la)
+        mem.arena_rewind(arena, open_mark)
       } else if bytes.starts_with(line, "CLIENT-OK ") || bytes.starts_with(line, "CLIENT-ERR ") {
         agent_client_answer(agent, line)
       }
-    } else if !r.timed_out {
-      return LinkResult{ authed: true, error: "gateway closed the link" }
-    }
+    } else if !r.timed_out { return LinkResult{ authed: true, error: "gateway closed the link" } }
     if now >= next_ping {
       if now - last_rx > 3 * hb_ns {
         return LinkResult{ authed: true, error: "gateway missed heartbeats" }
@@ -839,12 +859,10 @@ fn agent_ct_udp_loop(ctx: *CtListenCtx) {
       break
     }
     if r.count > MaxUdpDatagram { continue }
-    idx := udp_peer_find(t, &from)
-    if idx < 0 {
-      idx = udp_peer_claim(t, &from, now)
-      if idx < 0 { continue }
-      if !udp_peer_spawn_client(t, idx, agent, spec.target) { continue }
-    }
+    if udp_peer_find_and_offer(t, &from, buf[..r.count], now) >= 0 { continue }
+    idx := udp_peer_claim(t, &from, now)
+    if idx < 0 { continue }
+    if !udp_peer_spawn_client(t, idx, agent, spec.target) { continue }
     _ = udp_peer_offer(t, idx, buf[..r.count], now)
   }
   // Stopping: end every peer's session and wait for its thread.

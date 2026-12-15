@@ -142,7 +142,7 @@ fn test_udp_peer_table_and_limits() {
   sync.lock(&t.lock)
   t.peers[#cast(usize, ia)].state = UdpPeerReady
   t.peers[#cast(usize, ic)].state = UdpPeerReady
-  t.peers[#cast(usize, ic)].last_active = now + 30 * time.Second
+  atomic.store_u64(&t.peers[#cast(usize, ic)].last_active, #cast(u64, now + 30 * time.Second), atomic.Relaxed)
   sync.unlock(&t.lock)
   testing.expect(udp_peer_expire(t, now + t.idle_ns) == 0, "not idle yet at exactly the timeout")
   testing.expect(udp_peer_expire(t, now + t.idle_ns + 1) == 1, "the quiet peer expires")

@@ -104,7 +104,9 @@ pub fn tls_stream_write_all(s: *DoorStream, data: []const u8) !io.IoErr {
 }
 
 pub fn tls_stream_close_notify(s: *DoorStream) {
-  if s.tls != nil { _ = tls13.close_notify(#cast(*tls13.Session, s.tls)) catch {} }
+  if s.tls != nil {
+    _ = tls13.close_notify(#cast(*tls13.Session, s.tls)) catch {}
+  }
 }
 
 pub fn tls_stream_free(s: *DoorStream) {

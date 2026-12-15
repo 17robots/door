@@ -4,7 +4,7 @@ use "core/bytes"
 use "core/crypto/ed25519"
 use "core/crypto/hmac"
 use "core/io"
-use "heap/container/array"
+use "core/slice"
 use "heap/encoding/base64"
 use json "heap/encoding/json"
 use "heap/mem"
@@ -12,6 +12,7 @@ use "heap/strings"
 use "std/console"
 use "std/crypto/random"
 use "std/net/http"
+use "std/sync"
 use "std/time"
 use kit "../deps/kit"
 
@@ -65,18 +66,54 @@ pub struct VerifiedAccessCert {
   error: str,
 }
 
+struct CachedCaPubkey {
+  lock: sync.Mutex,
+  b64: [128]u8,
+  b64_len: usize,
+  pub_key: [32]u8,
+  valid: bool,
+}
+
+ca_pubkey_cache: CachedCaPubkey = CachedCaPubkey{}
+
+fn decode_ca_pubkey(arena: *mem.Arena, ca_pub_b64: str, out: *[32]u8) str {
+  trimmed := trim_ascii(ca_pub_b64)
+  if trimmed.len > 0 && trimmed.len <= ca_pubkey_cache.b64.len {
+    sync.lock(&ca_pubkey_cache.lock)
+    if ca_pubkey_cache.valid && bytes.equal(ca_pubkey_cache.b64[..ca_pubkey_cache.b64_len], trimmed) {
+      out.* = ca_pubkey_cache.pub_key
+      sync.unlock(&ca_pubkey_cache.lock)
+      return ""
+    }
+    sync.unlock(&ca_pubkey_cache.lock)
+  }
+  pub_bytes := base64.decode(arena, trimmed) catch {
+    return "invalid base64 dial CA public key"
+  }
+  if pub_bytes.len != 32 || !ed25519.valid_public_key(pub_bytes) {
+    return "malformed Ed25519 dial CA public key"
+  }
+  _ = slice.copy(out.*[..], pub_bytes)
+  if trimmed.len <= ca_pubkey_cache.b64.len {
+    sync.lock(&ca_pubkey_cache.lock)
+    _ = slice.copy(ca_pubkey_cache.b64[..trimmed.len], trimmed)
+    ca_pubkey_cache.b64_len = trimmed.len
+    ca_pubkey_cache.pub_key = out.*
+    ca_pubkey_cache.valid = true
+    sync.unlock(&ca_pubkey_cache.lock)
+  }
+  return ""
+}
+
 // Verifies a `dial-access-cert-v1` Ed25519 certificate issued by `dial` (`POST /v1/pki/access-cert`)
 // against `ca_pub_b64` (base64-encoded 32-byte Ed25519 CA public key).
 pub fn verify_dial_access_cert(arena: *mem.Arena, cert_json: []const u8, ca_pub_b64: str, now_secs: i64) VerifiedAccessCert {
   if ca_pub_b64.len == 0 {
     return VerifiedAccessCert{ ok: false, error: "no dial CA public key configured" }
   }
-  pub_bytes := base64.decode(arena, trim_ascii(ca_pub_b64)) catch {
-    return VerifiedAccessCert{ ok: false, error: "invalid base64 dial CA public key" }
-  }
-  if pub_bytes.len != 32 || !ed25519.valid_public_key(pub_bytes) {
-    return VerifiedAccessCert{ ok: false, error: "malformed Ed25519 dial CA public key" }
-  }
+  pub_key: [32]u8
+  ca_err := decode_ca_pubkey(arena, ca_pub_b64, &pub_key)
+  if ca_err.len > 0 { return VerifiedAccessCert{ ok: false, error: ca_err } }
   parsed := json.parse(arena, cert_json) catch {
     return VerifiedAccessCert{ ok: false, error: "invalid access certificate JSON" }
   }
@@ -88,7 +125,7 @@ pub fn verify_dial_access_cert(arena: *mem.Arena, cert_json: []const u8, ca_pub_
   sig := base64.decode(arena, sig_b64) catch {
     return VerifiedAccessCert{ ok: false, error: "invalid signature base64" }
   }
-  if sig.len != 64 || !ed25519.verify(sig, payload, pub_bytes) {
+  if sig.len != 64 || !ed25519.verify(sig, payload, pub_key[..]) {
     return VerifiedAccessCert{ ok: false, error: "Ed25519 access certificate signature verification FAILED" }
   }
   pp := json.parse(arena, payload) catch {
@@ -104,12 +141,24 @@ pub fn verify_dial_access_cert(arena: *mem.Arena, cert_json: []const u8, ca_pub_
   }
   subj := json.get<str>(pp, "subject") catch ""
   princ := json.get<str>(pp, "principal") catch subj
-  tlist := array.make_in<str>(arena)
   tarr := json.object_get(pp, "targets")
+  tcount: usize = 0
   if json.is_array(tarr) {
     ti := tarr.first
     for ti != nil {
-      if json.is_string(ti) && ti.text.len > 0 { array.push(&tlist, ti.text) }
+      if json.is_string(ti) && ti.text.len > 0 { tcount += 1 }
+      ti = ti.next
+    }
+  }
+  targets := mem.push_array<str>(arena, tcount)
+  if tcount > 0 {
+    ti := tarr.first
+    idx: usize = 0
+    for ti != nil {
+      if json.is_string(ti) && ti.text.len > 0 {
+        targets[idx] = ti.text
+        idx += 1
+      }
       ti = ti.next
     }
   }
@@ -117,7 +166,7 @@ pub fn verify_dial_access_cert(arena: *mem.Arena, cert_json: []const u8, ca_pub_
     ok: true,
     subject: subj,
     principal: princ,
-    targets: tlist.items,
+    targets: targets,
     expires_at: exp,
   }
 }
@@ -186,15 +235,15 @@ pub fn native_http_do_tls(
   body_copy: []const u8 = ""
   if body.len > 0 {
     b := mem.push_bytes(req_arena, body.len)
-    for i in 0..body.len { b[i] = body[i] }
+    _ = slice.copy(b, body)
     body_copy = b
   }
-  hdrs := array.make_borrowing<http.Header>(req_arena)
-  for h in headers {
-    array.push(&hdrs, http.Header{
-      name: strings.clone(req_arena, h.name),
-      value: strings.clone(req_arena, h.value),
-    })
+  hdrs := mem.push_array<http.Header>(req_arena, headers.len)
+  for i in 0..headers.len {
+    hdrs[i] = http.Header{
+      name: strings.clone(req_arena, headers[i].name),
+      value: strings.clone(req_arena, headers[i].value),
+    }
   }
   t_ns := timeout_secs * time.Second
   if t_ns <= 0 { t_ns = 30 * time.Second }
@@ -206,7 +255,7 @@ pub fn native_http_do_tls(
     fail .Unsupported
   }
 
-  resp := try http.client_fetch(arena, &pool, url_copy, method_copy, hdrs.items, body_copy, 5)
+  resp := try http.client_fetch(arena, &pool, url_copy, method_copy, hdrs, body_copy, 5)
   return NativeHttpResp{ status: resp.status, raw: resp.raw, body: resp.body, ok: resp.status >= 200 && resp.status < 300 }
 }
 
@@ -214,17 +263,21 @@ pub fn door_api_request(arena: *mem.Arena, server_url: str, token: str, cert_b64
   base := trim_ascii(server_url)
   for base.len > 0 && base[base.len - 1] == '/' { base = base[..base.len - 1] }
   url := strings.format(arena, "{}{}", base, path)
-  hdrs := array.make_borrowing<http.Header>(arena)
+  hdrs: [3]http.Header
+  hdr_n: usize = 0
   if token.len > 0 {
-    array.push(&hdrs, http.Header{ name: "Authorization", value: strings.format(arena, "Bearer {}", token) })
+    hdrs[hdr_n] = http.Header{ name: "Authorization", value: strings.format(arena, "Bearer {}", token) }
+    hdr_n += 1
   }
   if cert_b64.len > 0 {
-    array.push(&hdrs, http.Header{ name: "X-Door-Cert", value: cert_b64 })
+    hdrs[hdr_n] = http.Header{ name: "X-Door-Cert", value: cert_b64 }
+    hdr_n += 1
   }
   if body.len > 0 {
-    array.push(&hdrs, http.Header{ name: "Content-Type", value: "application/json" })
+    hdrs[hdr_n] = http.Header{ name: "Content-Type", value: "application/json" }
+    hdr_n += 1
   }
-  return try native_http_do_tls(arena, method, url, hdrs.items, body, true, 30, &client_tls_opts)
+  return try native_http_do_tls(arena, method, url, hdrs[..hdr_n], body, true, 30, &client_tls_opts)
 }
 
 // Auto-fetches the Root CA Ed25519 public key from a live `dial` server (`GET /v1/pki/ca`).
