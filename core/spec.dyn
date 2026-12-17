@@ -1,9 +1,6 @@
 // DCF configuration loader for door (`door.dcf`): targets, protocols, JIT approval rules, and RBAC roles.
 
 use "core/io"
-use "core/slice"
-use "heap/container/array"
-use "heap/mem"
 use "heap/strings"
 use "std/fs"
 use "std/net/dns"
@@ -53,16 +50,15 @@ pub struct DoorLoadResult {
 // Reads typed DCF fields; the first wrong-typed or out-of-range field sets `error`
 // instead of silently falling back to a default (e.g. `require_approval = "true"`).
 struct FieldReader {
-  arena: *mem.Arena,
   scope: str,
   error: str,
 }
 
-fn fr_fail(r: *FieldReader, key: str, msg: str) {
-  if r.error.len == 0 { r.error = strings.format(r.arena, "{}: '{}' {}", r.scope, key, msg) }
+fn fr_fail(r: *FieldReader, key: str, msg: str) in region {
+  if r.error.len == 0 { r.error = strings.format("{}: '{}' {}", r.scope, key, msg) }
 }
 
-fn fr_str(r: *FieldReader, node: *const dcf.Value, key: str, fallback: str) str {
+fn fr_str(r: *FieldReader, node: *const dcf.Value, key: str, fallback: str) str in region {
   v := dcf.get(node, key)
   if dcf.is_missing(v) { return fallback }
   if dcf.kind(v) != .String {
@@ -72,7 +68,7 @@ fn fr_str(r: *FieldReader, node: *const dcf.Value, key: str, fallback: str) str 
   return v.text
 }
 
-fn fr_bool(r: *FieldReader, node: *const dcf.Value, key: str, fallback: bool) bool {
+fn fr_bool(r: *FieldReader, node: *const dcf.Value, key: str, fallback: bool) bool in region {
   v := dcf.get(node, key)
   if dcf.is_missing(v) { return fallback }
   if dcf.kind(v) != .Bool {
@@ -82,7 +78,7 @@ fn fr_bool(r: *FieldReader, node: *const dcf.Value, key: str, fallback: bool) bo
   return v.boolean
 }
 
-fn fr_int_range(r: *FieldReader, node: *const dcf.Value, key: str, fallback: i64, lo: i64, hi: i64) i64 {
+fn fr_int_range(r: *FieldReader, node: *const dcf.Value, key: str, fallback: i64, lo: i64, hi: i64) i64 in region {
   v := dcf.get(node, key)
   if dcf.is_missing(v) { return fallback }
   if dcf.kind(v) != .Integer {
@@ -90,7 +86,7 @@ fn fr_int_range(r: *FieldReader, node: *const dcf.Value, key: str, fallback: i64
     return fallback
   }
   if v.negative || v.magnitude < #cast(u64, lo) || v.magnitude > #cast(u64, hi) {
-    fr_fail(r, key, strings.format(r.arena, "must be between {} and {}", lo, hi))
+    fr_fail(r, key, strings.format("must be between {} and {}", lo, hi))
     return fallback
   }
   return #cast(i64, v.magnitude)
@@ -103,12 +99,12 @@ struct StrList {
   present: bool,
 }
 
-fn fr_str_list(r: *FieldReader, node: *const dcf.Value, key: str) StrList {
+fn fr_str_list(r: *FieldReader, node: *const dcf.Value, key: str) StrList in region {
   v := dcf.get(node, key)
   if dcf.is_missing(v) { return .{ present: false } }
   if dcf.kind(v) == .String {
     if v.text.len == 0 { return .{ present: true } }
-    out := mem.push_array<str>(r.arena, 1)
+    out := #alloc([]str, 1)
     out[0] = v.text
     return .{ items: out, present: true }
   }
@@ -126,7 +122,7 @@ fn fr_str_list(r: *FieldReader, node: *const dcf.Value, key: str) StrList {
     }
     c = c.next
   }
-  out := mem.push_array<str>(r.arena, count)
+  out := #alloc([]str, count)
   idx: usize = 0
   c = v.first
   for c != nil {
@@ -139,21 +135,20 @@ fn fr_str_list(r: *FieldReader, node: *const dcf.Value, key: str) StrList {
   return .{ items: out, present: true }
 }
 
-pub fn parse_door_config_source(arena: *mem.Arena, src: str) DoorLoadResult {
+pub fn parse_door_config_source(src: str) DoorLoadResult in region {
   problem: dcf.Problem
-  root := dcf.parse_tree(arena, src, &problem) catch {
-    return .{ ok: false, error: dcf.describe(arena, &problem) }
+  root := dcf.parse_tree(src, &problem) catch {
+    return .{ ok: false, error: dcf.describe(&problem) }
   }
   if dcf.kind(root) != .Table { return .{ ok: false, error: "door config root must be a table" } }
-  rr := FieldReader{ arena: arena, scope: "config" }
+  rr := FieldReader{ scope: "config" }
   cfg := DoorConfigSpec{
     name: fr_str(&rr, root, "name", "door-gateway"),
   }
   if rr.error.len > 0 { return .{ ok: false, error: rr.error } }
 
   // Connectors first: targets refer to them by name in `via`.
-  clist := array.make_borrowing<ConnectorSpec>(arena)
-  defer array.release(&clist)
+  clist: [..]ConnectorSpec
   cnode := dcf.get(root, "connectors")
   if !dcf.is_missing(cnode) && dcf.kind(cnode) != .Table {
     return .{ ok: false, error: "'connectors' must be a table" }
@@ -162,29 +157,27 @@ pub fn parse_door_config_source(arena: *mem.Arena, src: str) DoorLoadResult {
     it := cnode.first
     for it != nil {
       if dcf.kind(it) != .Table || it.key.len == 0 {
-        return .{ ok: false, error: strings.format(arena, "connector '{}' must be a table", it.key) }
+        return .{ ok: false, error: strings.format("connector '{}' must be a table", it.key) }
       }
       if !valid_connector_name(it.key) {
-        return .{ ok: false, error: strings.format(arena, "connector '{}': {}", it.key, ConnectorNameRule) }
+        return .{ ok: false, error: strings.format("connector '{}': {}", it.key, ConnectorNameRule) }
       }
-      r := FieldReader{ arena: arena, scope: strings.format(arena, "connector '{}'", it.key) }
+      r := FieldReader{ scope: strings.format("connector '{}'", it.key) }
       desc := fr_str(&r, it, "description", "")
       croles := fr_str_list(&r, it, "roles")
       cmax := fr_int_range(&r, it, "max_client_sessions", DefaultConnectorClientSessions, 1, MaxConnectorClientSessions)
       if r.error.len > 0 { return .{ ok: false, error: r.error } }
-      rerr := connector_roles_error(arena, croles.items)
+      rerr := connector_roles_error(croles.items)
       if rerr.len > 0 {
-        return .{ ok: false, error: strings.format(arena, "connector '{}': {}", it.key, rerr) }
+        return .{ ok: false, error: strings.format("connector '{}': {}", it.key, rerr) }
       }
-      array.push(&clist, .{ name: it.key, description: desc, roles: croles.items, max_client_sessions: cmax })
+      #push(&clist, .{ name: it.key, description: desc, roles: croles.items, max_client_sessions: cmax })
       it = it.next
     }
   }
-  cfg.connectors = mem.push_array<ConnectorSpec>(arena, clist.items.len)
-  _ = slice.copy(cfg.connectors, clist.items)
+  cfg.connectors = clist[..]
 
-  tlist := array.make_borrowing<TargetSpec>(arena)
-  defer array.release(&tlist)
+  tlist: [..]TargetSpec
   tnode := dcf.get(root, "targets")
   if !dcf.is_missing(tnode) && dcf.kind(tnode) != .Table {
     return .{ ok: false, error: "'targets' must be a table" }
@@ -193,18 +186,18 @@ pub fn parse_door_config_source(arena: *mem.Arena, src: str) DoorLoadResult {
     it := tnode.first
     for it != nil {
       if dcf.kind(it) != .Table || it.key.len == 0 {
-        return .{ ok: false, error: strings.format(arena, "target '{}' must be a table", it.key) }
+        return .{ ok: false, error: strings.format("target '{}' must be a table", it.key) }
       }
-      r := FieldReader{ arena: arena, scope: strings.format(arena, "target '{}'", it.key) }
+      r := FieldReader{ scope: strings.format("target '{}'", it.key) }
       addr := fr_str(&r, it, "address", "")
       if r.error.len == 0 && addr.len == 0 {
-        return .{ ok: false, error: strings.format(arena, "target '{}' missing 'address'", it.key) }
+        return .{ ok: false, error: strings.format("target '{}' missing 'address'", it.key) }
       }
       roles := fr_str_list(&r, it, "allowed_roles")
       allowed := roles.items
       if !roles.present {
         // Match the API: a target without allowed_roles is admin-only, never open to all.
-        dflt := mem.push_array<str>(arena, 1)
+        dflt := #alloc([]str, 1)
         dflt[0] = "admin"
         allowed = dflt
       }
@@ -212,11 +205,11 @@ pub fn parse_door_config_source(arena: *mem.Arena, src: str) DoorLoadResult {
       if r.error.len == 0 {
         for v in via.items {
           if !connector_declared(cfg.connectors, v) {
-            return .{ ok: false, error: strings.format(arena, "target '{}': via connector '{}' is not declared in 'connectors'", it.key, v) }
+            return .{ ok: false, error: strings.format("target '{}': via connector '{}' is not declared in 'connectors'", it.key, v) }
           }
         }
         if via.items.len > 0 && !valid_dial_address(addr) {
-          return .{ ok: false, error: strings.format(arena, "target '{}': address '{}' must be host:port", it.key, addr) }
+          return .{ ok: false, error: strings.format("target '{}': address '{}' must be host:port", it.key, addr) }
         }
       }
       spec := TargetSpec{
@@ -231,15 +224,13 @@ pub fn parse_door_config_source(arena: *mem.Arena, src: str) DoorLoadResult {
         via: via.items,
       }
       if r.error.len > 0 { return .{ ok: false, error: r.error } }
-      array.push(&tlist, spec)
+      #push(&tlist, spec)
       it = it.next
     }
   }
-  cfg.targets = mem.push_array<TargetSpec>(arena, tlist.items.len)
-  _ = slice.copy(cfg.targets, tlist.items)
+  cfg.targets = tlist[..]
 
-  rlist := array.make_borrowing<RoleSpec>(arena)
-  defer array.release(&rlist)
+  rlist: [..]RoleSpec
   rnode := dcf.get(root, "roles")
   if !dcf.is_missing(rnode) && dcf.kind(rnode) != .Table {
     return .{ ok: false, error: "'roles' must be a table" }
@@ -248,17 +239,16 @@ pub fn parse_door_config_source(arena: *mem.Arena, src: str) DoorLoadResult {
     it := rnode.first
     for it != nil {
       if dcf.kind(it) != .Table || it.key.len == 0 {
-        return .{ ok: false, error: strings.format(arena, "role '{}' must be a table", it.key) }
+        return .{ ok: false, error: strings.format("role '{}' must be a table", it.key) }
       }
-      r := FieldReader{ arena: arena, scope: strings.format(arena, "role '{}'", it.key) }
+      r := FieldReader{ scope: strings.format("role '{}'", it.key) }
       subs := fr_str_list(&r, it, "subjects")
       if r.error.len > 0 { return .{ ok: false, error: r.error } }
-      array.push(&rlist, .{ name: it.key, subjects: subs.items })
+      #push(&rlist, .{ name: it.key, subjects: subs.items })
       it = it.next
     }
   }
-  cfg.roles = mem.push_array<RoleSpec>(arena, rlist.items.len)
-  _ = slice.copy(cfg.roles, rlist.items)
+  cfg.roles = rlist[..]
   return .{ config: cfg, ok: true }
 }
 
@@ -275,16 +265,16 @@ pub fn valid_connector_name(name: str) bool {
 
 // Why `roles` cannot be given to a connector ("" when they can): a connector's roles only
 // reach targets that name them, so the catch-all "admin" and "*" are refused.
-pub fn connector_roles_error(arena: *mem.Arena, roles: []const str) str {
+pub fn connector_roles_error(roles: []const str) str in region {
   for r in roles {
     t := trim_ascii(r)
     if t == "admin" || t == "*" {
-      return strings.format(arena, "role '{}' cannot be given to a connector; grant a role that the target lists in allowed_roles", t)
+      return strings.format("role '{}' cannot be given to a connector; grant a role that the target lists in allowed_roles", t)
     }
     if t.len == 0 || t.len > 64 { return "role names are 1-64 characters" }
     for c in t {
       if c == ',' || c == ' ' || c < 33 || c > 126 {
-        return strings.format(arena, "role '{}' contains a space, comma or control character", t)
+        return strings.format("role '{}' contains a space, comma or control character", t)
       }
     }
   }
@@ -352,21 +342,21 @@ pub fn write_starter_config(path: str) u8 {
   return InitOk
 }
 
-pub fn load_door_config_file(arena: *mem.Arena, path: str) DoorLoadResult {
-  raw := fs.read_text_bounded(arena, path, 4 * mem.MiB) catch {
-    return .{ ok: false, error: strings.format(arena, "cannot read door config '{}'", path) }
+pub fn load_door_config_file(path: str) DoorLoadResult in region {
+  raw := fs.read_text_bounded(path, 4 * 1024 * 1024) catch {
+    return .{ ok: false, error: strings.format("cannot read door config '{}'", path) }
   }
-  return parse_door_config_source(arena, raw)
+  return parse_door_config_source(raw)
 }
 
-pub fn join_csv(arena: *mem.Arena, items: []const str) str {
-  return strings.join(arena, items, ",")
+pub fn join_csv(items: []const str) str in region {
+  return strings.join(items, ",")
 }
 
 // Roles bound to `subject` by the config's `roles { <role> { subjects = [...] } }` block,
 // as a comma-separated list ("" when none). Applied to dial-cert-authenticated subjects.
-pub fn roles_for_subject(arena: *mem.Arena, roles: []const RoleSpec, subject: str) str {
-  b := strings.Builder{ arena: arena }
+pub fn roles_for_subject(roles: []const RoleSpec, subject: str) str in region {
+  b: strings.Builder
   first := true
   for r in roles {
     for s in r.subjects {
@@ -387,7 +377,7 @@ pub struct ConfigSyncResult {
   deleted: usize,
 }
 
-fn target_spec_record(arena: *mem.Arena, t: *const TargetSpec) TargetRecord {
+fn target_spec_record(t: *const TargetSpec) TargetRecord in region {
   return .{
     name: t.name,
     protocol: t.protocol,
@@ -396,9 +386,9 @@ fn target_spec_record(arena: *mem.Arena, t: *const TargetSpec) TargetRecord {
     max_session_secs: t.max_session_secs,
     require_approval: t.require_approval,
     record_session: t.record_session,
-    allowed_roles: join_csv(arena, t.allowed_roles),
+    allowed_roles: join_csv(t.allowed_roles),
     source: "config",
-    via: join_csv(arena, t.via),
+    via: join_csv(t.via),
   }
 }
 
@@ -409,20 +399,20 @@ fn target_same(a: *const TargetRecord, b: *const TargetRecord) bool {
 // Makes the store's config-sourced targets match `specs`: upserts every declared target
 // (claiming it as source "config") and deletes config-sourced targets that are no longer
 // declared. API-created targets are never touched. Every change is audited.
-pub fn sync_config_targets(arena: *mem.Arena, store: *const DoorStore, specs: []const TargetSpec, cfg_file: str) ConfigSyncResult!io.IoErr {
+pub fn sync_config_targets(store: *const DoorStore, specs: []const TargetSpec, cfg_file: str) ConfigSyncResult!io.IoErr in region {
   res := ConfigSyncResult{}
   for i in 0..specs.len {
-    rec := target_spec_record(arena, &specs[i])
-    prev := get_target(arena, store, rec.name) catch .{}
+    rec := target_spec_record(&specs[i])
+    prev := get_target(store, rec.name) catch .{}
     if prev.name.len > 0 && target_same(&prev, &rec) {
       res.unchanged += 1
       continue
     }
     try upsert_config_target(store, &rec)
-    try record_door_audit(arena, store, "config", "target_upsert", rec.name, "ok", strings.format(arena, "source=config file={} address={} roles={}", cfg_file, rec.address, rec.allowed_roles))
+    try record_door_audit(store, "config", "target_upsert", rec.name, "ok", strings.format("source=config file={} address={} roles={}", cfg_file, rec.address, rec.allowed_roles))
     res.upserted += 1
   }
-  existing := try list_targets(arena, store)
+  existing := try list_targets(store)
   for t in existing {
     if t.source != "config" { continue }
     declared := false
@@ -434,7 +424,7 @@ pub fn sync_config_targets(arena: *mem.Arena, store: *const DoorStore, specs: []
     }
     if declared { continue }
     _ = try delete_target(store, t.name)
-    try record_door_audit(arena, store, "config", "target_delete", t.name, "ok", strings.format(arena, "removed from config file={}", cfg_file))
+    try record_door_audit(store, "config", "target_delete", t.name, "ok", strings.format("removed from config file={}", cfg_file))
     res.deleted += 1
   }
   return res
@@ -443,27 +433,24 @@ pub fn sync_config_targets(arena: *mem.Arena, store: *const DoorStore, specs: []
 // Makes the store's config-sourced connectors match `specs` (like sync_config_targets).
 // Tokens of declared connectors are kept; an undeclared config connector is deleted.
 // Returns the names of deleted connectors so a running gateway can drop their links.
-pub fn sync_config_connectors(arena: *mem.Arena, store: *const DoorStore, specs: []const ConnectorSpec, cfg_file: str) []str!io.IoErr {
-  removed := array.make_borrowing<str>(arena)
-  defer array.release(&removed)
+pub fn sync_config_connectors(store: *const DoorStore, specs: []const ConnectorSpec, cfg_file: str) []str!io.IoErr in region {
+  removed: [..]str
   for c in specs {
-    prev := get_connector(arena, store, c.name) catch .{}
-    roles := join_csv(arena, c.roles)
+    prev := get_connector(store, c.name) catch .{}
+    roles := join_csv(c.roles)
     max := if c.max_client_sessions > 0 { c.max_client_sessions } else { DefaultConnectorClientSessions }
     if prev.name.len > 0 && prev.source == "config" && prev.description == c.description && prev.roles == roles && prev.max_client_sessions == max { continue }
     try upsert_config_connector(store, c.name, c.description, roles, max)
-    try record_door_audit(arena, store, "config", "connector_upsert", c.name, "ok", strings.format(arena, "source=config file={} roles={} max_client_sessions={}", cfg_file, roles, max))
+    try record_door_audit(store, "config", "connector_upsert", c.name, "ok", strings.format("source=config file={} roles={} max_client_sessions={}", cfg_file, roles, max))
   }
-  existing := try list_connectors(arena, store)
+  existing := try list_connectors(store)
   for e in existing {
     if e.source != "config" || connector_declared(specs, e.name) { continue }
     _ = try delete_connector(store, e.name)
-    try record_door_audit(arena, store, "config", "connector_delete", e.name, "ok", strings.format(arena, "removed from config file={}", cfg_file))
-    array.push(&removed, e.name)
+    try record_door_audit(store, "config", "connector_delete", e.name, "ok", strings.format("removed from config file={}", cfg_file))
+    #push(&removed, e.name)
   }
-  out := mem.push_array<str>(arena, removed.items.len)
-  _ = slice.copy(out, removed.items)
-  return out
+  return removed[..]
 }
 
 // True when any of the user's roles is admin/"*", or appears in the target's allow-list.

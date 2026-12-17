@@ -5,7 +5,6 @@
 // OpenSSL client and is refused here with a clear message.
 
 use "core/io"
-use "heap/mem"
 use "heap/strings"
 use "std/fs"
 use "std/net"
@@ -19,7 +18,7 @@ pub fn tls_server_supported() bool {
   return false
 }
 
-pub fn tls_server_ctx_load(_arena: *mem.Arena, _cert: str, _key: str) rawptr!io.IoErr {
+pub fn tls_server_ctx_load(_cert: str, _key: str) rawptr!io.IoErr {
   fail .Unsupported
 }
 
@@ -27,53 +26,72 @@ pub fn tls_server_ctx_release(ctx: *rawptr) {
   ctx.* = nil
 }
 
-pub fn tls_server_ctx_pin(_arena: *mem.Arena, _ctx: rawptr) str {
+pub fn tls_server_ctx_pin(_ctx: rawptr) str in region {
   return ""
 }
 
-pub fn tls_stream_accept(_arena: *mem.Arena, _s: *DoorStream, _ctx: rawptr, _timeout_ns: i64) str {
+pub fn tls_stream_accept(_s: *DoorStream, _ctx: rawptr, _timeout_ns: i64) str in region {
   return "TLS server termination requires a Linux build of door"
 }
 
-fn client_anchors(arena: *mem.Arena, opts: *const ClientTlsOpts) []const []const u8 {
+fn client_anchors(opts: *const ClientTlsOpts) []const []const u8 in region {
   if opts.ca_file.len > 0 {
-    raw := fs.read_all(arena, opts.ca_file, 4 * mem.MiB) catch []
+    raw := fs.read_all(opts.ca_file, 4 * 1024 * 1024) catch []
     if raw.len == 0 { return [] }
-    return tls13.load_pem_roots(arena, raw) catch []
+    return tls13.load_pem_roots(raw) catch []
   }
-  return tls13.load_system_roots(arena) catch []
+  return tls13.load_system_roots() catch []
 }
 
-pub fn tls_stream_connect(arena: *mem.Arena, s: *DoorStream, opts: *const ClientTlsOpts, host: str, timeout_ns: i64) str {
+pub fn tls_stream_connect(s: *DoorStream, opts: *const ClientTlsOpts, host: str, timeout_ns: i64) str in region out {
   if opts.has_pin {
     return "certificate pins (--pin / DOOR_PIN) need a Linux build of door; use --ca on macOS"
   }
-  ta := mem.arena_alloc(0)
-  anchors := client_anchors(ta, opts)
-  if anchors.len == 0 {
-    mem.arena_release(ta)
-    if opts.ca_file.len > 0 { return strings.format(arena, "cannot load CA file '{}'", opts.ca_file) }
+  #clear(&s.tls_alloc.mem)
+  fd := s.conn.descriptor
+  no_anchors := false
+  hs_err: io.IoErr = .InvalidInput
+  hs_failed := false
+  in s.tls_alloc.mem {
+    anchors := client_anchors(opts)
+    if anchors.len == 0 {
+      no_anchors = true
+    } else {
+      if timeout_ns > 0 {
+        _ = socket.receive_timeout(fd, timeout_ns) catch {}
+        _ = socket.send_timeout(fd, timeout_ns) catch {}
+      }
+      sess := tls13.client_handshake(net.connection_reader(&s.conn), net.connection_writer(&s.conn), .{
+        hostname: host,
+        anchors: anchors,
+        now_unix: time.realtime_now().seconds,
+        insecure_skip_verify: false,
+      }) catch err {
+        hs_failed = true
+        hs_err = err
+        break nil
+      }
+      if !hs_failed {
+        s.tls = #cast(rawptr, sess)
+      }
+    }
+  }
+  if no_anchors {
+    #clear(&s.tls_alloc.mem)
+    if opts.ca_file.len > 0 {
+      in out {
+        return strings.format("cannot load CA file '{}'", opts.ca_file)
+      }
+    }
     return "no system root certificates found; pass --ca"
   }
-  fd := s.conn.descriptor
-  if timeout_ns > 0 {
-    _ = socket.receive_timeout(fd, timeout_ns) catch {}
-    _ = socket.send_timeout(fd, timeout_ns) catch {}
-  }
-  sess := tls13.client_handshake(ta, net.connection_reader(&s.conn), net.connection_writer(&s.conn), .{
-    hostname: host,
-    anchors: anchors,
-    now_unix: time.realtime_now().seconds,
-    insecure_skip_verify: false,
-  }) catch err {
-    mem.arena_release(ta)
-    if err == .PermissionDenied { return "server certificate not trusted" }
+  if hs_failed {
+    #clear(&s.tls_alloc.mem)
+    if hs_err == .PermissionDenied { return "server certificate not trusted" }
     return "TLS handshake failed (is the server speaking TLS?)"
   }
   _ = socket.receive_timeout(fd, 0) catch {}
   _ = socket.send_timeout(fd, 0) catch {}
-  s.tls = #cast(rawptr, sess)
-  s.tls_arena = ta
   return ""
 }
 
@@ -107,10 +125,7 @@ pub fn tls_stream_close_notify(s: *DoorStream) {
 
 pub fn tls_stream_free(s: *DoorStream) {
   s.tls = nil
-  if s.tls_arena != nil {
-    mem.arena_release(s.tls_arena)
-    s.tls_arena = nil
-  }
+  #clear(&s.tls_alloc.mem)
 }
 
 pub struct ApiTls {
@@ -118,7 +133,7 @@ pub struct ApiTls {
   transport: evented.Transport,
 }
 
-pub fn api_tls_attach(_arena: *mem.Arena, _cfg: *evented.Config, _holder: *ApiTls, _cert: str, _key: str) !io.IoErr {
+pub fn api_tls_attach(_cfg: *evented.Config, _holder: *ApiTls, _cert: str, _key: str) !io.IoErr {
   fail .Unsupported
 }
 
@@ -127,15 +142,13 @@ pub fn api_tls_release(holder: *ApiTls) {
 }
 
 // CLI API calls use the HTTP client's built-in TLS 1.3 with --ca as the only trust anchors.
-pub fn client_pool_apply_tls(pool: *http.ClientPool, opts: *const ClientTlsOpts) str {
+pub fn client_pool_apply_tls(pool: *http.ClientPool, opts: *const ClientTlsOpts) str in region {
   if opts.has_pin {
     return "certificate pins (--pin / DOOR_PIN) need a Linux build of door; use --ca on macOS"
   }
   if opts.ca_file.len > 0 {
-    pa := mem.arena_alloc(0)
-    anchors := client_anchors(pa, opts)
+    anchors := client_anchors(opts)
     if anchors.len == 0 { return "cannot load CA file" }
-    // Lives for the rest of the process (the CLI makes a handful of calls and exits).
     pool.tls_anchors = anchors
   }
   return ""

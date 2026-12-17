@@ -3,7 +3,6 @@
 
 use "core/parse"
 use json "heap/encoding/json"
-use "heap/mem"
 use "heap/strings"
 use "std/console"
 use "std/net"
@@ -23,15 +22,15 @@ fn extract_host_from_url(url: str) str {
   return strings.cut(s, ":").before
 }
 
-fn cmd_connect(arena: *mem.Arena, args: []const str) i32 {
+fn cmd_connect(args: []const str) i32 in region {
   if args.len < 1 {
     console.eprintln("usage: door connect <target> [--once] [--via-dial] [--dial-addr URL] [--cert-ttl 300] [--listen-port 19222] [--reason TEXT] [--cert FILE] [--wait 300|--no-wait] [--request ID]")
     return 2
   }
   target := args[0]
-  srv := resolve_server(arena, args)
-  tok := resolve_token(arena, args)
-  cert := resolve_cert_b64(arena, args)
+  srv := resolve_server(args)
+  tok := resolve_token(args)
+  cert := resolve_cert_b64(args)
   reason := find_flag(args, "--reason", "cli connect")
   lport := port_flag(args, "--listen-port", "19222")
   if lport == 0 {
@@ -46,14 +45,14 @@ fn cmd_connect(arena: *mem.Arena, args: []const str) i32 {
   }
 
   explicit_dial := find_flag(args, "--dial-addr", "")
-  via_dial := has_flag(args, "--via-dial") || explicit_dial.len > 0 || env_or(arena, "DOOR_VIA_DIAL", "") == "1"
+  via_dial := has_flag(args, "--via-dial") || explicit_dial.len > 0 || env_or("DOOR_VIA_DIAL", "") == "1"
   if via_dial && cert.len == 0 {
     dial_addr := explicit_dial
-    if dial_addr.len == 0 { dial_addr = env_or(arena, "DIAL_ADDR", "http://127.0.0.1:8200") }
-    dial_tok := find_flag(args, "--dial-token", env_or(arena, "DIAL_TOKEN", ""))
-    subj := find_flag(args, "--subject", env_or(arena, "USER", "operator"))
+    if dial_addr.len == 0 { dial_addr = env_or("DIAL_ADDR", "http://127.0.0.1:8200") }
+    dial_tok := find_flag(args, "--dial-token", env_or("DIAL_TOKEN", ""))
+    subj := find_flag(args, "--subject", env_or("USER", "operator"))
     ttl := parse.value<i64>(find_flag(args, "--cert-ttl", "300")) catch 300
-    minted := core.mint_dial_access_cert(arena, dial_addr, dial_tok, subj, target, ttl)
+    minted := core.mint_dial_access_cert(dial_addr, dial_tok, subj, target, ttl)
     if !minted.ok {
       console.eprintln("error: {}", minted.error)
       return 1
@@ -77,7 +76,7 @@ fn cmd_connect(arena: *mem.Arena, args: []const str) i32 {
   protocol: str = "tcp"
   rid := find_flag(args, "--request", "")
   if rid.len == 0 {
-    a := authorize_session(arena, srv, tok, cert, target, reason)
+    a := authorize_session(srv, tok, cert, target, reason)
     if a.kind == AuthUnreachable {
       console.eprintln("error: cannot reach door gateway at {}", srv)
       return 1
@@ -101,7 +100,7 @@ fn cmd_connect(arena: *mem.Arena, args: []const str) i32 {
     }
   }
   if rid.len > 0 {
-    g := await_jit_grant(arena, srv, tok, cert, rid, wait_secs)
+    g := await_jit_grant(srv, tok, cert, rid, wait_secs)
     if !g.ok {
       console.eprintln("error: {}", g.error)
       return 1
@@ -118,7 +117,7 @@ fn cmd_connect(arena: *mem.Arena, args: []const str) i32 {
   }
   host := extract_host_from_url(srv)
   if host.len == 0 { host = "127.0.0.1" }
-  taddr := strings.format(arena, "{}:{}", host, tport)
+  taddr := strings.format("{}:{}", host, tport)
   // The tunnel port speaks TLS exactly when the API does (one --tls-cert covers both).
   tunnel_tls: *const core.ClientTlsOpts = if strings.starts_with(strings.trim(srv), "https://") { core.get_client_tls_options() } else { nil }
 
@@ -128,17 +127,17 @@ fn cmd_connect(arena: *mem.Arena, args: []const str) i32 {
     return 2
   }
   if want_udp || !core.protocol_allows_tcp(protocol) {
-    return serve_connect_udp(arena, srv, tok, cert, target, reason, lport, host, sid, grant, tport, tunnel_tls, once, udp_idle)
+    return serve_connect_udp(srv, tok, cert, target, reason, lport, host, sid, grant, tport, tunnel_tls, once, udp_idle)
   }
 
   if once {
-    core.run_local_tunnel_once(arena, lport, taddr, sid, grant, tunnel_tls) catch {
+    core.run_local_tunnel_once(lport, taddr, sid, grant, tunnel_tls) catch {
       console.eprintln("door tunnel ended with error")
       return 1
     }
     return 0
   }
-  return serve_connect(arena, srv, tok, cert, target, reason, lport, host, sid, grant, tport, tunnel_tls)
+  return serve_connect(srv, tok, cert, target, reason, lport, host, sid, grant, tport, tunnel_tls)
 }
 
 // A grant authorized up front is used for the first connection only while it is this fresh;
@@ -150,7 +149,6 @@ const UpfrontGrantMaxAgeSecs: i64 = 60
 // gateway's kill switch and deadline. Runs until Ctrl-C, or until the gateway stops
 // authorizing this caller for the target.
 fn serve_connect(
-  arena: *mem.Arena,
   srv: str,
   tok: str,
   cert: str,
@@ -162,14 +160,16 @@ fn serve_connect(
   first_grant: str,
   first_tport: i64,
   tunnel_tls: *const core.ClientTlsOpts,
-) i32 {
+) i32 in region {
   listener := core.local_tunnel_listen(lport) catch {
     console.eprintln("error: cannot listen on 127.0.0.1:{}", lport)
     return 1
   }
   defer net.listener_close(&listener)
   console.println("door tunnel ready on 127.0.0.1:{} (session={}) — each connection gets its own session; Ctrl-C to stop", lport, first_sid)
-  lt := core.LocalTunnels{}
+  lt := #alloc(core.LocalTunnels)
+  core.local_tunnels_init(lt)
+  defer core.local_tunnels_close(lt)
   spare_sid := first_sid
   spare_grant := first_grant
   spare_tport := first_tport
@@ -179,47 +179,45 @@ fn serve_connect(
       console.eprintln("error: accepting on 127.0.0.1:{} failed", lport)
       return 1
     }
-    // Per-connection scratch: a long-running listener must not grow its arena forever.
-    scratch := mem.arena_alloc(0)
-    sid := spare_sid
-    grant := spare_grant
-    tport := spare_tport
-    if sid.len > 0 && core.now_unix_secs() - spare_at > UpfrontGrantMaxAgeSecs {
-      // Too old to start a full-length tunnel: authorize a fresh session instead. The
-      // unused grant is discarded here and its session expires unused at its deadline.
-      sid = ""
-    }
-    spare_sid = ""
-    spare_grant = ""
-    if sid.len == 0 {
-      a := authorize_session(scratch, srv, tok, cert, target, reason)
-      if a.kind == AuthUnreachable {
-        console.eprintln("door: cannot reach door gateway at {}; dropped this connection", srv)
-        net.connection_close(&conn)
-        mem.arena_release(scratch)
-        continue
+    // Per-connection scratch: a long-running listener must not grow its region forever.
+    region scratch {
+      sid := spare_sid
+      grant := spare_grant
+      tport := spare_tport
+      if sid.len > 0 && core.now_unix_secs() - spare_at > UpfrontGrantMaxAgeSecs {
+        // Too old to start a full-length tunnel: authorize a fresh session instead. The
+        // unused grant is discarded here and its session expires unused at its deadline.
+        sid = ""
       }
-      if a.kind != AuthOk {
-        net.connection_close(&conn)
-        if a.kind == AuthPending {
-          console.eprintln("door: '{}' now requires approval; run door connect again to request it", target)
-        } else {
-          console.eprintln("door: authorization failed (HTTP {}): {}", a.status, a.body)
+      spare_sid = ""
+      spare_grant = ""
+      if sid.len == 0 {
+        a := authorize_session(srv, tok, cert, target, reason)
+        if a.kind == AuthUnreachable {
+          console.eprintln("door: cannot reach door gateway at {}; dropped this connection", srv)
+          net.connection_close(&conn)
+          continue
         }
-        mem.arena_release(scratch)
-        return 1
+        if a.kind != AuthOk {
+          net.connection_close(&conn)
+          if a.kind == AuthPending {
+            console.eprintln("door: '{}' now requires approval; run door connect again to request it", target)
+          } else {
+            console.eprintln("door: authorization failed (HTTP {}): {}", a.status, a.body)
+          }
+          return 1
+        }
+        sid = a.session_id
+        grant = a.grant_token
+        tport = a.tunnel_port
       }
-      sid = a.session_id
-      grant = a.grant_token
-      tport = a.tunnel_port
+      taddr := strings.format("{}:{}", host, tport)
+      if core.local_tunnel_spawn(lt, conn, taddr, sid, grant, tunnel_tls) {
+        console.println("door: connection -> session {} ({} open)", sid, core.local_tunnels_active(lt))
+      } else {
+        console.eprintln("door: dropped a connection: {} tunnels already open", core.MaxLocalTunnels)
+      }
     }
-    taddr := strings.format(scratch, "{}:{}", host, tport)
-    if core.local_tunnel_spawn(&lt, conn, taddr, sid, grant, tunnel_tls) {
-      console.println("door: connection -> session {} ({} open)", sid, core.local_tunnels_active(&lt))
-    } else {
-      console.eprintln("door: dropped a connection: {} tunnels already open", core.MaxLocalTunnels)
-    }
-    mem.arena_release(scratch)
   }
 }
 
@@ -228,7 +226,6 @@ fn serve_connect(
 // closed after `idle_secs` without traffic. --once (and an approval-gated session) serves the
 // first peer only and exits when its session ends.
 fn serve_connect_udp(
-  arena: *mem.Arena,
   srv: str,
   tok: str,
   cert: str,
@@ -242,14 +239,15 @@ fn serve_connect_udp(
   tunnel_tls: *const core.ClientTlsOpts,
   once: bool,
   idle_secs: i64,
-) i32 {
+) i32 in region {
   fd := core.udp_local_bind(lport) catch {
     console.eprintln("error: cannot listen on udp 127.0.0.1:{}", lport)
     return 1
   }
   defer socket.close(fd)
-  t := mem.push<core.UdpPeerTable>(arena)
+  t := #alloc(core.UdpPeerTable)
   core.udp_peer_table_init(t, fd, core.MaxUdpPeers, idle_secs)
+  defer core.udp_peer_table_close(t)
   if once {
     console.println("door tunnel ready on 127.0.0.1:{}/udp (session={}) — serving the first peer; idle timeout {}s", lport, first_sid, idle_secs)
   } else {
@@ -260,7 +258,7 @@ fn serve_connect_udp(
   spare_tport := first_tport
   spare_at := core.now_unix_secs()
   served := false
-  buf := mem.push_bytes(arena, core.MaxUdpDatagram + 1)
+  buf := #alloc([]u8, core.MaxUdpDatagram + 1)
   for {
     if once && served && core.udp_peers_live(t) == 0 { return 0 }
     from := socket.Address{}
@@ -273,63 +271,59 @@ fn serve_connect_udp(
       return 1
     }
     if r.count > core.MaxUdpDatagram {
-      scratch := mem.arena_alloc(0)
-      console.eprintln("door: dropped an oversized datagram from {} (more than {} bytes)", core.udp_addr_text(scratch, &from), core.MaxUdpDatagram)
-      mem.arena_release(scratch)
+      region scratch {
+        console.eprintln("door: dropped an oversized datagram from {} (more than {} bytes)", core.udp_addr_text(&from), core.MaxUdpDatagram)
+      }
       continue
     }
-    // Fast path for existing peers: single lock acquisition, zero arena allocation.
+    // Fast path for existing peers: single lock acquisition, zero region allocation.
     if core.udp_peer_find_and_offer(t, &from, buf[..r.count], now) >= 0 { continue }
     // Slow path for a new peer: authorize a session and spawn its tunnel.
     if once && served { continue }
-    scratch := mem.arena_alloc(0)
-    idx := core.udp_peer_claim(t, &from, now)
-    if idx < 0 {
-      console.eprintln("door: dropped a datagram from {}: {} peers already open", core.udp_addr_text(scratch, &from), core.MaxUdpPeers)
-      mem.arena_release(scratch)
-      continue
-    }
-    sid := spare_sid
-    grant := spare_grant
-    tport := spare_tport
-    if sid.len > 0 && core.now_unix_secs() - spare_at > UpfrontGrantMaxAgeSecs {
-      // Too old to start a full-length session: authorize a fresh one instead.
-      sid = ""
-    }
-    spare_sid = ""
-    spare_grant = ""
-    if sid.len == 0 {
-      a := authorize_session(scratch, srv, tok, cert, target, reason)
-      if a.kind == AuthUnreachable {
-        console.eprintln("door: cannot reach door gateway at {}; dropped a datagram from {}", srv, core.udp_addr_text(scratch, &from))
-        core.udp_peer_abandon(t, idx)
-        mem.arena_release(scratch)
+    region scratch {
+      idx := core.udp_peer_claim(t, &from, now)
+      if idx < 0 {
+        console.eprintln("door: dropped a datagram from {}: {} peers already open", core.udp_addr_text(&from), core.MaxUdpPeers)
         continue
       }
-      if a.kind != AuthOk {
-        core.udp_peer_abandon(t, idx)
-        if a.kind == AuthPending {
-          console.eprintln("door: '{}' now requires approval; run door connect again to request it", target)
-        } else {
-          console.eprintln("door: authorization failed (HTTP {}): {}", a.status, a.body)
-        }
-        mem.arena_release(scratch)
-        return 1
+      sid := spare_sid
+      grant := spare_grant
+      tport := spare_tport
+      if sid.len > 0 && core.now_unix_secs() - spare_at > UpfrontGrantMaxAgeSecs {
+        // Too old to start a full-length session: authorize a fresh one instead.
+        sid = ""
       }
-      sid = a.session_id
-      grant = a.grant_token
-      tport = a.tunnel_port
+      spare_sid = ""
+      spare_grant = ""
+      if sid.len == 0 {
+        a := authorize_session(srv, tok, cert, target, reason)
+        if a.kind == AuthUnreachable {
+          console.eprintln("door: cannot reach door gateway at {}; dropped a datagram from {}", srv, core.udp_addr_text(&from))
+          core.udp_peer_abandon(t, idx)
+          continue
+        }
+        if a.kind != AuthOk {
+          core.udp_peer_abandon(t, idx)
+          if a.kind == AuthPending {
+            console.eprintln("door: '{}' now requires approval; run door connect again to request it", target)
+          } else {
+            console.eprintln("door: authorization failed (HTTP {}): {}", a.status, a.body)
+          }
+          return 1
+        }
+        sid = a.session_id
+        grant = a.grant_token
+        tport = a.tunnel_port
+      }
+      taddr := strings.format("{}:{}", host, tport)
+      if !core.udp_peer_spawn(t, idx, taddr, sid, grant, tunnel_tls) {
+        console.eprintln("door: dropped a datagram from {}: cannot start its tunnel", core.udp_addr_text(&from))
+        continue
+      }
+      served = true
+      console.println("door: udp peer {} -> session {} ({} open)", core.udp_addr_text(&from), sid, core.udp_peers_live(t))
+      _ = core.udp_peer_offer(t, idx, buf[..r.count], now)
     }
-    taddr := strings.format(scratch, "{}:{}", host, tport)
-    if !core.udp_peer_spawn(t, idx, taddr, sid, grant, tunnel_tls) {
-      console.eprintln("door: dropped a datagram from {}: cannot start its tunnel", core.udp_addr_text(scratch, &from))
-      mem.arena_release(scratch)
-      continue
-    }
-    served = true
-    console.println("door: udp peer {} -> session {} ({} open)", core.udp_addr_text(scratch, &from), sid, core.udp_peers_live(t))
-    _ = core.udp_peer_offer(t, idx, buf[..r.count], now)
-    mem.arena_release(scratch)
   }
   return 0
 }
@@ -351,20 +345,20 @@ struct SessionAuth {
 }
 
 // POST /v1/sessions/authorize for one new session.
-fn authorize_session(arena: *mem.Arena, srv: str, tok: str, cert: str, target: str, reason: str) SessionAuth {
-  body := strings.format(arena, "{{\"target\":{},\"reason\":{}}}", json.write_string(arena, target), json.write_string(arena, reason))
-  resp := core.door_api_request(arena, srv, tok, cert, "POST", "/v1/sessions/authorize", body) catch {
+fn authorize_session(srv: str, tok: str, cert: str, target: str, reason: str) SessionAuth in region {
+  body := strings.format("{{\"target\":{},\"reason\":{}}}", json.write_string(target), json.write_string(reason))
+  resp := core.door_api_request(srv, tok, cert, "POST", "/v1/sessions/authorize", body) catch {
     return .{ kind: AuthUnreachable }
   }
   body_str := #cast(str, resp.body)
   if resp.status == 202 {
-    jp := json.parse_borrowed_bytes(arena, resp.body) catch {
+    jp := json.parse_borrowed_bytes(resp.body) catch {
       return .{ kind: AuthFailed, status: resp.status, body: body_str }
     }
     return .{ kind: AuthPending, status: resp.status, body: body_str, request_id: json.get<str>(jp, "request_id") catch "" }
   }
   if !resp.ok { return .{ kind: AuthFailed, status: resp.status, body: body_str } }
-  parsed := json.parse_borrowed_bytes(arena, resp.body) catch {
+  parsed := json.parse_borrowed_bytes(resp.body) catch {
     return .{ kind: AuthFailed, status: resp.status, body: "invalid gateway response" }
   }
   return .{
@@ -389,25 +383,25 @@ struct JitGrant {
 
 // Polls GET /v1/requests/<id> until the request is approved (and picks up the single-use
 // grant, which the gateway hands out exactly once to the requester), denied, or `wait_secs` pass.
-fn await_jit_grant(arena: *mem.Arena, srv: str, tok: str, cert: str, rid: str, wait_secs: i64) JitGrant {
-  path := strings.format(arena, "/v1/requests/{}", rid)
+fn await_jit_grant(srv: str, tok: str, cert: str, rid: str, wait_secs: i64) JitGrant in region {
+  path := strings.format("/v1/requests/{}", rid)
   waited: i64 = 0
   announced := false
   for {
-    resp := core.door_api_request(arena, srv, tok, cert, "GET", path, "") catch {
-      return .{ error: strings.format(arena, "cannot reach door gateway at {}", srv) }
+    resp := core.door_api_request(srv, tok, cert, "GET", path, "") catch {
+      return .{ error: strings.format("cannot reach door gateway at {}", srv) }
     }
     if !resp.ok {
-      return .{ error: strings.format(arena, "request {} lookup failed (HTTP {}): {}", rid, resp.status, resp.body) }
+      return .{ error: strings.format("request {} lookup failed (HTTP {}): {}", rid, resp.status, resp.body) }
     }
-    p := json.parse_borrowed_bytes(arena, resp.body) catch {
+    p := json.parse_borrowed_bytes(resp.body) catch {
       return .{ error: "invalid gateway response" }
     }
     status := json.get<str>(p, "status") catch ""
     if status == "approved" {
       grant := json.get<str>(p, "grant_token") catch ""
       if grant.len == 0 {
-        return .{ error: strings.format(arena, "request {} was approved but its grant was already picked up or has expired", rid) }
+        return .{ error: strings.format("request {} was approved but its grant was already picked up or has expired", rid) }
       }
       console.println("door: request {} approved", rid)
       return .{
@@ -418,11 +412,9 @@ fn await_jit_grant(arena: *mem.Arena, srv: str, tok: str, cert: str, rid: str, w
         protocol: json.get<str>(p, "protocol") catch "tcp",
       }
     }
-    if status != "pending" {
-      return .{ error: strings.format(arena, "request {} is {}", rid, status) }
-    }
+    if status != "pending" { return .{ error: strings.format("request {} is {}", rid, status) } }
     if waited >= wait_secs {
-      return .{ error: strings.format(arena, "request {} is still pending; re-run with --request {} once approved", rid, rid) }
+      return .{ error: strings.format("request {} is still pending; re-run with --request {} once approved", rid, rid) }
     }
     if !announced {
       console.println("door: waiting up to {}s for approval of {} ...", wait_secs, rid)

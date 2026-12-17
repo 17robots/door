@@ -8,324 +8,315 @@ use "std/net/http"
 use "std/sync"
 
 fn d_targets_list(res: *http.Response, req: *const http.Request, st: *DoorServerState) !io.IoErr {
-  ra := request_arena(res)
-  defer request_arena_release(ra)
-  arena := ra.arena
-  sub := door_authenticate(arena, req, st)
-  if !sub.ok {
-    try send_json(res, 401, json_err(arena, "unauthorized"))
-    return
+  region {
+    sub := door_authenticate(req, st)
+    if !sub.ok {
+      try send_json(res, 401, json_err("unauthorized"))
+      return
+    }
+    sync.lock(&st.lock)
+    tgts := list_targets(st.store) catch []
+    sync.unlock(&st.lock)
+    b := strings.make_builder(tgts.len * 192 + 32)
+    strings.push(&b, "{\"targets\":[")
+    for i in 0..tgts.len {
+      if i > 0 { strings.push(&b, ",") }
+      t := &tgts[i]
+      ra_s := if t.require_approval { "true" } else { "false" }
+      rs := if t.record_session { "true" } else { "false" }
+      strings.push_format(
+        &b,
+        "{{\"name\":{},\"protocol\":{},\"address\":{},\"description\":{},\"max_session_secs\":{},\"require_approval\":{},\"record_session\":{},\"allowed_roles\":{},\"source\":{},\"via\":{}}}",
+        json.write_string(t.name),
+        json.write_string(t.protocol),
+        json.write_string(t.address),
+        json.write_string(t.description),
+        t.max_session_secs,
+        ra_s,
+        rs,
+        json.write_string(t.allowed_roles),
+        json.write_string(t.source),
+        json.write_string(t.via),
+      )
+    }
+    strings.push(&b, "]}")
+    try send_json(res, 200, strings.text(&b))
   }
-  sync.lock(&st.lock)
-  tgts := list_targets(arena, st.store) catch []
-  sync.unlock(&st.lock)
-  b := strings.make_builder(arena, tgts.len * 192 + 32)
-  strings.push(&b, "{\"targets\":[")
-  for i in 0..tgts.len {
-    if i > 0 { strings.push(&b, ",") }
-    t := &tgts[i]
-    ra_s := if t.require_approval { "true" } else { "false" }
-    rs := if t.record_session { "true" } else { "false" }
-    strings.push_format(
-      &b,
-      "{{\"name\":{},\"protocol\":{},\"address\":{},\"description\":{},\"max_session_secs\":{},\"require_approval\":{},\"record_session\":{},\"allowed_roles\":{},\"source\":{},\"via\":{}}}",
-      json.write_string(arena, t.name),
-      json.write_string(arena, t.protocol),
-      json.write_string(arena, t.address),
-      json.write_string(arena, t.description),
-      t.max_session_secs,
-      ra_s,
-      rs,
-      json.write_string(arena, t.allowed_roles),
-      json.write_string(arena, t.source),
-      json.write_string(arena, t.via),
-    )
-  }
-  strings.push(&b, "]}")
-  try send_json(res, 200, strings.text(&b))
 }
 
 fn d_targets_upsert(res: *http.Response, req: *const http.Request, st: *DoorServerState) !io.IoErr {
-  ra := request_arena(res)
-  defer request_arena_release(ra)
-  arena := ra.arena
-  sub := door_authenticate(arena, req, st)
-  if !sub.ok || !subject_is_admin(&sub) {
-    try send_json(res, 403, json_err(arena, "admin role required"))
-    return
-  }
-  parsed := try parse_object_body(arena, res, req)
-  if parsed == nil { return }
-  c := BodyCheck{ arena: arena }
-  rec := TargetRecord{
-    name: bc_str(&c, parsed, "name", ""),
-    protocol: bc_str(&c, parsed, "protocol", "tcp"),
-    address: bc_str(&c, parsed, "address", ""),
-    description: bc_str(&c, parsed, "description", ""),
-    max_session_secs: bc_i64(&c, parsed, "max_session_secs", 3600),
-    require_approval: bc_bool(&c, parsed, "require_approval", false),
-    record_session: bc_bool(&c, parsed, "record_session", true),
-    allowed_roles: bc_roles(&c, parsed, "allowed_roles", "admin"),
-    via: bc_roles(&c, parsed, "via", ""),
-  }
-  if c.error.len > 0 {
-    try send_json(res, 400, json_err(arena, c.error))
-    return
-  }
-  if rec.name.len == 0 || rec.address.len == 0 {
-    try send_json(res, 400, json_err(arena, "missing target name or address"))
-    return
-  }
-  if rec.via.len > 0 && !valid_dial_address(rec.address) {
-    try send_json(res, 400, json_err(arena, "a target with 'via' needs an address of the form host:port"))
-    return
-  }
-  if rec.via.len > 0 {
-    sync.lock(&st.lock)
-    missing: str = ""
-    for v in split_via(arena, rec.via) {
-      cr := get_connector(arena, st.store, v) catch .{}
-      if cr.name.len == 0 {
-        missing = v
-        break
-      }
-    }
-    sync.unlock(&st.lock)
-    if missing.len > 0 {
-      try send_json(res, 400, json_err(arena, strings.format(arena, "via connector '{}' does not exist (create it with `door connector create {}`)", missing, missing)))
+  region {
+    sub := door_authenticate(req, st)
+    if !sub.ok || !subject_is_admin(&sub) {
+      try send_json(res, 403, json_err("admin role required"))
       return
     }
+    parsed := try parse_object_body(res, req)
+    if parsed == nil { return }
+    c := BodyCheck{}
+    rec := TargetRecord{
+      name: bc_str(&c, parsed, "name", ""),
+      protocol: bc_str(&c, parsed, "protocol", "tcp"),
+      address: bc_str(&c, parsed, "address", ""),
+      description: bc_str(&c, parsed, "description", ""),
+      max_session_secs: bc_i64(&c, parsed, "max_session_secs", 3600),
+      require_approval: bc_bool(&c, parsed, "require_approval", false),
+      record_session: bc_bool(&c, parsed, "record_session", true),
+      allowed_roles: bc_roles(&c, parsed, "allowed_roles", "admin"),
+      via: bc_roles(&c, parsed, "via", ""),
+    }
+    if c.error.len > 0 {
+      try send_json(res, 400, json_err(c.error))
+      return
+    }
+    if rec.name.len == 0 || rec.address.len == 0 {
+      try send_json(res, 400, json_err("missing target name or address"))
+      return
+    }
+    if rec.via.len > 0 && !valid_dial_address(rec.address) {
+      try send_json(res, 400, json_err("a target with 'via' needs an address of the form host:port"))
+      return
+    }
+    if rec.via.len > 0 {
+      sync.lock(&st.lock)
+      missing: str = ""
+      for v in split_via(rec.via) {
+        cr := get_connector(st.store, v) catch .{}
+        if cr.name.len == 0 {
+          missing = v
+          break
+        }
+      }
+      sync.unlock(&st.lock)
+      if missing.len > 0 {
+        try send_json(res, 400, json_err(strings.format("via connector '{}' does not exist (create it with `door connector create {}`)", missing, missing)))
+        return
+      }
+    }
+    if rec.max_session_secs < 1 || rec.max_session_secs > MaxSessionSecs {
+      try send_json(res, 400, json_err(strings.format("max_session_secs must be between 1 and {}", MaxSessionSecs)))
+      return
+    }
+    sync.lock(&st.lock)
+    ok := true
+    upsert_target(st.store, &rec) catch { ok = false }
+    if ok {
+      _ = record_door_audit(st.store, sub.subject, "target_upsert", rec.name, "ok", rec.address) catch {}
+    }
+    sync.unlock(&st.lock)
+    if !ok {
+      try send_json(res, 500, json_err("failed to store target"))
+      return
+    }
+    // A connector client session the target no longer allows is cut.
+    _ = tunnel_recheck_connector_sessions(st.tunnel)
+    try send_json(res, 200, "{\"ok\":true}")
   }
-  if rec.max_session_secs < 1 || rec.max_session_secs > MaxSessionSecs {
-    try send_json(res, 400, json_err(arena, strings.format(arena, "max_session_secs must be between 1 and {}", MaxSessionSecs)))
-    return
-  }
-  sync.lock(&st.lock)
-  ok := true
-  upsert_target(st.store, &rec) catch { ok = false }
-  if ok {
-    _ = record_door_audit(arena, st.store, sub.subject, "target_upsert", rec.name, "ok", rec.address) catch {}
-  }
-  sync.unlock(&st.lock)
-  if !ok {
-    try send_json(res, 500, json_err(arena, "failed to store target"))
-    return
-  }
-  // A connector client session the target no longer allows is cut.
-  _ = tunnel_recheck_connector_sessions(st.tunnel, arena)
-  try send_json(res, 200, "{\"ok\":true}")
 }
 
 fn d_targets_delete(res: *http.Response, req: *const http.Request, st: *DoorServerState) !io.IoErr {
-  ra := request_arena(res)
-  defer request_arena_release(ra)
-  arena := ra.arena
-  sub := door_authenticate(arena, req, st)
-  if !sub.ok || !subject_is_admin(&sub) {
-    try send_json(res, 403, json_err(arena, "admin role required"))
-    return
+  region {
+    sub := door_authenticate(req, st)
+    if !sub.ok || !subject_is_admin(&sub) {
+      try send_json(res, 403, json_err("admin role required"))
+      return
+    }
+    parsed := try parse_object_body(res, req)
+    if parsed == nil { return }
+    c := BodyCheck{}
+    name := bc_str(&c, parsed, "name", "")
+    if c.error.len > 0 || name.len == 0 {
+      msg: str = "missing target name"
+      if c.error.len > 0 { msg = c.error }
+      try send_json(res, 400, json_err(msg))
+      return
+    }
+    sync.lock(&st.lock)
+    existed := delete_target(st.store, name) catch false
+    if existed {
+      _ = record_door_audit(st.store, sub.subject, "target_delete", name, "ok", "deleted") catch {}
+    }
+    sync.unlock(&st.lock)
+    if !existed {
+      try send_json(res, 404, json_err(strings.format("target '{}' not found", name)))
+      return
+    }
+    _ = tunnel_recheck_connector_sessions(st.tunnel)
+    try send_json(res, 200, "{\"ok\":true}")
   }
-  parsed := try parse_object_body(arena, res, req)
-  if parsed == nil { return }
-  c := BodyCheck{ arena: arena }
-  name := bc_str(&c, parsed, "name", "")
-  if c.error.len > 0 || name.len == 0 {
-    msg: str = "missing target name"
-    if c.error.len > 0 { msg = c.error }
-    try send_json(res, 400, json_err(arena, msg))
-    return
-  }
-  sync.lock(&st.lock)
-  existed := delete_target(st.store, name) catch false
-  if existed {
-    _ = record_door_audit(arena, st.store, sub.subject, "target_delete", name, "ok", "deleted") catch {}
-  }
-  sync.unlock(&st.lock)
-  if !existed {
-    try send_json(res, 404, json_err(arena, strings.format(arena, "target '{}' not found", name)))
-    return
-  }
-  _ = tunnel_recheck_connector_sessions(st.tunnel, arena)
-  try send_json(res, 200, "{\"ok\":true}")
 }
 
 fn d_tokens_list(res: *http.Response, req: *const http.Request, st: *DoorServerState) !io.IoErr {
-  ra := request_arena(res)
-  defer request_arena_release(ra)
-  arena := ra.arena
-  sub := door_authenticate(arena, req, st)
-  if !sub.ok || !subject_is_admin(&sub) {
-    try send_json(res, 403, json_err(arena, "admin role required"))
-    return
+  region {
+    sub := door_authenticate(req, st)
+    if !sub.ok || !subject_is_admin(&sub) {
+      try send_json(res, 403, json_err("admin role required"))
+      return
+    }
+    sync.lock(&st.lock)
+    toks := list_door_tokens(st.store) catch []
+    sync.unlock(&st.lock)
+    b := strings.make_builder(toks.len * 128 + 32)
+    strings.push(&b, "{\"tokens\":[")
+    for i in 0..toks.len {
+      if i > 0 { strings.push(&b, ",") }
+      t := &toks[i]
+      rv := if t.revoked { "true" } else { "false" }
+      strings.push_format(&b, "{{\"id\":{},\"subject\":{},\"roles\":{},\"expires_at\":{},\"revoked\":{}}}", json.write_string(t.id), json.write_string(t.subject), json.write_string(t.roles), t.expires_at, rv)
+    }
+    strings.push(&b, "]}")
+    try send_json(res, 200, strings.text(&b))
   }
-  sync.lock(&st.lock)
-  toks := list_door_tokens(arena, st.store) catch []
-  sync.unlock(&st.lock)
-  b := strings.make_builder(arena, toks.len * 128 + 32)
-  strings.push(&b, "{\"tokens\":[")
-  for i in 0..toks.len {
-    if i > 0 { strings.push(&b, ",") }
-    t := &toks[i]
-    rv := if t.revoked { "true" } else { "false" }
-    strings.push_format(&b, "{{\"id\":{},\"subject\":{},\"roles\":{},\"expires_at\":{},\"revoked\":{}}}", json.write_string(arena, t.id), json.write_string(arena, t.subject), json.write_string(arena, t.roles), t.expires_at, rv)
-  }
-  strings.push(&b, "]}")
-  try send_json(res, 200, strings.text(&b))
 }
 
 fn d_token_create(res: *http.Response, req: *const http.Request, st: *DoorServerState) !io.IoErr {
-  ra := request_arena(res)
-  defer request_arena_release(ra)
-  arena := ra.arena
-  sub := door_authenticate(arena, req, st)
-  if !sub.ok || !subject_is_admin(&sub) {
-    try send_json(res, 403, json_err(arena, "admin role required"))
-    return
-  }
-  parsed := try parse_object_body(arena, res, req)
-  if parsed == nil { return }
-  c := BodyCheck{ arena: arena }
-  subject := bc_str(&c, parsed, "subject", "user")
-  roles := bc_str(&c, parsed, "roles", "viewer")
-  ttl := bc_i64(&c, parsed, "ttl_secs", 86400)
-  no_expiry := bc_bool(&c, parsed, "no_expiry", false)
-  if c.error.len > 0 {
-    try send_json(res, 400, json_err(arena, c.error))
-    return
-  }
-  if subject.len == 0 {
-    try send_json(res, 400, json_err(arena, "subject must not be empty"))
-    return
-  }
-  if strings.starts_with(subject, DialIdentityPrefix) {
-    try send_json(res, 400, json_err(arena, strings.format(arena, "subject must not start with '{}' (reserved for dial-certificate callers)", DialIdentityPrefix)))
-    return
-  }
-  if strings.starts_with(subject, ConnectorIdentityPrefix) {
-    try send_json(res, 400, json_err(arena, strings.format(arena, "subject must not start with '{}' (reserved for connector client tunnels)", ConnectorIdentityPrefix)))
-    return
-  }
-  if no_expiry {
-    if bc_present(parsed, "ttl_secs") && ttl != 0 {
-      try send_json(res, 400, json_err(arena, "ttl_secs cannot be combined with no_expiry"))
+  region {
+    sub := door_authenticate(req, st)
+    if !sub.ok || !subject_is_admin(&sub) {
+      try send_json(res, 403, json_err("admin role required"))
       return
     }
-    ttl = 0
-  } else if ttl <= 0 || ttl > MaxTokenTtlSecs {
-    try send_json(res, 400, json_err(arena, strings.format(arena, "ttl_secs must be between 1 and {} (send \"no_expiry\":true for a token that never expires)", MaxTokenTtlSecs)))
-    return
+    parsed := try parse_object_body(res, req)
+    if parsed == nil { return }
+    c := BodyCheck{}
+    subject := bc_str(&c, parsed, "subject", "user")
+    roles := bc_str(&c, parsed, "roles", "viewer")
+    ttl := bc_i64(&c, parsed, "ttl_secs", 86400)
+    no_expiry := bc_bool(&c, parsed, "no_expiry", false)
+    if c.error.len > 0 {
+      try send_json(res, 400, json_err(c.error))
+      return
+    }
+    if subject.len == 0 {
+      try send_json(res, 400, json_err("subject must not be empty"))
+      return
+    }
+    if strings.starts_with(subject, DialIdentityPrefix) {
+      try send_json(res, 400, json_err(strings.format("subject must not start with '{}' (reserved for dial-certificate callers)", DialIdentityPrefix)))
+      return
+    }
+    if strings.starts_with(subject, ConnectorIdentityPrefix) {
+      try send_json(res, 400, json_err(strings.format("subject must not start with '{}' (reserved for connector client tunnels)", ConnectorIdentityPrefix)))
+      return
+    }
+    if no_expiry {
+      if bc_present(parsed, "ttl_secs") && ttl != 0 {
+        try send_json(res, 400, json_err("ttl_secs cannot be combined with no_expiry"))
+        return
+      }
+      ttl = 0
+    } else if ttl <= 0 || ttl > MaxTokenTtlSecs {
+      try send_json(res, 400, json_err(strings.format("ttl_secs must be between 1 and {} (send \"no_expiry\":true for a token that never expires)", MaxTokenTtlSecs)))
+      return
+    }
+    tid := strings.format("dtok_{}", random_hex(6))
+    sync.lock(&st.lock)
+    raw := mint_door_token(&st.store.signing_key, tid, subject)
+    ok := true
+    upsert_door_token(st.store, tid, subject, roles, raw, ttl) catch { ok = false }
+    if ok {
+      _ = record_door_audit(st.store, sub.subject, "token_create", subject, "ok", strings.format("id={} roles={} ttl={}", tid, roles, ttl)) catch {}
+    }
+    sync.unlock(&st.lock)
+    if !ok {
+      try send_json(res, 500, json_err("failed to store token"))
+      return
+    }
+    exp: i64 = if ttl > 0 { now_unix_secs() + ttl } else { 0 }
+    try send_json(res, 200, strings.format("{{\"id\":{},\"subject\":{},\"roles\":{},\"expires_at\":{},\"token\":{}}}", json.write_string(tid), json.write_string(subject), json.write_string(roles), exp, json.write_string(raw)))
   }
-  tid := strings.format(arena, "dtok_{}", random_hex(arena, 6))
-  sync.lock(&st.lock)
-  raw := mint_door_token(arena, &st.store.signing_key, tid, subject)
-  ok := true
-  upsert_door_token(arena, st.store, tid, subject, roles, raw, ttl) catch { ok = false }
-  if ok {
-    _ = record_door_audit(arena, st.store, sub.subject, "token_create", subject, "ok", strings.format(arena, "id={} roles={} ttl={}", tid, roles, ttl)) catch {}
-  }
-  sync.unlock(&st.lock)
-  if !ok {
-    try send_json(res, 500, json_err(arena, "failed to store token"))
-    return
-  }
-  exp: i64 = if ttl > 0 { now_unix_secs() + ttl } else { 0 }
-  try send_json(res, 200, strings.format(arena, "{{\"id\":{},\"subject\":{},\"roles\":{},\"expires_at\":{},\"token\":{}}}", json.write_string(arena, tid), json.write_string(arena, subject), json.write_string(arena, roles), exp, json.write_string(arena, raw)))
 }
 
 fn d_token_revoke(res: *http.Response, req: *const http.Request, st: *DoorServerState) !io.IoErr {
-  ra := request_arena(res)
-  defer request_arena_release(ra)
-  arena := ra.arena
-  sub := door_authenticate(arena, req, st)
-  if !sub.ok || !subject_is_admin(&sub) {
-    try send_json(res, 403, json_err(arena, "admin role required"))
-    return
+  region {
+    sub := door_authenticate(req, st)
+    if !sub.ok || !subject_is_admin(&sub) {
+      try send_json(res, 403, json_err("admin role required"))
+      return
+    }
+    tid := http.param(req, "id") catch ""
+    sync.lock(&st.lock)
+    found := revoke_door_token(st.store, tid) catch false
+    if found {
+      _ = record_door_audit(st.store, sub.subject, "token_revoke", tid, "ok", "revoked") catch {}
+    }
+    sync.unlock(&st.lock)
+    if !found {
+      try send_json(res, 404, json_err("token not found"))
+      return
+    }
+    try send_json(res, 200, strings.format("{{\"revoked\":true,\"id\":{}}}", json.write_string(tid)))
   }
-  tid := http.param(req, "id") catch ""
-  sync.lock(&st.lock)
-  found := revoke_door_token(st.store, tid) catch false
-  if found {
-    _ = record_door_audit(arena, st.store, sub.subject, "token_revoke", tid, "ok", "revoked") catch {}
-  }
-  sync.unlock(&st.lock)
-  if !found {
-    try send_json(res, 404, json_err(arena, "token not found"))
-    return
-  }
-  try send_json(res, 200, strings.format(arena, "{{\"revoked\":true,\"id\":{}}}", json.write_string(arena, tid)))
 }
 
 fn d_audit_list(res: *http.Response, req: *const http.Request, st: *DoorServerState) !io.IoErr {
-  ra := request_arena(res)
-  defer request_arena_release(ra)
-  arena := ra.arena
-  sub := door_authenticate(arena, req, st)
-  if !sub.ok {
-    try send_json(res, 401, json_err(arena, "unauthorized"))
-    return
+  region {
+    sub := door_authenticate(req, st)
+    if !sub.ok {
+      try send_json(res, 401, json_err("unauthorized"))
+      return
+    }
+    sync.lock(&st.lock)
+    recs := list_door_audit_scoped(st.store, 100, sub.subject, subject_is_admin(&sub)) catch []
+    sync.unlock(&st.lock)
+    b := strings.make_builder(recs.len * 224 + 32)
+    strings.push(&b, "{\"audit\":[")
+    for i in 0..recs.len {
+      if i > 0 { strings.push(&b, ",") }
+      a := &recs[i]
+      strings.push_format(&b, "{{\"id\":{},\"subject\":{},\"action\":{},\"target\":{},\"outcome\":{},\"detail\":{},\"created_at\":{},\"entry_hash\":{},\"hash_version\":{}}}", a.id, json.write_string(a.subject), json.write_string(a.action), json.write_string(a.target), json.write_string(a.outcome), json.write_string(a.detail), a.created_at, json.write_string(a.entry_hash), a.hash_version)
+    }
+    strings.push(&b, "]}")
+    try send_json(res, 200, strings.text(&b))
   }
-  sync.lock(&st.lock)
-  recs := list_door_audit_scoped(arena, st.store, 100, sub.subject, subject_is_admin(&sub)) catch []
-  sync.unlock(&st.lock)
-  b := strings.make_builder(arena, recs.len * 224 + 32)
-  strings.push(&b, "{\"audit\":[")
-  for i in 0..recs.len {
-    if i > 0 { strings.push(&b, ",") }
-    a := &recs[i]
-    strings.push_format(&b, "{{\"id\":{},\"subject\":{},\"action\":{},\"target\":{},\"outcome\":{},\"detail\":{},\"created_at\":{},\"entry_hash\":{},\"hash_version\":{}}}", a.id, json.write_string(arena, a.subject), json.write_string(arena, a.action), json.write_string(arena, a.target), json.write_string(arena, a.outcome), json.write_string(arena, a.detail), a.created_at, json.write_string(arena, a.entry_hash), a.hash_version)
-  }
-  strings.push(&b, "]}")
-  try send_json(res, 200, strings.text(&b))
 }
 
 fn d_audit_verify(res: *http.Response, req: *const http.Request, st: *DoorServerState) !io.IoErr {
-  ra := request_arena(res)
-  defer request_arena_release(ra)
-  arena := ra.arena
-  sub := door_authenticate(arena, req, st)
-  if !sub.ok {
-    try send_json(res, 401, json_err(arena, "unauthorized"))
-    return
+  region {
+    sub := door_authenticate(req, st)
+    if !sub.ok {
+      try send_json(res, 401, json_err("unauthorized"))
+      return
+    }
+    sync.lock(&st.lock)
+    vr := verify_door_audit_chain(st.store)
+    sync.unlock(&st.lock)
+    if !vr.ok {
+      try send_json(res, 409, strings.format("{{\"ok\":false,\"checked\":{},\"count\":{},\"broken_id\":{},\"last_id\":{},\"head_hash\":{},\"checkpoint\":{},\"error\":{}}}", vr.checked, vr.checked, vr.broken_id, vr.last_id, json.write_string(vr.head_hash), json.write_string(vr.checkpoint), json.write_string(vr.error)))
+      return
+    }
+    try send_json(res, 200, strings.format("{{\"ok\":true,\"checked\":{},\"count\":{},\"last_id\":{},\"head_hash\":{},\"checkpoint\":{}}}", vr.checked, vr.checked, vr.last_id, json.write_string(vr.head_hash), json.write_string(vr.checkpoint)))
   }
-  sync.lock(&st.lock)
-  vr := verify_door_audit_chain(arena, st.store)
-  sync.unlock(&st.lock)
-  if !vr.ok {
-    try send_json(res, 409, strings.format(arena, "{{\"ok\":false,\"checked\":{},\"count\":{},\"broken_id\":{},\"last_id\":{},\"head_hash\":{},\"checkpoint\":{},\"error\":{}}}", vr.checked, vr.checked, vr.broken_id, vr.last_id, json.write_string(arena, vr.head_hash), json.write_string(arena, vr.checkpoint), json.write_string(arena, vr.error)))
-    return
-  }
-  try send_json(res, 200, strings.format(arena, "{{\"ok\":true,\"checked\":{},\"count\":{},\"last_id\":{},\"head_hash\":{},\"checkpoint\":{}}}", vr.checked, vr.checked, vr.last_id, json.write_string(arena, vr.head_hash), json.write_string(arena, vr.checkpoint)))
 }
 
 // Admin-only: accept the current audit log as trusted after investigating a checkpoint
 // mismatch. Body: {"confirm_head_hash": "<head_hash from /v1/audit/verify>"}.
 fn d_audit_reanchor(res: *http.Response, req: *const http.Request, st: *DoorServerState) !io.IoErr {
-  ra := request_arena(res)
-  defer request_arena_release(ra)
-  arena := ra.arena
-  sub := door_authenticate(arena, req, st)
-  if !sub.ok || !subject_is_admin(&sub) {
-    try send_json(res, 403, json_err(arena, "admin role required"))
-    return
+  region {
+    sub := door_authenticate(req, st)
+    if !sub.ok || !subject_is_admin(&sub) {
+      try send_json(res, 403, json_err("admin role required"))
+      return
+    }
+    parsed := try parse_object_body(res, req)
+    if parsed == nil { return }
+    c := BodyCheck{}
+    confirm := bc_str(&c, parsed, "confirm_head_hash", "")
+    if c.error.len > 0 {
+      try send_json(res, 400, json_err(c.error))
+      return
+    }
+    if confirm.len == 0 {
+      try send_json(res, 400, json_err("missing confirm_head_hash (the head_hash reported by /v1/audit/verify)"))
+      return
+    }
+    sync.lock(&st.lock)
+    r := reanchor_door_audit(st.store, confirm, sub.subject)
+    sync.unlock(&st.lock)
+    if !r.ok {
+      try send_json(res, 409, json_err(r.error))
+      return
+    }
+    try send_json(res, 200, strings.format("{{\"reanchored\":true,\"previous\":{},\"last_id\":{},\"count\":{},\"head_hash\":{}}}", json.write_string(r.previous), r.last_id, r.count, json.write_string(r.head_hash)))
   }
-  parsed := try parse_object_body(arena, res, req)
-  if parsed == nil { return }
-  c := BodyCheck{ arena: arena }
-  confirm := bc_str(&c, parsed, "confirm_head_hash", "")
-  if c.error.len > 0 {
-    try send_json(res, 400, json_err(arena, c.error))
-    return
-  }
-  if confirm.len == 0 {
-    try send_json(res, 400, json_err(arena, "missing confirm_head_hash (the head_hash reported by /v1/audit/verify)"))
-    return
-  }
-  sync.lock(&st.lock)
-  r := reanchor_door_audit(arena, st.store, confirm, sub.subject)
-  sync.unlock(&st.lock)
-  if !r.ok {
-    try send_json(res, 409, json_err(arena, r.error))
-    return
-  }
-  try send_json(res, 200, strings.format(arena, "{{\"reanchored\":true,\"previous\":{},\"last_id\":{},\"count\":{},\"head_hash\":{}}}", json.write_string(arena, r.previous), r.last_id, r.count, json.write_string(arena, r.head_hash)))
 }

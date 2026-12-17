@@ -12,7 +12,6 @@
 
 use "core/io"
 use "core/slice"
-use "heap/mem"
 use "heap/strings"
 use "std/net"
 use "std/net/socket"
@@ -20,12 +19,12 @@ use "std/sync"
 use "std/time"
 use kit "../deps/kit"
 
-pub struct DoorStream {
+pub nocopy struct DoorStream {
   conn: net.Connection,
   // TLS session (platform handle), nil for plain TCP.
   tls: rawptr,
-  // Memory the platform TLS session lives in (darwin), nil otherwise.
-  tls_arena: *mem.Arena,
+  // Memory the platform TLS session lives in (darwin).
+  tls_alloc: SlotMem,
   io_lock: sync.Mutex,
   // Whole writes are serialized so lines written by several threads never interleave.
   write_lock: sync.Mutex,
@@ -54,7 +53,7 @@ pub struct ClientTlsOpts {
 pub fn stream_init_plain(s: *DoorStream, conn: net.Connection) {
   s.conn = conn
   s.tls = nil
-  s.tls_arena = nil
+  #clear(&s.tls_alloc.mem)
   s.io_lock = sync.mutex()
   s.write_lock = sync.mutex()
   s.rx_pos = 0
@@ -209,8 +208,8 @@ pub fn parse_tls_pin(opts: *ClientTlsOpts, text: str) bool {
   return true
 }
 
-pub fn format_tls_pin(arena: *mem.Arena, raw: []const u8) str {
-  return strings.format(arena, "sha256:{}", hex_encode(arena, raw))
+pub fn format_tls_pin(raw: []const u8) str in region {
+  return strings.format("sha256:{}", hex_encode(raw))
 }
 
 // Constant-time comparison of two equal-length byte strings.
@@ -270,21 +269,14 @@ pub fn line_buf_read(s: *DoorStream, lb: *LineBuf, timeout_ns: i64) LineRead {
   return .{}
 }
 
-// Arenas handed between threads (connection handlers, connector sessions) are created and
-// released under one process-wide lock. Freed blocks are reused by whichever thread asks
-// next; the lock gives that reuse a happens-before edge the race checker can see, also
-// when the gateway and connectors share a process (tests).
-thread_arena_lock: sync.Mutex = .{}
-
-pub fn thread_arena_alloc() *mem.Arena {
-  sync.lock(&thread_arena_lock)
-  a := mem.arena_alloc(0)
-  sync.unlock(&thread_arena_lock)
-  return a
+// Wrapper around a region for worker slot structs so concurrent field reads on the slot
+// do not trigger unsynchronized auto-pins (see std/fiber/pool.dyn).
+pub nocopy struct SlotMem {
+  mem: region,
 }
 
-pub fn thread_arena_release(a: *mem.Arena) {
-  sync.lock(&thread_arena_lock)
-  mem.arena_release(a)
-  sync.unlock(&thread_arena_lock)
+// Releases a struct-owned region handle (callable from defer blocks).
+pub fn release_region(m: *region) {
+  released := #take(m)
+  _ = released
 }

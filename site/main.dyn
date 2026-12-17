@@ -12,7 +12,7 @@ const HeroDoorSample: str = "// Declarative Zero-Trust targets & JIT break-glass
 
 const HeroCertSample: str = "// Short-lived Ed25519 access cert minted by Dial — zero static SSH keys!\n// $ door server --dial-addr http://10.20.0.10:8200 --config door.dcf\n// $ door connect trackr-db --listen-port 15432 --cert alice.cert.json\n\n{\n  type = \"dial-access-cert-v1\"\n  subject = \"alice\"\n  targets = [\"trackr-db\"]\n  ttl_secs = 300\n}\n"
 
-fn render_home(o: *kitsite.Out, site: *const kitsite.Site) {
+fn render_home(o: *kitsite.Out, site: *const kitsite.Site) in region {
   kitsite.head(o, "", "Door — Zero-Trust Identity-Aware Access Gateway", Tagline)
   kitsite.raw(o, "<body class=\"home\">\n")
   kitsite.top_bar(o, site.cfg, "", "", false)

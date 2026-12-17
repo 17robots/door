@@ -1,6 +1,5 @@
 // Unit tests for the Browser Web App Launcher & HTTP Reverse Proxy (`/app/:target[/*]`).
 
-use "heap/mem"
 use "std/testing"
 
 fn test_app_proxy_path_parsing() {
@@ -20,108 +19,105 @@ fn test_app_proxy_path_parsing() {
 }
 
 fn test_app_proxy_upstream_addr_and_cookie_strip() {
-  arena := mem.arena_alloc(0)
-  defer mem.arena_release(arena)
+  region {
+    testing.expect(normalize_http_upstream_addr("127.0.0.1:8080") == "127.0.0.1:8080", "host:port kept")
+    testing.expect(normalize_http_upstream_addr("http://10.0.0.5:3000/ignored") == "10.0.0.5:3000", "http:// prefix and path stripped")
+    testing.expect(normalize_http_upstream_addr("https://10.0.0.5:443").len == 0, "https:// refused")
+    testing.expect(normalize_http_upstream_addr("no-port").len == 0, "missing port refused")
 
-  testing.expect(normalize_http_upstream_addr("127.0.0.1:8080") == "127.0.0.1:8080", "host:port kept")
-  testing.expect(normalize_http_upstream_addr("http://10.0.0.5:3000/ignored") == "10.0.0.5:3000", "http:// prefix and path stripped")
-  testing.expect(normalize_http_upstream_addr("https://10.0.0.5:443").len == 0, "https:// refused")
-  testing.expect(normalize_http_upstream_addr("no-port").len == 0, "missing port refused")
+    c1 := strip_cookie_from_header("door_app_session=das_secret", "door_app_session")
+    testing.expect(c1.len == 0, "only door_app_session stripped completely")
 
-  c1 := strip_cookie_from_header(arena, "door_app_session=das_secret", "door_app_session")
-  testing.expect(c1.len == 0, "only door_app_session stripped completely")
+    c2 := strip_cookie_from_header("a=1; door_app_session=das_secret; b=2", "door_app_session")
+    testing.expect(c2 == "a=1; b=2", "door_app_session stripped while preserving upstream cookies")
 
-  c2 := strip_cookie_from_header(arena, "a=1; door_app_session=das_secret; b=2", "door_app_session")
-  testing.expect(c2 == "a=1; b=2", "door_app_session stripped while preserving upstream cookies")
-
-  c3 := strip_cookie_from_header(arena, "session=xyz; theme=dark", "door_app_session")
-  testing.expect(c3 == "session=xyz; theme=dark", "unrelated cookies untouched")
+    c3 := strip_cookie_from_header("session=xyz; theme=dark", "door_app_session")
+    testing.expect(c3 == "session=xyz; theme=dark", "unrelated cookies untouched")
+  }
 }
 
 fn test_app_proxy_location_rewrite() {
-  arena := mem.arena_alloc(0)
-  defer mem.arena_release(arena)
+  region {
+    r1 := rewrite_proxy_location("/login?next=/home", "myapp", "127.0.0.1:8080")
+    testing.expect(r1 == "/app/myapp/login?next=/home", "root-relative redirect rewritten under /app/<target>")
 
-  r1 := rewrite_proxy_location(arena, "/login?next=/home", "myapp", "127.0.0.1:8080")
-  testing.expect(r1 == "/app/myapp/login?next=/home", "root-relative redirect rewritten under /app/<target>")
+    r2 := rewrite_proxy_location("/app/myapp/already", "myapp", "127.0.0.1:8080")
+    testing.expect(r2 == "/app/myapp/already", "already-prefixed redirect not double-prefixed")
 
-  r2 := rewrite_proxy_location(arena, "/app/myapp/already", "myapp", "127.0.0.1:8080")
-  testing.expect(r2 == "/app/myapp/already", "already-prefixed redirect not double-prefixed")
+    r3 := rewrite_proxy_location("//evil.example/phish", "myapp", "127.0.0.1:8080")
+    testing.expect(r3 == "//evil.example/phish", "protocol-relative redirect not rewritten")
 
-  r3 := rewrite_proxy_location(arena, "//evil.example/phish", "myapp", "127.0.0.1:8080")
-  testing.expect(r3 == "//evil.example/phish", "protocol-relative redirect not rewritten")
+    r4 := rewrite_proxy_location("http://127.0.0.1:8080/dashboard", "myapp", "127.0.0.1:8080")
+    testing.expect(r4 == "/app/myapp/dashboard", "same-upstream absolute redirect rewritten")
 
-  r4 := rewrite_proxy_location(arena, "http://127.0.0.1:8080/dashboard", "myapp", "127.0.0.1:8080")
-  testing.expect(r4 == "/app/myapp/dashboard", "same-upstream absolute redirect rewritten")
-
-  r5 := rewrite_proxy_location(arena, "https://external.example/auth", "myapp", "127.0.0.1:8080")
-  testing.expect(r5 == "https://external.example/auth", "external redirect untouched")
+    r5 := rewrite_proxy_location("https://external.example/auth", "myapp", "127.0.0.1:8080")
+    testing.expect(r5 == "https://external.example/auth", "external redirect untouched")
+  }
 }
 
 fn test_ui_sessions_and_jit_approval_store() {
-  arena := mem.arena_alloc(0)
-  defer mem.arena_release(arena)
+  region {
+    store := open_door_store(":memory:") catch {
+      testing.expect(false, "open :memory: store")
+      return
+    }
+    defer close_door_store(&store)
 
-  store := open_door_store(arena, ":memory:") catch {
-    testing.expect(false, "open :memory: store")
-    return
+    upsert_door_token(&store, "tok_bob", "bob", "dev", "raw_bob_tok", 3600) catch {
+      testing.expect(false, "upsert token")
+      return
+    }
+    exp := create_ui_session(&store, "das_test_cookie", "tok_bob", "bob", "dev", false, "", 3600) catch 0
+    testing.expect(exp > now_unix_secs(), "ui session created with future expiry")
+
+    got := lookup_ui_session(&store, "das_test_cookie") catch .{}
+    testing.expect(got.subject == "bob" && got.token_id == "tok_bob", "ui session lookup matches")
+
+    // Revoking the backing token immediately deletes its ui_sessions.
+    revoked := revoke_door_token(&store, "tok_bob") catch false
+    testing.expect(revoked, "token revoked")
+    after_rev := lookup_ui_session(&store, "das_test_cookie") catch .{}
+    testing.expect(after_rev.session_hash.len == 0, "ui session cleared on token revocation")
+
+    // JIT approval check for browser app proxy.
+    tgt := TargetRecord{
+      name: "prod-web",
+      protocol: "http",
+      address: "127.0.0.1:8080",
+      max_session_secs: 3600,
+      require_approval: true,
+      record_session: true,
+      allowed_roles: "dev",
+    }
+    upsert_target(&store, &tgt) catch {}
+    now := now_unix_secs()
+
+    has_before := has_active_jit_approval(&store, "alice", "prod-web", false, "tok_alice", now) catch false
+    testing.expect(!has_before, "no JIT approval before request")
+
+    ar := AccessRequestRecord{
+      id: "req_web1",
+      subject: "alice",
+      target_name: "prod-web",
+      reason: "debug",
+      status: "pending",
+      created_at: now,
+      requester_roles: "dev",
+      requester_token_id: "tok_alice",
+      via_cert: false,
+    }
+    create_access_request(&store, &ar) catch {}
+    testing.expect(!(has_active_jit_approval(&store, "alice", "prod-web", false, "tok_alice", now) catch false), "pending request does not grant access")
+
+    _ = transition_access_request(&store, "req_web1", "pending", "approved", "root") catch false
+    g := issue_session_in_store(&store, "alice", &tgt, "debug", false)
+    set_access_request_session(&store, "req_web1", g.session_id) catch {}
+
+    testing.expect(has_active_jit_approval(&store, "alice", "prod-web", false, "tok_alice", now) catch false, "approved JIT session grants browser access to matching token")
+    testing.expect(!(has_active_jit_approval(&store, "alice", "prod-web", false, "tok_other", now) catch false), "different token cannot borrow another token's JIT approval")
+
+    // Terminating the session cuts access immediately.
+    update_session_state(&store, g.session_id, "terminated", 0, 0, "", now) catch {}
+    testing.expect(!(has_active_jit_approval(&store, "alice", "prod-web", false, "tok_alice", now) catch false), "terminated JIT session revokes browser access")
   }
-  defer close_door_store(&store)
-
-  upsert_door_token(arena, &store, "tok_bob", "bob", "dev", "raw_bob_tok", 3600) catch {
-    testing.expect(false, "upsert token")
-    return
-  }
-  exp := create_ui_session(arena, &store, "das_test_cookie", "tok_bob", "bob", "dev", false, "", 3600) catch 0
-  testing.expect(exp > now_unix_secs(), "ui session created with future expiry")
-
-  got := lookup_ui_session(arena, &store, "das_test_cookie") catch .{}
-  testing.expect(got.subject == "bob" && got.token_id == "tok_bob", "ui session lookup matches")
-
-  // Revoking the backing token immediately deletes its ui_sessions.
-  revoked := revoke_door_token(&store, "tok_bob") catch false
-  testing.expect(revoked, "token revoked")
-  after_rev := lookup_ui_session(arena, &store, "das_test_cookie") catch .{}
-  testing.expect(after_rev.session_hash.len == 0, "ui session cleared on token revocation")
-
-  // JIT approval check for browser app proxy.
-  tgt := TargetRecord{
-    name: "prod-web",
-    protocol: "http",
-    address: "127.0.0.1:8080",
-    max_session_secs: 3600,
-    require_approval: true,
-    record_session: true,
-    allowed_roles: "dev",
-  }
-  upsert_target(&store, &tgt) catch {}
-  now := now_unix_secs()
-
-  has_before := has_active_jit_approval(&store, "alice", "prod-web", false, "tok_alice", now) catch false
-  testing.expect(!has_before, "no JIT approval before request")
-
-  ar := AccessRequestRecord{
-    id: "req_web1",
-    subject: "alice",
-    target_name: "prod-web",
-    reason: "debug",
-    status: "pending",
-    created_at: now,
-    requester_roles: "dev",
-    requester_token_id: "tok_alice",
-    via_cert: false,
-  }
-  create_access_request(&store, &ar) catch {}
-  testing.expect(!(has_active_jit_approval(&store, "alice", "prod-web", false, "tok_alice", now) catch false), "pending request does not grant access")
-
-  _ = transition_access_request(&store, "req_web1", "pending", "approved", "root") catch false
-  g := issue_session_in_store(arena, &store, "alice", &tgt, "debug", false)
-  set_access_request_session(&store, "req_web1", g.session_id) catch {}
-
-  testing.expect(has_active_jit_approval(&store, "alice", "prod-web", false, "tok_alice", now) catch false, "approved JIT session grants browser access to matching token")
-  testing.expect(!(has_active_jit_approval(&store, "alice", "prod-web", false, "tok_other", now) catch false), "different token cannot borrow another token's JIT approval")
-
-  // Terminating the session cuts access immediately.
-  update_session_state(&store, g.session_id, "terminated", 0, 0, "", now) catch {}
-  testing.expect(!(has_active_jit_approval(&store, "alice", "prod-web", false, "tok_alice", now) catch false), "terminated JIT session revokes browser access")
 }

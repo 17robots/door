@@ -3,7 +3,6 @@
 use "core/io"
 use "heap/encoding/base64"
 use json "heap/encoding/json"
-use "heap/mem"
 use "heap/strings"
 use "std/console"
 use "std/net"
@@ -94,45 +93,28 @@ door_routes: [31]http.Route<DoorServerState> = [
   http.post("/v1/connectors/:name/roles", d_connector_roles),
 ]
 
-struct RequestArena {
-  arena: *mem.Arena,
-  owned: bool,
-}
-
-// Reuses the evented worker's per-request scratch arena (zero syscalls), falling back to a
-// fresh arena only when called outside evented (e.g. in-process unit tests).
-fn request_arena(res: *http.Response) RequestArena {
-  a := evented.arena(res)
-  if a != nil { return .{ arena: a, owned: false } }
-  return .{ arena: mem.arena_alloc(0), owned: true }
-}
-
-fn request_arena_release(ra: RequestArena) {
-  if ra.owned { mem.arena_release(ra.arena) }
-}
-
 fn send_json(res: *http.Response, status: u16, body: str) !io.IoErr {
   try http.json(res, status, body)
 }
 
-fn json_err(arena: *mem.Arena, msg: str) str {
-  return strings.format(arena, "{{\"error\":{}}}", json.write_string(arena, msg))
+fn json_err(msg: str) str in region {
+  return strings.format("{{\"error\":{}}}", json.write_string(msg))
 }
 
-fn door_authenticate(arena: *mem.Arena, req: *const http.Request, st: *DoorServerState) DoorAuthSubject {
+fn door_authenticate(req: *const http.Request, st: *DoorServerState) DoorAuthSubject in region {
   // 1. Check short-lived Ed25519 `dial-access-cert-v1` header (`X-Door-Cert: <base64(cert_json)>`)
   cert_hdr := http.header(req.raw, "X-Door-Cert") catch ""
   if cert_hdr.len > 0 && st.dial_ca_pubkey.len > 0 {
-    raw_cert := base64.decode_str(arena, trim_ascii(cert_hdr)) catch []
+    raw_cert := base64.decode_str(trim_ascii(cert_hdr)) catch []
     if raw_cert.len > 0 {
-      vc := verify_dial_access_cert(arena, raw_cert, st.dial_ca_pubkey, now_unix_secs())
+      vc := verify_dial_access_cert(raw_cert, st.dial_ca_pubkey, now_unix_secs())
       if vc.ok {
         return .{
           ok: true,
-          subject: dial_identity(arena, vc.subject),
+          subject: dial_identity(vc.subject),
           // Roles come from door.dcf `roles { <role> { subjects = [...] } }`, keyed by the
           // certificate's own subject.
-          roles: roles_for_subject(arena, st.roles, vc.subject),
+          roles: roles_for_subject(st.roles, vc.subject),
           cert_targets: vc.targets,
           via_cert: true,
         }
@@ -151,14 +133,14 @@ fn door_authenticate(arena: *mem.Arena, req: *const http.Request, st: *DoorServe
   }
   if raw_tok.len == 0 { return .{ ok: false } }
   sync.lock(&st.lock)
-  tok := lookup_door_token(arena, st.store, raw_tok) catch .{}
+  tok := lookup_door_token(st.store, raw_tok) catch .{}
   sync.unlock(&st.lock)
   if tok.id.len == 0 { return .{ ok: false } }
   return .{ ok: true, subject: tok.subject, roles: tok.roles, via_cert: false, token_id: tok.id, token_expires_at: tok.expires_at }
 }
 
-pub fn dial_identity(arena: *mem.Arena, cert_subject: str) str {
-  return strings.format(arena, "{}{}", DialIdentityPrefix, cert_subject)
+pub fn dial_identity(cert_subject: str) str in region {
+  return strings.format("{}{}", DialIdentityPrefix, cert_subject)
 }
 
 // The certificate subject behind a `dial:<subject>` identity (for the roles block lookup).
@@ -194,12 +176,11 @@ fn access_allowed(roles: str, via_cert: bool, cert_targets: []const str, tgt: *c
 // --- Strict JSON body field readers (wrong types are a 400, never a silent default) ---
 
 struct BodyCheck {
-  arena: *mem.Arena,
   error: str,
 }
 
-fn bc_fail(c: *BodyCheck, key: str, msg: str) {
-  if c.error.len == 0 { c.error = strings.format(c.arena, "field '{}' {}", key, msg) }
+fn bc_fail(c: *BodyCheck, key: str, msg: str) in region {
+  if c.error.len == 0 { c.error = strings.format("field '{}' {}", key, msg) }
 }
 
 fn bc_present(obj: *const json.Value, key: str) bool {
@@ -207,7 +188,7 @@ fn bc_present(obj: *const json.Value, key: str) bool {
   return k != .Missing && k != .Null
 }
 
-fn bc_str(c: *BodyCheck, obj: *const json.Value, key: str, fallback: str) str {
+fn bc_str(c: *BodyCheck, obj: *const json.Value, key: str, fallback: str) str in region {
   v := json.object_get(obj, key)
   k := json.kind(v)
   if k == .Missing || k == .Null { return fallback }
@@ -218,7 +199,7 @@ fn bc_str(c: *BodyCheck, obj: *const json.Value, key: str, fallback: str) str {
   return v.text
 }
 
-fn bc_bool(c: *BodyCheck, obj: *const json.Value, key: str, fallback: bool) bool {
+fn bc_bool(c: *BodyCheck, obj: *const json.Value, key: str, fallback: bool) bool in region {
   v := json.object_get(obj, key)
   k := json.kind(v)
   if k == .Missing || k == .Null { return fallback }
@@ -229,7 +210,7 @@ fn bc_bool(c: *BodyCheck, obj: *const json.Value, key: str, fallback: bool) bool
   return v.boolean
 }
 
-fn bc_i64(c: *BodyCheck, obj: *const json.Value, key: str, fallback: i64) i64 {
+fn bc_i64(c: *BodyCheck, obj: *const json.Value, key: str, fallback: i64) i64 in region {
   v := json.object_get(obj, key)
   k := json.kind(v)
   if k == .Missing || k == .Null { return fallback }
@@ -245,7 +226,7 @@ fn bc_i64(c: *BodyCheck, obj: *const json.Value, key: str, fallback: i64) i64 {
 }
 
 // allowed_roles: a comma-separated string or an array of strings.
-fn bc_roles(c: *BodyCheck, obj: *const json.Value, key: str, fallback: str) str {
+fn bc_roles(c: *BodyCheck, obj: *const json.Value, key: str, fallback: str) str in region {
   v := json.object_get(obj, key)
   k := json.kind(v)
   if k == .Missing || k == .Null { return fallback }
@@ -254,7 +235,7 @@ fn bc_roles(c: *BodyCheck, obj: *const json.Value, key: str, fallback: str) str 
     bc_fail(c, key, "must be a string or an array of strings")
     return fallback
   }
-  b := strings.Builder{ arena: c.arena }
+  b: strings.Builder
   first := true
   for i in 0..json.count(v) {
     e := json.at(v, i)
@@ -272,13 +253,13 @@ fn bc_roles(c: *BodyCheck, obj: *const json.Value, key: str, fallback: str) str 
 }
 
 // Parses the request body as a JSON object; on failure sends 400 and returns nil.
-fn parse_object_body(arena: *mem.Arena, res: *http.Response, req: *const http.Request) *const json.Value!io.IoErr {
-  parsed := json.parse_borrowed_bytes(arena, req.body) catch {
-    try send_json(res, 400, json_err(arena, "invalid JSON"))
+fn parse_object_body(res: *http.Response, req: *const http.Request) *const json.Value!io.IoErr in region {
+  parsed := json.parse_borrowed_bytes(req.body) catch {
+    try send_json(res, 400, json_err("invalid JSON"))
     return nil
   }
   if json.kind(parsed) != .Object {
-    try send_json(res, 400, json_err(arena, "request body must be a JSON object"))
+    try send_json(res, 400, json_err("request body must be a JSON object"))
     return nil
   }
   return parsed
@@ -330,49 +311,45 @@ fn d_web_ui_suite(res: *http.Response, _req: *const http.Request, st: *DoorServe
     try http.respond_str(res, "Door Web UI disabled (pass --ui)\n", .{ status: 404, content_type: "text/plain" })
     return
   }
-  ra := request_arena(res)
-  defer request_arena_release(ra)
-  arena := ra.arena
-  links := kit.suite_links_from_env(arena)
-  try send_json(res, 200, kit.suite_links_json(arena, &links))
+  region {
+    links := kit.suite_links_from_env()
+    try send_json(res, 200, kit.suite_links_json(&links))
+  }
 }
 
 fn d_health(res: *http.Response, _req: *const http.Request, st: *DoorServerState) !io.IoErr {
-  ra := request_arena(res)
-  defer request_arena_release(ra)
-  arena := ra.arena
-  has_ca := if st.dial_ca_pubkey.len > 0 { "true" } else { "false" }
-  tls_s := if st.tls_on { "true" } else { "false" }
-  links := kit.suite_links_from_env(arena)
-  suite_json := kit.suite_links_json(arena, &links)
-  try send_json(res, 200, strings.format(arena, "{{\"status\":\"ok\",\"version\":{},\"tunnel_port\":{},\"connector_port\":{},\"tls\":{},\"dial_ca_configured\":{},\"suite\":{}}}", json.write_string(arena, door_version()), st.tunnel_port, st.connector_port, tls_s, has_ca, suite_json))
+  region {
+    has_ca := if st.dial_ca_pubkey.len > 0 { "true" } else { "false" }
+    tls_s := if st.tls_on { "true" } else { "false" }
+    links := kit.suite_links_from_env()
+    suite_json := kit.suite_links_json(&links)
+    try send_json(res, 200, strings.format("{{\"status\":\"ok\",\"version\":{},\"tunnel_port\":{},\"connector_port\":{},\"tls\":{},\"dial_ca_configured\":{},\"suite\":{}}}", json.write_string(door_version()), st.tunnel_port, st.connector_port, tls_s, has_ca, suite_json))
+  }
 }
 
 fn d_whoami(res: *http.Response, req: *const http.Request, st: *DoorServerState) !io.IoErr {
-  ra := request_arena(res)
-  defer request_arena_release(ra)
-  arena := ra.arena
-  sub := door_authenticate(arena, req, st)
-  if !sub.ok {
-    try send_json(res, 401, json_err(arena, "unauthorized"))
-    return
+  region {
+    sub := door_authenticate(req, st)
+    if !sub.ok {
+      try send_json(res, 401, json_err("unauthorized"))
+      return
+    }
+    adm: str = "false"
+    if subject_is_admin(&sub) { adm = "true" }
+    vc: str = "false"
+    if sub.via_cert { vc = "true" }
+    try send_json(res, 200, strings.format("{{\"subject\":{},\"roles\":{},\"admin\":{},\"via_cert\":{}}}", json.write_string(sub.subject), json.write_string(sub.roles), adm, vc))
   }
-  adm: str = "false"
-  if subject_is_admin(&sub) { adm = "true" }
-  vc: str = "false"
-  if sub.via_cert { vc = "true" }
-  try send_json(res, 200, strings.format(arena, "{{\"subject\":{},\"roles\":{},\"admin\":{},\"via_cert\":{}}}", json.write_string(arena, sub.subject), json.write_string(arena, sub.roles), adm, vc))
 }
 
 fn d_metrics(res: *http.Response, _req: *const http.Request, st: *DoorServerState) !io.IoErr {
-  ra := request_arena(res)
-  defer request_arena_release(ra)
-  arena := ra.arena
-  sync.lock(&st.lock)
-  m := get_door_metrics(st.store) catch .{}
-  sync.unlock(&st.lock)
-  body := strings.format(arena, "# TYPE door_targets_total gauge\ndoor_targets_total {}\n# TYPE door_sessions_total gauge\ndoor_sessions_total {}\n# TYPE door_sessions_active gauge\ndoor_sessions_active {}\n", m.targets_total, m.sessions_total, m.sessions_active)
-  try http.respond_str(res, body, .{ status: 200, content_type: "text/plain; version=0.0.4" })
+  region {
+    sync.lock(&st.lock)
+    m := get_door_metrics(st.store) catch .{}
+    sync.unlock(&st.lock)
+    body := strings.format("# TYPE door_targets_total gauge\ndoor_targets_total {}\n# TYPE door_sessions_total gauge\ndoor_sessions_total {}\n# TYPE door_sessions_active gauge\ndoor_sessions_active {}\n", m.targets_total, m.sessions_total, m.sessions_active)
+    try http.respond_str(res, body, .{ status: 200, content_type: "text/plain; version=0.0.4" })
+  }
 }
 
 fn d_fallback(res: *http.Response, req: *const http.Request, st: *DoorServerState) !io.IoErr {
@@ -389,13 +366,13 @@ fn door_dispatch(res: *http.Response, req: *const http.Request, table: *http.Rou
 
 // Serves the API on an IPv6 address until SIGINT or SIGTERM. evented.serve takes only IPv4, so
 // this is its one-listener path (the one it takes itself where SO_REUSEPORT cannot balance).
-fn serve_api_ipv6(arena: *mem.Arena, workers: []evented.Worker, bind: *const BindAddr, port: u16,
-  config: evented.Config, router: *http.Router<DoorServerState>) !io.IoErr {
+fn serve_api_ipv6(workers: []evented.Worker, bind: *const BindAddr, port: u16,
+  config: evented.Config, router: *http.Router<DoorServerState>) !io.IoErr in region {
   signals := try signal.watch(.{ interrupt: true, terminate: true })
   defer signal.close(&signals)
   listener := try bind_listen(bind, port, 1024)
   defer net.listener_close(&listener)
-  try evented.start(arena, workers, &listener, config, door_dispatch, router)
+  try evented.start(workers, &listener, config, door_dispatch, router)
   _ = signal.wait(&signals) catch err {
     evented.stop(workers)
     evented.join(workers) catch {}
@@ -406,122 +383,120 @@ fn serve_api_ipv6(arena: *mem.Arena, workers: []evented.Worker, bind: *const Bin
 }
 
 pub fn serve_door(store: *DoorStore, cfg: *const DoorServerConfig) !io.IoErr {
-  t_arena := mem.arena_alloc(0)
-  defer mem.arena_release(t_arena)
-  bind := parse_bind_addr(cfg.bind_addr) catch {
-    console.eprintln("error: --bind '{}' is not an IP address", cfg.bind_addr)
-    fail .InvalidInput
-  }
-  host := bind_url_host(t_arena, &bind)
-  st := DoorServerState{
-    store: store,
-    tunnel_port: cfg.tunnel_port,
-    connector_port: cfg.connector_port,
-    enable_ui: cfg.enable_ui,
-    dial_ca_pubkey: cfg.dial_ca_pubkey,
-    roles: cfg.roles,
-    lock: sync.mutex(),
-  }
-
-  // TLS on all three ports, or none.
-  tls_ctx: rawptr = nil
-  if cfg.tls_cert.len > 0 || cfg.tls_key.len > 0 {
-    if cfg.tls_cert.len == 0 || cfg.tls_key.len == 0 {
-      console.eprintln("error: --tls-cert and --tls-key must be given together")
+  region {
+    bind := parse_bind_addr(cfg.bind_addr) catch {
+      console.eprintln("error: --bind '{}' is not an IP address", cfg.bind_addr)
       fail .InvalidInput
     }
-    if !tls_server_supported() {
-      console.eprintln("error: TLS server termination requires a Linux build of door (std/net/tls)")
+    host := bind_url_host(&bind)
+    st := DoorServerState{
+      store: store,
+      tunnel_port: cfg.tunnel_port,
+      connector_port: cfg.connector_port,
+      enable_ui: cfg.enable_ui,
+      dial_ca_pubkey: cfg.dial_ca_pubkey,
+      roles: cfg.roles,
+      lock: sync.mutex(),
+    }
+
+    // TLS on all three ports, or none.
+    tls_ctx: rawptr = nil
+    if cfg.tls_cert.len > 0 || cfg.tls_key.len > 0 {
+      if cfg.tls_cert.len == 0 || cfg.tls_key.len == 0 {
+        console.eprintln("error: --tls-cert and --tls-key must be given together")
+        fail .InvalidInput
+      }
+      if !tls_server_supported() {
+        console.eprintln("error: TLS server termination requires a Linux build of door (std/net/tls)")
+        fail .Unsupported
+      }
+      tls_ctx = tls_server_ctx_load(cfg.tls_cert, cfg.tls_key) catch {
+        console.eprintln("error: cannot load --tls-cert '{}' / --tls-key '{}' (PEM certificate chain and matching private key)", cfg.tls_cert, cfg.tls_key)
+        fail .InvalidInput
+      }
+      st.tls_on = true
+    }
+    defer {
+      if tls_ctx != nil { tls_server_ctx_release(&tls_ctx) }
+    }
+    if !st.tls_on && !bind_is_loopback(&bind) {
+      console.eprintln("")
+      console.eprintln("WARNING: door is serving the API, tunnel and connector ports WITHOUT TLS on {}.", host)
+      console.eprintln("WARNING: tokens, grants and session bytes cross the network in clear text.")
+      console.eprintln("WARNING: pass --tls-cert and --tls-key for anything reachable beyond this host.")
+      console.eprintln("")
+    }
+
+    if cfg.connector_port > 0 {
+      hub := start_connector_hub(store, &st.lock, cfg.bind_addr, cfg.connector_port, tls_ctx, cfg.connector_heartbeat_secs) catch {
+        console.eprintln("error: cannot listen on {}:{} (the connector port)", host, cfg.connector_port)
+        fail .InvalidInput
+      }
+      st.hub = hub
+    }
+    defer stop_connector_hub(st.hub)
+    ts := start_tunnel_server_with(store, &st.lock, cfg.bind_addr, cfg.tunnel_port, tls_ctx, st.hub) catch err {
+      console.eprintln("error: cannot listen on {}:{} (the tunnel port)", host, cfg.tunnel_port)
+      fail err
+    }
+    defer stop_tunnel_server(ts)
+    st.tunnel = ts
+    // Connector client sessions are served by the tunnel server; detach it before it stops.
+    hub_set_tunnel(st.hub, ts)
+    defer hub_set_tunnel(st.hub, nil)
+
+    spawner := posix.spawner()
+    pool := tasks.start_spawned(16, 256, 256 * 1024, &spawner) catch {
+      console.eprintln("error: cannot start the app-proxy thread pool")
       fail .Unsupported
     }
-    tls_ctx = tls_server_ctx_load(t_arena, cfg.tls_cert, cfg.tls_key) catch {
-      console.eprintln("error: cannot load --tls-cert '{}' / --tls-key '{}' (PEM certificate chain and matching private key)", cfg.tls_cert, cfg.tls_key)
-      fail .InvalidInput
+    defer tasks.stop(pool) catch {}
+
+    router := http.router(door_routes[..], &st)
+    router.fallback = d_fallback
+
+    ecfg := evented.default_config()
+    ecfg.spawner = &spawner
+    ecfg.pool = pool
+    ecfg.job_size = 1024
+    ecfg.connections_per_worker = 128
+    ecfg.send_size = 16 * 1024
+    ecfg.overflow_send_size = 512 * 1024
+    ecfg.overflow_send_count = 4
+    ecfg.upload_size = 512 * 1024
+    ecfg.upload_count = 2
+    ecfg.inbox_messages = 128
+    ecfg.inbox_bytes = 16 * 1024
+    ecfg.request_arena_size = 512 * 1024
+
+    api_tls := ApiTls{}
+    scheme: str = "http"
+    if st.tls_on {
+      api_tls_attach(&ecfg, &api_tls, cfg.tls_cert, cfg.tls_key) catch {
+        console.eprintln("error: cannot serve the API over TLS")
+        fail .InvalidInput
+      }
+      scheme = "https"
     }
-    st.tls_on = true
-  }
-  defer {
-    if tls_ctx != nil { tls_server_ctx_release(&tls_ctx) }
-  }
-  if !st.tls_on && !bind_is_loopback(&bind) {
-    console.eprintln("")
-    console.eprintln("WARNING: door is serving the API, tunnel and connector ports WITHOUT TLS on {}.", host)
-    console.eprintln("WARNING: tokens, grants and session bytes cross the network in clear text.")
-    console.eprintln("WARNING: pass --tls-cert and --tls-key for anything reachable beyond this host.")
-    console.eprintln("")
-  }
+    defer api_tls_release(&api_tls)
 
-  if cfg.connector_port > 0 {
-    hub := start_connector_hub(store, &st.lock, cfg.bind_addr, cfg.connector_port, tls_ctx, cfg.connector_heartbeat_secs) catch {
-      console.eprintln("error: cannot listen on {}:{} (the connector port)", host, cfg.connector_port)
-      fail .InvalidInput
+    workers: [4]evented.Worker
+    console.println("door gateway listening on {}://{}:{} (tunnel=:{}, connectors=:{}, tls={}, ui={})", scheme, host, cfg.port, cfg.tunnel_port, cfg.connector_port, st.tls_on, cfg.enable_ui)
+    if st.tls_on {
+      pin := tls_server_ctx_pin(tls_ctx)
+      if pin.len > 0 { console.println("door: TLS certificate public-key pin (for --pin / DOOR_PIN): {}", pin) }
     }
-    st.hub = hub
-  }
-  defer stop_connector_hub(st.hub)
-  ts := start_tunnel_server_with(t_arena, store, &st.lock, cfg.bind_addr, cfg.tunnel_port, tls_ctx, st.hub) catch err {
-    console.eprintln("error: cannot listen on {}:{} (the tunnel port)", host, cfg.tunnel_port)
-    fail err
-  }
-  defer stop_tunnel_server(ts)
-  st.tunnel = ts
-  // Connector client sessions are served by the tunnel server; detach it before it stops.
-  hub_set_tunnel(st.hub, ts)
-  defer hub_set_tunnel(st.hub, nil)
-
-  spawner := posix.spawner()
-  pool := tasks.start_spawned(t_arena, 16, 256, 256 * mem.KiB, &spawner) catch {
-    console.eprintln("error: cannot start the app-proxy thread pool")
-    fail .Unsupported
-  }
-  defer tasks.stop(pool) catch {}
-
-  router := http.router(door_routes[..], &st)
-  router.fallback = d_fallback
-
-  ecfg := evented.default_config()
-  ecfg.spawner = &spawner
-  ecfg.pool = pool
-  ecfg.job_size = 1024
-  ecfg.connections_per_worker = 128
-  ecfg.send_size = 16 * mem.KiB
-  ecfg.overflow_send_size = 512 * mem.KiB
-  ecfg.overflow_send_count = 4
-  ecfg.upload_size = 512 * mem.KiB
-  ecfg.upload_count = 2
-  ecfg.inbox_messages = 128
-  ecfg.inbox_bytes = 16 * mem.KiB
-  ecfg.request_arena_size = 512 * mem.KiB
-
-  api_tls := ApiTls{}
-  scheme: str = "http"
-  if st.tls_on {
-    api_tls_attach(t_arena, &ecfg, &api_tls, cfg.tls_cert, cfg.tls_key) catch {
-      console.eprintln("error: cannot serve the API over TLS")
-      fail .InvalidInput
+    if router.failed { fail router.failure }
+    if bind.ipv6 {
+      serve_api_ipv6(workers[..], &bind, cfg.port, ecfg, &router) catch err {
+        console.eprintln("error: cannot serve the API on {}:{}", host, cfg.port)
+        fail err
+      }
+      return
     }
-    scheme = "https"
-  }
-  defer api_tls_release(&api_tls)
-
-  workers: [4]evented.Worker
-  srv_arena := mem.arena_alloc(evented.storage_size(ecfg, workers.len) + 4 * mem.MiB)
-  defer mem.arena_release(srv_arena)
-  console.println("door gateway listening on {}://{}:{} (tunnel=:{}, connectors=:{}, tls={}, ui={})", scheme, host, cfg.port, cfg.tunnel_port, cfg.connector_port, st.tls_on, cfg.enable_ui)
-  if st.tls_on {
-    pin := tls_server_ctx_pin(t_arena, tls_ctx)
-    if pin.len > 0 { console.println("door: TLS certificate public-key pin (for --pin / DOOR_PIN): {}", pin) }
-  }
-  if router.failed { fail router.failure }
-  if bind.ipv6 {
-    serve_api_ipv6(srv_arena, workers[..], &bind, cfg.port, ecfg, &router) catch err {
+    evented.serve(workers[..], bind_ipv4(&bind, cfg.port), ecfg, door_dispatch, &router) catch err {
       console.eprintln("error: cannot serve the API on {}:{}", host, cfg.port)
       fail err
     }
-    return
-  }
-  evented.serve(srv_arena, workers[..], bind_ipv4(&bind, cfg.port), ecfg, door_dispatch, &router) catch err {
-    console.eprintln("error: cannot serve the API on {}:{}", host, cfg.port)
-    fail err
   }
 }

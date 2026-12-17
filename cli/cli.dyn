@@ -3,7 +3,6 @@
 // `connector`, `audit`) and cli_connect.dyn (`connect`).
 
 use "core/parse"
-use "heap/mem"
 use "heap/strings"
 use "std/console"
 use "std/fs"
@@ -29,33 +28,33 @@ fn has_flag(args: []const str, flag: str) bool {
   return kit.has_flag(args, flag)
 }
 
-fn env_or(arena: *mem.Arena, key: str, fallback: str) str {
-  v := strings.trim(kit.env_or(arena, key, ""))
+fn env_or(key: str, fallback: str) str in region {
+  v := strings.trim(kit.env_or(key, ""))
   return if v.len > 0 { v } else { fallback }
 }
 
-fn resolve_server(arena: *mem.Arena, args: []const str) str {
+fn resolve_server(args: []const str) str in region {
   s := find_flag(args, "--server", "")
-  return if s.len > 0 { s } else { env_or(arena, "DOOR_ADDR", "http://127.0.0.1:9200") }
+  return if s.len > 0 { s } else { env_or("DOOR_ADDR", "http://127.0.0.1:9200") }
 }
 
-fn resolve_token(arena: *mem.Arena, args: []const str) str {
+fn resolve_token(args: []const str) str in region {
   t := find_flag(args, "--token", "")
-  return if t.len > 0 { t } else { env_or(arena, "DOOR_TOKEN", "") }
+  return if t.len > 0 { t } else { env_or("DOOR_TOKEN", "") }
 }
 
-fn resolve_cert_b64(arena: *mem.Arena, args: []const str) str {
+fn resolve_cert_b64(args: []const str) str in region {
   cf := find_flag(args, "--cert", "")
-  if cf.len == 0 { cf = env_or(arena, "DOOR_CERT", "") }
+  if cf.len == 0 { cf = env_or("DOOR_CERT", "") }
   if cf.len == 0 { return "" }
   if fs.exists(cf) {
-    raw := fs.read_all(arena, cf, 64 * 1024) catch []
-    if raw.len > 0 { return core.base64_encode_str(arena, raw) }
+    raw := fs.read_all(cf, 64 * 1024) catch []
+    if raw.len > 0 { return core.base64_encode_str(raw) }
   }
-  return core.base64_encode_text(arena, cf)
+  return core.base64_encode_text(cf)
 }
 
-pub fn run(arena: *mem.Arena, args: []const str) i32 {
+pub fn run(args: []const str) i32 in region {
   if args.len < 2 {
     print_usage()
     return 0
@@ -69,8 +68,8 @@ pub fn run(arena: *mem.Arena, args: []const str) i32 {
   // A peer that vanishes mid-write (OpenSSL writes with plain send) must be an error, not a signal.
   core.ignore_sigpipe()
   // How every client command checks the gateway's TLS certificate (https:// servers).
-  topts := core.ClientTlsOpts{ ca_file: find_flag(rest, "--ca", env_or(arena, "DOOR_CA", "")) }
-  pin := find_flag(rest, "--pin", env_or(arena, "DOOR_PIN", ""))
+  topts := core.ClientTlsOpts{ ca_file: find_flag(rest, "--ca", env_or("DOOR_CA", "")) }
+  pin := find_flag(rest, "--pin", env_or("DOOR_PIN", ""))
   if pin.len > 0 && !core.parse_tls_pin(&topts, pin) {
     console.eprintln("error: --pin / DOOR_PIN must be sha256:<64 hex digits> (the SHA-256 of the server certificate's public key)")
     return 2
@@ -85,19 +84,19 @@ pub fn run(arena: *mem.Arena, args: []const str) i32 {
     return 0
   }
   return case cmd {
-    "self-update" => kit.run_self_update(arena, "17robots/door", "door", core.door_version(), SelfUpdateMinSigned, rest, "Restart running door servers to pick up the new binary.")
+    "self-update" => kit.run_self_update("17robots/door", "door", core.door_version(), SelfUpdateMinSigned, rest, "Restart running door servers to pick up the new binary.")
     "init" => cmd_init(rest)
-    "server" => cmd_server(arena, rest)
-    "targets" => cmd_targets(arena, rest)
-    "connect" => cmd_connect(arena, rest)
-    "sessions" => cmd_sessions(arena, rest)
-    "requests" => cmd_requests(arena, rest)
-    "token" => cmd_token(arena, rest)
-    "connector" => cmd_connector(arena, rest)
-    "audit" => cmd_audit(arena, rest)
-    "schemas" => cmd_schemas(arena, rest)
-    "validate" => cmd_validate(arena, rest)
-    "completions" => cmd_completions(arena, rest)
+    "server" => cmd_server(rest)
+    "targets" => cmd_targets(rest)
+    "connect" => cmd_connect(rest)
+    "sessions" => cmd_sessions(rest)
+    "requests" => cmd_requests(rest)
+    "token" => cmd_token(rest)
+    "connector" => cmd_connector(rest)
+    "audit" => cmd_audit(rest)
+    "schemas" => cmd_schemas(rest)
+    "validate" => cmd_validate(rest)
+    "completions" => cmd_completions(rest)
     _ => {
       console.eprintln("error: unknown command '{}'", cmd)
       print_usage()
@@ -267,7 +266,7 @@ fn cmd_init(args: []const str) i32 {
   return 0
 }
 
-fn cmd_completions(arena: *mem.Arena, args: []const str) i32 {
+fn cmd_completions(args: []const str) i32 {
   spec := kit.CompletionSpec{
     tool: "door",
     commands: [
@@ -339,12 +338,11 @@ fn cmd_completions(arena: *mem.Arena, args: []const str) i32 {
       "--force",
     ],
   }
-  return kit.run_completions_cmd(arena, &spec, args)
+  return kit.run_completions_cmd(&spec, args)
 }
 
-fn cmd_schemas(arena: *mem.Arena, args: []const str) i32 {
+fn cmd_schemas(args: []const str) i32 {
   return kit.run_schemas_cmd(
-    arena,
     "door",
     core.door_version(),
     "config",
@@ -354,12 +352,12 @@ fn cmd_schemas(arena: *mem.Arena, args: []const str) i32 {
   )
 }
 
-fn cmd_validate(arena: *mem.Arena, args: []const str) i32 {
+fn cmd_validate(args: []const str) i32 in region {
   if args.len < 1 {
     console.eprintln("usage: door validate <door.dcf>")
     return 2
   }
-  loaded := core.load_door_config_file(arena, args[0])
+  loaded := core.load_door_config_file(args[0])
   if !loaded.ok {
     console.eprintln("invalid '{}': {}", args[0], loaded.error)
     return 1

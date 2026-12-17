@@ -4,9 +4,6 @@
 // Rules allow TCP unless prefixed with "udp:", which allows UDP (and only UDP) instead.
 
 use "core/parse"
-use "core/slice"
-use "heap/container/array"
-use "heap/mem"
 use "heap/strings"
 use "std/net/dns"
 
@@ -72,8 +69,8 @@ fn hex_digit(v: u8) u8 {
 }
 
 // Uncompressed lower-case text of an IPv6 address (for logs).
-pub fn ipv6_text(arena: *mem.Arena, ip: [16]u8) str {
-  b := strings.Builder{ arena: arena }
+pub fn ipv6_text(ip: [16]u8) str in region {
+  b: strings.Builder
   for g in 0..8 {
     if g > 0 { strings.push(&b, ":") }
     v := (#cast(u32, ip[g * 2]) << 8) | #cast(u32, ip[g * 2 + 1])
@@ -115,8 +112,8 @@ fn parse_ipv4_u32(s: str) u32! {
   return (acc << 8) | cur
 }
 
-pub fn ipv4_text(arena: *mem.Arena, ip: u32) str {
-  return strings.format(arena, "{}.{}.{}.{}", (ip >> 24) & 255, (ip >> 16) & 255, (ip >> 8) & 255, ip & 255)
+pub fn ipv4_text(ip: u32) str in region {
+  return strings.format("{}.{}.{}.{}", (ip >> 24) & 255, (ip >> 16) & 255, (ip >> 8) & 255, ip & 255)
 }
 
 fn valid_host_name(h: str) bool {
@@ -153,9 +150,8 @@ fn parse_port_spec(spec: str, lo: *u16, hi: *u16) bool {
 // Parses "10.0.0.0/8:22,10.20.0.5:5432,db.internal:5432-5433,10.1.0.0/16:*,[2001:db8::/32]:22,udp:10.0.0.0/8:514".
 // Each entry is [udp: | tcp:]<CIDR | IPv4 | [IPv6 or IPv6 CIDR] | host name>:<port | lo-hi | *>.
 // Without a prefix (or with "tcp:") an entry allows TCP only; with "udp:" it allows UDP only.
-pub fn parse_allowlist(arena: *mem.Arena, text: str) Allowlist {
-  rules := array.make_borrowing<AllowRule>(arena)
-  defer array.release(&rules)
+pub fn parse_allowlist(text: str) Allowlist in region {
+  rules: [..]AllowRule
   pos: usize = 0
   for pos < text.len {
     e := pos
@@ -172,12 +168,12 @@ pub fn parse_allowlist(arena: *mem.Arena, text: str) Allowlist {
     }
     col := strings.find_last_byte(entry, ':') catch entry.len
     if col == 0 || col >= entry.len - 1 {
-      return .{ error: strings.format(arena, "allow entry '{}' needs <address>:<port|lo-hi|*>", entry) }
+      return .{ error: strings.format("allow entry '{}' needs <address>:<port|lo-hi|*>", entry) }
     }
     addr := entry[..col]
     r := AllowRule{ udp: is_udp }
     if !parse_port_spec(entry[col + 1..], &r.port_lo, &r.port_hi) {
-      return .{ error: strings.format(arena, "allow entry '{}': bad port '{}'", entry, entry[col + 1..]) }
+      return .{ error: strings.format("allow entry '{}': bad port '{}'", entry, entry[col + 1..]) }
     }
     slash := find_byte(addr, '/')
     if addr.len >= 2 && addr[0] == '[' && addr[addr.len - 1] == ']' {
@@ -187,27 +183,27 @@ pub fn parse_allowlist(arena: *mem.Arena, text: str) Allowlist {
       if s6 < inner.len {
         bits = parse.value<u8>(inner[s6 + 1..]) catch 255
         if bits > 128 {
-          return .{ error: strings.format(arena, "allow entry '{}': IPv6 prefix must be 0-128", entry) }
+          return .{ error: strings.format("allow entry '{}': IPv6 prefix must be 0-128", entry) }
         }
       }
       if strings.contains(inner[..s6], "%") {
-        return .{ error: strings.format(arena, "allow entry '{}': IPv6 zone ids are not supported", entry) }
+        return .{ error: strings.format("allow entry '{}': IPv6 zone ids are not supported", entry) }
       }
       v6 := dns.parse_ipv6_literal(inner[..s6]) catch {
-        return .{ error: strings.format(arena, "allow entry '{}': bad IPv6 address", entry) }
+        return .{ error: strings.format("allow entry '{}': bad IPv6 address", entry) }
       }
       r.is_v6 = true
       r.bits6 = bits
       r.net6 = mask6(v6.bytes, bits)
     } else if strings.contains(addr, ":") {
-      return .{ error: strings.format(arena, "allow entry '{}': write IPv6 in brackets, e.g. [2001:db8::/32]:22", entry) }
+      return .{ error: strings.format("allow entry '{}': write IPv6 in brackets, e.g. [2001:db8::/32]:22", entry) }
     } else if slash < addr.len {
       ip := parse_ipv4_u32(addr[..slash]) catch {
-        return .{ error: strings.format(arena, "allow entry '{}': bad CIDR address", entry) }
+        return .{ error: strings.format("allow entry '{}': bad CIDR address", entry) }
       }
       bits := parse.value<u8>(addr[slash + 1..]) catch 255
       if bits > 32 {
-        return .{ error: strings.format(arena, "allow entry '{}': prefix must be 0-32", entry) }
+        return .{ error: strings.format("allow entry '{}': prefix must be 0-32", entry) }
       }
       // Computed in 64 bits so the shift never drops set bits (overflow-checked builds trap on that).
       wide: u64 = (#cast(u64, 0xFFFFFFFF) << #cast(u64, 32 - bits)) & 0xFFFFFFFF
@@ -226,16 +222,14 @@ pub fn parse_allowlist(arena: *mem.Arena, text: str) Allowlist {
         r.mask = ~(#cast(u32, 0))
         r.net = ip
       } else if valid_host_name(addr) {
-        r.host = strings.clone(arena, addr)
+        r.host = #clone(addr)
       } else {
-        return .{ error: strings.format(arena, "allow entry '{}': '{}' is not an IPv4 address, CIDR, [IPv6] or host name", entry, addr) }
+        return .{ error: strings.format("allow entry '{}': '{}' is not an IPv4 address, CIDR, [IPv6] or host name", entry, addr) }
       }
     }
-    array.push(&rules, r)
+    #push(&rules, r)
   }
-  out := mem.push_array<AllowRule>(arena, rules.items.len)
-  _ = slice.copy(out, rules.items)
-  return .{ rules: out }
+  return .{ rules: rules[..] }
 }
 
 // Whether the connector may dial `host:port`, given the IPv4 addresses `host` resolved to.

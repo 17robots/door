@@ -3,13 +3,12 @@
 
 use "core/parse"
 use json "heap/encoding/json"
-use "heap/mem"
 use "heap/strings"
 use "std/console"
 use "std/fs"
 use core "../core"
 
-fn cmd_server(arena: *mem.Arena, args: []const str) i32 {
+fn cmd_server(args: []const str) i32 in region {
   port := port_flag(args, "--port", "9200")
   tport := port_flag(args, "--tunnel-port", "9202")
   if port == 0 || tport == 0 {
@@ -26,7 +25,7 @@ fn cmd_server(arena: *mem.Arena, args: []const str) i32 {
     console.eprintln("error: --bind {}: cannot listen on that address (no interface on this host has it?)", bind_addr)
     return 2
   }
-  bind_host := core.bind_url_host(arena, &bind)
+  bind_host := core.bind_url_host(&bind)
   state_path := find_flag(args, "--state", ".door/gateway.db")
   cfg_file := find_flag(args, "--config", "")
   cport_i := parse.value<i64>(find_flag(args, "--connector-port", "9203")) catch -1
@@ -40,17 +39,17 @@ fn cmd_server(arena: *mem.Arena, args: []const str) i32 {
     console.eprintln("error: --connector-heartbeat must be 1-300 seconds")
     return 2
   }
-  tls_cert := find_flag(args, "--tls-cert", env_or(arena, "DOOR_TLS_CERT", ""))
-  tls_key := find_flag(args, "--tls-key", env_or(arena, "DOOR_TLS_KEY", ""))
+  tls_cert := find_flag(args, "--tls-cert", env_or("DOOR_TLS_CERT", ""))
+  tls_key := find_flag(args, "--tls-key", env_or("DOOR_TLS_KEY", ""))
   dev_mode := has_flag(args, "--dev")
   ui_on := (has_flag(args, "--ui") || dev_mode) && !has_flag(args, "--no-ui")
   // The admin token may come from the environment so it stays out of the process arguments.
-  admin_tok := find_flag(args, "--admin-token", env_or(arena, "DOOR_ADMIN_TOKEN", ""))
+  admin_tok := find_flag(args, "--admin-token", env_or("DOOR_ADMIN_TOKEN", ""))
   if admin_tok.len == 0 && dev_mode { admin_tok = "door-dev-admin" }
   dial_addr := find_flag(args, "--dial-addr", "")
   dial_pub := find_flag(args, "--dial-ca-pubkey", "")
   if dial_pub.len == 0 && dial_addr.len > 0 {
-    dial_pub = core.fetch_dial_ca_pubkey(arena, dial_addr)
+    dial_pub = core.fetch_dial_ca_pubkey(dial_addr)
     if dial_pub.len > 0 {
       console.println("door: loaded Ed25519 Root CA public key from dial ({})", dial_addr)
     }
@@ -61,7 +60,7 @@ fn cmd_server(arena: *mem.Arena, args: []const str) i32 {
     return 2
   }
 
-  store := core.open_door_store(arena, state_path) catch {
+  store := core.open_door_store(state_path) catch {
     console.eprintln("error: failed to open door store '{}'", state_path)
     return 1
   }
@@ -69,7 +68,7 @@ fn cmd_server(arena: *mem.Arena, args: []const str) i32 {
 
   anchor := find_flag(args, "--audit-anchor", "")
   if anchor.len > 0 {
-    core.set_audit_anchor_path(&store, arena, anchor) catch {
+    core.set_audit_anchor_path(&store, anchor) catch {
       console.eprintln("error: cannot initialise audit anchor file '{}'", anchor)
       return 1
     }
@@ -79,14 +78,14 @@ fn cmd_server(arena: *mem.Arena, args: []const str) i32 {
     // A state DB that was once run with --dev must not keep accepting `door-dev-admin`.
     revoked := core.revoke_dev_admin_token(&store) catch 0
     if revoked > 0 {
-      _ = core.record_door_audit(arena, &store, "system", "token_revoke", "admin", "ok", "well-known --dev admin token revoked on non-dev start") catch {}
+      _ = core.record_door_audit(&store, "system", "token_revoke", "admin", "ok", "well-known --dev admin token revoked on non-dev start") catch {}
       console.println("door: revoked the well-known --dev admin token left in '{}'", state_path)
     }
   }
 
   if admin_tok.len > 0 {
     // A revoked admin token stays revoked across restarts; only a new value replaces it.
-    installed := core.install_admin_token(arena, &store, admin_tok) catch {
+    installed := core.install_admin_token(&store, admin_tok) catch {
       console.eprintln("error: failed to store the admin token in '{}'", state_path)
       return 1
     }
@@ -106,16 +105,16 @@ fn cmd_server(arena: *mem.Arena, args: []const str) i32 {
 
   cfg_roles: []core.RoleSpec
   if cfg_file.len > 0 {
-    loaded := core.load_door_config_file(arena, cfg_file)
+    loaded := core.load_door_config_file(cfg_file)
     if !loaded.ok {
       console.eprintln("error: invalid config '{}': {}", cfg_file, loaded.error)
       return 1
     }
-    _ = core.sync_config_connectors(arena, &store, loaded.config.connectors, cfg_file) catch {
+    _ = core.sync_config_connectors(&store, loaded.config.connectors, cfg_file) catch {
       console.eprintln("error: failed to apply connectors from '{}'", cfg_file)
       return 1
     }
-    sync_res := core.sync_config_targets(arena, &store, loaded.config.targets, cfg_file) catch {
+    sync_res := core.sync_config_targets(&store, loaded.config.targets, cfg_file) catch {
       console.eprintln("error: failed to apply targets from '{}'", cfg_file)
       return 1
     }
@@ -139,13 +138,13 @@ fn cmd_server(arena: *mem.Arena, args: []const str) i32 {
   return 0
 }
 
-fn cmd_targets(arena: *mem.Arena, args: []const str) i32 {
+fn cmd_targets(args: []const str) i32 in region {
   sub := if args.len > 0 { args[0] } else { "list" }
-  srv := resolve_server(arena, args)
-  tok := resolve_token(arena, args)
-  cert := resolve_cert_b64(arena, args)
+  srv := resolve_server(args)
+  tok := resolve_token(args)
+  cert := resolve_cert_b64(args)
   if sub == "list" {
-    resp := core.door_api_request(arena, srv, tok, cert, "GET", "/v1/targets", "") catch { return 1 }
+    resp := core.door_api_request(srv, tok, cert, "GET", "/v1/targets", "") catch { return 1 }
     console.println("{}", resp.body)
     return if resp.ok { 0 } else { 1 }
   }
@@ -158,68 +157,68 @@ fn cmd_targets(arena: *mem.Arena, args: []const str) i32 {
     roles := find_flag(args, "--roles", "admin")
     via := find_flag(args, "--via", "")
     ra := if has_flag(args, "--require-approval") { "true" } else { "false" }
-    body := strings.format(arena, "{{\"name\":{},\"protocol\":{},\"address\":{},\"allowed_roles\":{},\"require_approval\":{},\"record_session\":true,\"via\":{}}}", json.write_string(arena, args[1]), json.write_string(arena, proto), json.write_string(arena, args[2]), json.write_string(arena, roles), ra, json.write_string(arena, via))
-    resp := core.door_api_request(arena, srv, tok, cert, "POST", "/v1/targets", body) catch { return 1 }
+    body := strings.format("{{\"name\":{},\"protocol\":{},\"address\":{},\"allowed_roles\":{},\"require_approval\":{},\"record_session\":true,\"via\":{}}}", json.write_string(args[1]), json.write_string(proto), json.write_string(args[2]), json.write_string(roles), ra, json.write_string(via))
+    resp := core.door_api_request(srv, tok, cert, "POST", "/v1/targets", body) catch { return 1 }
     console.println("{}", resp.body)
     return if resp.ok { 0 } else { 1 }
   }
   if sub == "rm" && args.len >= 2 {
-    body := strings.format(arena, "{{\"name\":{}}}", json.write_string(arena, args[1]))
-    resp := core.door_api_request(arena, srv, tok, cert, "POST", "/v1/targets/delete", body) catch { return 1 }
+    body := strings.format("{{\"name\":{}}}", json.write_string(args[1]))
+    resp := core.door_api_request(srv, tok, cert, "POST", "/v1/targets/delete", body) catch { return 1 }
     console.println("{}", resp.body)
     return if resp.ok { 0 } else { 1 }
   }
   return 2
 }
 
-fn cmd_sessions(arena: *mem.Arena, args: []const str) i32 {
+fn cmd_sessions(args: []const str) i32 in region {
   sub := if args.len > 0 { args[0] } else { "list" }
-  srv := resolve_server(arena, args)
-  tok := resolve_token(arena, args)
+  srv := resolve_server(args)
+  tok := resolve_token(args)
   if sub == "list" {
-    resp := core.door_api_request(arena, srv, tok, "", "GET", "/v1/sessions", "") catch { return 1 }
+    resp := core.door_api_request(srv, tok, "", "GET", "/v1/sessions", "") catch { return 1 }
     console.println("{}", resp.body)
     return if resp.ok { 0 } else { 1 }
   }
   if sub == "kill" && args.len >= 2 {
-    resp := core.door_api_request(arena, srv, tok, "", "POST", strings.format(arena, "/v1/sessions/{}/terminate", args[1]), "{}") catch { return 1 }
+    resp := core.door_api_request(srv, tok, "", "POST", strings.format("/v1/sessions/{}/terminate", args[1]), "{}") catch { return 1 }
     console.println("{}", resp.body)
     return if resp.ok { 0 } else { 1 }
   }
   if sub == "recording" && args.len >= 2 {
-    resp := core.door_api_request(arena, srv, tok, "", "GET", strings.format(arena, "/v1/sessions/{}/recording", args[1]), "") catch { return 1 }
+    resp := core.door_api_request(srv, tok, "", "GET", strings.format("/v1/sessions/{}/recording", args[1]), "") catch { return 1 }
     console.println("{}", resp.body)
     return if resp.ok { 0 } else { 1 }
   }
   return 2
 }
 
-fn cmd_requests(arena: *mem.Arena, args: []const str) i32 {
+fn cmd_requests(args: []const str) i32 in region {
   sub := if args.len > 0 { args[0] } else { "list" }
-  srv := resolve_server(arena, args)
-  tok := resolve_token(arena, args)
+  srv := resolve_server(args)
+  tok := resolve_token(args)
   if sub == "list" {
-    resp := core.door_api_request(arena, srv, tok, "", "GET", "/v1/requests", "") catch { return 1 }
+    resp := core.door_api_request(srv, tok, "", "GET", "/v1/requests", "") catch { return 1 }
     console.println("{}", resp.body)
     return if resp.ok { 0 } else { 1 }
   }
   if sub == "show" && args.len >= 2 {
-    resp := core.door_api_request(arena, srv, tok, "", "GET", strings.format(arena, "/v1/requests/{}", args[1]), "") catch { return 1 }
+    resp := core.door_api_request(srv, tok, "", "GET", strings.format("/v1/requests/{}", args[1]), "") catch { return 1 }
     console.println("{}", resp.body)
     return if resp.ok { 0 } else { 1 }
   }
   if (sub == "approve" || sub == "deny") && args.len >= 2 {
-    resp := core.door_api_request(arena, srv, tok, "", "POST", strings.format(arena, "/v1/requests/{}/{}", args[1], sub), "{}") catch { return 1 }
+    resp := core.door_api_request(srv, tok, "", "POST", strings.format("/v1/requests/{}/{}", args[1], sub), "{}") catch { return 1 }
     console.println("{}", resp.body)
     return if resp.ok { 0 } else { 1 }
   }
   return 2
 }
 
-fn cmd_token(arena: *mem.Arena, args: []const str) i32 {
+fn cmd_token(args: []const str) i32 in region {
   sub := if args.len > 0 { args[0] } else { "list" }
-  srv := resolve_server(arena, args)
-  tok := resolve_token(arena, args)
+  srv := resolve_server(args)
+  tok := resolve_token(args)
   if sub == "create" {
     subj := find_flag(args, "--subject", "user")
     roles := find_flag(args, "--roles", "dba")
@@ -236,15 +235,15 @@ fn cmd_token(arena: *mem.Arena, args: []const str) i32 {
         console.eprintln("error: --ttl must be between 1 and {} seconds (use --no-expiry for a token that never expires)", core.MaxTokenTtlSecs)
         return 2
       }
-      ttl_part = strings.format(arena, "\"ttl_secs\":{}", ttl)
+      ttl_part = strings.format("\"ttl_secs\":{}", ttl)
     }
-    body := strings.format(arena, "{{\"subject\":{},\"roles\":{},{}}}", json.write_string(arena, subj), json.write_string(arena, roles), ttl_part)
-    resp := core.door_api_request(arena, srv, tok, "", "POST", "/v1/tokens", body) catch { return 1 }
+    body := strings.format("{{\"subject\":{},\"roles\":{},{}}}", json.write_string(subj), json.write_string(roles), ttl_part)
+    resp := core.door_api_request(srv, tok, "", "POST", "/v1/tokens", body) catch { return 1 }
     console.println("{}", resp.body)
     return if resp.ok { 0 } else { 1 }
   }
   if sub == "list" {
-    resp := core.door_api_request(arena, srv, tok, "", "GET", "/v1/tokens", "") catch { return 1 }
+    resp := core.door_api_request(srv, tok, "", "GET", "/v1/tokens", "") catch { return 1 }
     console.println("{}", resp.body)
     return if resp.ok { 0 } else { 1 }
   }
@@ -253,20 +252,20 @@ fn cmd_token(arena: *mem.Arena, args: []const str) i32 {
       console.eprintln("usage: door token revoke <token-id>")
       return 2
     }
-    resp := core.door_api_request(arena, srv, tok, "", "POST", strings.format(arena, "/v1/tokens/{}/revoke", args[1]), "{}") catch { return 1 }
+    resp := core.door_api_request(srv, tok, "", "POST", strings.format("/v1/tokens/{}/revoke", args[1]), "{}") catch { return 1 }
     console.println("{}", resp.body)
     return if resp.ok { 0 } else { 1 }
   }
   return 2
 }
 
-fn cmd_connector(arena: *mem.Arena, args: []const str) i32 {
+fn cmd_connector(args: []const str) i32 in region {
   sub := if args.len > 0 { args[0] } else { "list" }
-  if sub == "run" { return cmd_connector_run(arena, args[1..]) }
-  srv := resolve_server(arena, args)
-  tok := resolve_token(arena, args)
+  if sub == "run" { return cmd_connector_run(args[1..]) }
+  srv := resolve_server(args)
+  tok := resolve_token(args)
   if sub == "list" {
-    resp := core.door_api_request(arena, srv, tok, "", "GET", "/v1/connectors", "") catch { return 1 }
+    resp := core.door_api_request(srv, tok, "", "GET", "/v1/connectors", "") catch { return 1 }
     console.println("{}", resp.body)
     return if resp.ok { 0 } else { 1 }
   }
@@ -276,11 +275,11 @@ fn cmd_connector(arena: *mem.Arena, args: []const str) i32 {
       return 2
     }
     body := if has_flag(args, "--roles") {
-      strings.format(arena, "{{\"name\":{},\"roles\":{}}}", json.write_string(arena, args[1]), json.write_string(arena, find_flag(args, "--roles", "")))
+      strings.format("{{\"name\":{},\"roles\":{}}}", json.write_string(args[1]), json.write_string(find_flag(args, "--roles", "")))
     } else {
-      strings.format(arena, "{{\"name\":{}}}", json.write_string(arena, args[1]))
+      strings.format("{{\"name\":{}}}", json.write_string(args[1]))
     }
-    resp := core.door_api_request(arena, srv, tok, "", "POST", "/v1/connectors", body) catch { return 1 }
+    resp := core.door_api_request(srv, tok, "", "POST", "/v1/connectors", body) catch { return 1 }
     console.println("{}", resp.body)
     return if resp.ok { 0 } else { 1 }
   }
@@ -289,7 +288,7 @@ fn cmd_connector(arena: *mem.Arena, args: []const str) i32 {
       console.eprintln("usage: door connector revoke <name>")
       return 2
     }
-    resp := core.door_api_request(arena, srv, tok, "", "POST", strings.format(arena, "/v1/connectors/{}/revoke", args[1]), "{}") catch { return 1 }
+    resp := core.door_api_request(srv, tok, "", "POST", strings.format("/v1/connectors/{}/revoke", args[1]), "{}") catch { return 1 }
     console.println("{}", resp.body)
     return if resp.ok { 0 } else { 1 }
   }
@@ -299,8 +298,8 @@ fn cmd_connector(arena: *mem.Arena, args: []const str) i32 {
       return 2
     }
     roles := if args.len >= 3 && !strings.starts_with(args[2], "--") { args[2] } else { "" }
-    body := strings.format(arena, "{{\"roles\":{}}}", json.write_string(arena, roles))
-    resp := core.door_api_request(arena, srv, tok, "", "POST", strings.format(arena, "/v1/connectors/{}/roles", args[1]), body) catch { return 1 }
+    body := strings.format("{{\"roles\":{}}}", json.write_string(roles))
+    resp := core.door_api_request(srv, tok, "", "POST", strings.format("/v1/connectors/{}/roles", args[1]), body) catch { return 1 }
     console.println("{}", resp.body)
     return if resp.ok { 0 } else { 1 }
   }
@@ -309,7 +308,7 @@ fn cmd_connector(arena: *mem.Arena, args: []const str) i32 {
 }
 
 // The connector token, from a 0600 file or an environment variable, never from argv.
-fn read_connector_token(arena: *mem.Arena, args: []const str) str {
+fn read_connector_token(args: []const str) str in region {
   if has_flag(args, "--token") {
     console.eprintln("error: connector tokens are never accepted on the command line; use DOOR_CONNECTOR_TOKEN or --token-file FILE")
     return ""
@@ -324,32 +323,32 @@ fn read_connector_token(arena: *mem.Arena, args: []const str) str {
       console.eprintln("error: --token-file '{}' is readable or writable by group/others; chmod 600 it", file)
       return ""
     }
-    raw := fs.read_text_bounded(arena, file, 4096) catch ""
+    raw := fs.read_text_bounded(file, 4096) catch ""
     t := strings.trim(raw)
     if t.len == 0 { console.eprintln("error: --token-file '{}' is empty", file) }
     return t
   }
-  t := env_or(arena, "DOOR_CONNECTOR_TOKEN", "")
+  t := env_or("DOOR_CONNECTOR_TOKEN", "")
   if t.len == 0 { console.eprintln("error: no connector token: set DOOR_CONNECTOR_TOKEN or pass --token-file FILE (mode 0600)") }
   return t
 }
 
-fn cmd_connector_run(arena: *mem.Arena, args: []const str) i32 {
-  gw := find_flag(args, "--gateway", env_or(arena, "DOOR_CONNECTOR_GATEWAY", ""))
+fn cmd_connector_run(args: []const str) i32 in region {
+  gw := find_flag(args, "--gateway", env_or("DOOR_CONNECTOR_GATEWAY", ""))
   if gw.len == 0 || core.host_of(gw).len == 0 || !strings.contains(gw, ":") {
     console.eprintln("usage: door connector run --gateway HOST:PORT --allow [udp:]CIDR|IP|HOST:PORTS,... [--client-tunnels [udp:]TARGET=127.0.0.1:PORT,...] [--token-file F] [--ca F | --pin sha256:HEX] [--insecure-dev]")
     return 2
   }
-  token := read_connector_token(arena, args)
+  token := read_connector_token(args)
   if token.len == 0 { return 2 }
-  allow_text := find_flag(args, "--allow", env_or(arena, "DOOR_CONNECTOR_ALLOW", ""))
-  allow := core.parse_allowlist(arena, allow_text)
+  allow_text := find_flag(args, "--allow", env_or("DOOR_CONNECTOR_ALLOW", ""))
+  allow := core.parse_allowlist(allow_text)
   if allow.error.len > 0 {
     console.eprintln("error: --allow: {}", allow.error)
     return 2
   }
-  ct_text := find_flag(args, "--client-tunnels", env_or(arena, "DOOR_CONNECTOR_CLIENT_TUNNELS", ""))
-  cts := core.parse_client_tunnels(arena, ct_text)
+  ct_text := find_flag(args, "--client-tunnels", env_or("DOOR_CONNECTOR_CLIENT_TUNNELS", ""))
+  cts := core.parse_client_tunnels(ct_text)
   if cts.error.len > 0 {
     console.eprintln("error: --client-tunnels: {}", cts.error)
     return 2
@@ -365,7 +364,7 @@ fn cmd_connector_run(arena: *mem.Arena, args: []const str) i32 {
   if insecure {
     console.eprintln("door connector: WARNING: --insecure-dev: talking to the gateway over plain TCP (no TLS)")
   }
-  agent := mem.push<core.ConnectorAgent>(arena)
+  agent := #alloc(core.ConnectorAgent)
   core.connector_agent_init(agent, .{
     gateway: gw,
     token: token,
@@ -375,7 +374,7 @@ fn cmd_connector_run(arena: *mem.Arena, args: []const str) i32 {
     max_backoff_secs: max_backoff,
     client_tunnels: cts.items,
   })
-  berr := core.connector_client_tunnels_bind(arena, agent)
+  berr := core.connector_client_tunnels_bind(agent)
   if berr.len > 0 {
     console.eprintln("error: {}", berr)
     return 1
@@ -384,29 +383,29 @@ fn cmd_connector_run(arena: *mem.Arena, args: []const str) i32 {
     console.println("door connector {}: dialing gateway {} (outbound only; this process listens on no port)", core.door_version(), gw)
   } else {
     for i in 0..cts.items.len {
-      console.println("door connector: client tunnel {} (sessions ride the gateway link)", core.client_tunnel_text(arena, &cts.items[i]))
+      console.println("door connector: client tunnel {} (sessions ride the gateway link)", core.client_tunnel_text(&cts.items[i]))
     }
     console.println("door connector {}: dialing gateway {} (outbound only; listens only on its client tunnels' loopback ports)", core.door_version(), gw)
   }
-  return core.run_connector(arena, agent)
+  return core.run_connector(agent)
 }
 
-fn cmd_audit(arena: *mem.Arena, args: []const str) i32 {
-  srv := resolve_server(arena, args)
-  tok := resolve_token(arena, args)
+fn cmd_audit(args: []const str) i32 in region {
+  srv := resolve_server(args)
+  tok := resolve_token(args)
   if args.len > 0 && args[0] == "reanchor" {
     confirm := find_flag(args, "--confirm", "")
     if confirm.len == 0 {
       console.eprintln("usage: door audit reanchor --confirm <head_hash>   (head_hash from `door audit --verify`)")
       return 2
     }
-    body := strings.format(arena, "{{\"confirm_head_hash\":{}}}", json.write_string(arena, confirm))
-    rr := core.door_api_request(arena, srv, tok, "", "POST", "/v1/audit/reanchor", body) catch { return 1 }
+    body := strings.format("{{\"confirm_head_hash\":{}}}", json.write_string(confirm))
+    rr := core.door_api_request(srv, tok, "", "POST", "/v1/audit/reanchor", body) catch { return 1 }
     console.println("{}", rr.body)
     return if rr.ok { 0 } else { 1 }
   }
   path := if has_flag(args, "--verify") { "/v1/audit/verify" } else { "/v1/audit" }
-  resp := core.door_api_request(arena, srv, tok, "", "GET", path, "") catch { return 1 }
+  resp := core.door_api_request(srv, tok, "", "GET", path, "") catch { return 1 }
   console.println("{}", resp.body)
   return if resp.ok { 0 } else { 1 }
 }

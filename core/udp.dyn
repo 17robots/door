@@ -29,7 +29,6 @@ use "core/bytes"
 use "core/io"
 use "core/slice"
 use "core/sync/atomic"
-use "heap/mem"
 use "heap/strings"
 use "std/console"
 use "std/net/socket"
@@ -356,20 +355,20 @@ pub struct UdpRelayResult {
 // framed stream `up` or (up_fd >= 0) a connected UDP socket, until either side ends or is
 // cut (kill switch, deadline, connector gone). With `record`, keeps bounded printable
 // transcripts of both directions.
-pub fn udp_relay(arena: *mem.Arena, client: *DoorStream, up: *DoorStream, up_fd: isize, record: bool) UdpRelayResult {
+pub fn udp_relay(client: *DoorStream, up: *DoorStream, up_fd: isize, record: bool) UdpRelayResult in region {
   stop := atomic.AtomicU32{}
   atomic.store_u32(&stop, 0, atomic.SeqCst)
   empty: []u8
   rec_in := empty
   rec_out := empty
   if record {
-    rec_in = mem.push_bytes(arena, 8192)
-    rec_out = mem.push_bytes(arena, 8192)
+    rec_in = #alloc([]u8, 8192)
+    rec_out = #alloc([]u8, 8192)
   }
   p_in := UdpPump{ lock: sync.mutex(), src: client, src_fd: -1, dst: up, dst_fd: up_fd, stop: &stop, record: record, rec_buf: rec_in }
   p_out := UdpPump{ lock: sync.mutex(), src: up, src_fd: up_fd, dst: client, dst_fd: -1, stop: &stop, record: record, rec_buf: rec_out }
   sync.lock(&p_in.lock)
-  th := posix.spawn<UdpPump>(arena, udp_pump_loop, &p_in, .{ stack_size: 256 * mem.KiB }) catch nil
+  th := posix.spawn<UdpPump>(udp_pump_loop, &p_in, .{ stack_size: 256 * 1024 }) catch nil
   sync.unlock(&p_in.lock)
   if th == nil {
     stream_shutdown(client)
@@ -415,7 +414,7 @@ pub struct UdpPeer {
   pending_len: usize,
 }
 
-pub struct UdpPeerTable {
+pub nocopy struct UdpPeerTable {
   lock: sync.Mutex,
   cond: sync.Condition,
   // The local UDP socket replies are sent from.
@@ -425,6 +424,17 @@ pub struct UdpPeerTable {
   // Tunnels that have ended (any reason).
   finished: u32,
   peers: [64]UdpPeer,
+  workers: [64]UdpPeerSlot,
+}
+
+pub fn udp_peer_table_close(t: *UdpPeerTable) {
+  for i in 0..t.workers.len {
+    if t.workers[i].thread != nil {
+      _ = posix.join(t.workers[i].thread) catch {}
+      t.workers[i].thread = nil
+    }
+    release_region(&t.workers[i].alloc.mem)
+  }
 }
 
 pub const UdpOfferSent: u8 = 0
@@ -601,8 +611,9 @@ pub fn udp_peer_find_and_offer(t: *UdpPeerTable, addr: *const socket.Address, da
   return idx
 }
 
-struct UdpPeerCtx {
-  arena: *mem.Arena,
+nocopy struct UdpPeerSlot {
+  thread: *posix.Thread,
+  alloc: SlotMem,
   t: *UdpPeerTable,
   idx: usize,
   addr: socket.Address,
@@ -613,7 +624,6 @@ struct UdpPeerCtx {
   // Set for a connector's UDP client tunnel: the session is opened over its gateway link.
   agent: *ConnectorAgent,
   target: str,
-  ready_lock: sync.Mutex,
 }
 
 // Moves the datagrams held while the tunnel opened onto it, then marks the peer Ready.
@@ -656,95 +666,93 @@ fn udp_peer_reply(t: *UdpPeerTable, idx: usize, to: *const socket.Address, dec: 
   }
 }
 
-fn udp_peer_thread(ctx: *UdpPeerCtx) {
-  sync.lock(&ctx.ready_lock)
-  sync.unlock(&ctx.ready_lock)
-  arena := ctx.arena
+fn udp_peer_thread(ctx: *UdpPeerSlot) {
   t := ctx.t
   idx := ctx.idx
-  mem.arena_transfer(arena)
-  defer thread_arena_release(arena)
 
-  gw := DoorStream{}
-  opened := false
-  err_text: str = ""
-  acquired := false
-  if ctx.agent != nil {
-    agent := ctx.agent
-    err_text = agent_client_acquire(arena, agent)
-    if err_text.len == 0 {
-      acquired = true
-      err_text = agent_client_open(arena, agent, ctx.target, "udp", &gw)
-      opened = err_text.len == 0
-    }
-    if opened {
-      _ = atomic.fetch_add_u32(&agent.client_opened, 1, atomic.SeqCst)
-      agent_log(agent, strings.format(arena, "client tunnel udp:{}: open for {}", ctx.target, udp_addr_text(arena, &ctx.addr)))
+  region {
+    gw: DoorStream
+    opened := false
+    err_text: str = ""
+    acquired := false
+    if ctx.agent != nil {
+      agent := ctx.agent
+      err_text = agent_client_acquire(agent)
+      if err_text.len == 0 {
+        acquired = true
+        err_text = agent_client_open(agent, ctx.target, "udp", &gw)
+        opened = err_text.len == 0
+      }
+      if opened {
+        _ = atomic.fetch_add_u32(&agent.client_opened, 1, atomic.SeqCst)
+        agent_log(agent, strings.format("client tunnel udp:{}: open for {}", ctx.target, udp_addr_text(&ctx.addr)))
+      } else {
+        _ = atomic.fetch_add_u32(&agent.client_refused, 1, atomic.SeqCst)
+        agent_log(agent, strings.format("client tunnel udp:{}: refused: {}", ctx.target, err_text))
+        err_text = ""
+      }
     } else {
-      _ = atomic.fetch_add_u32(&agent.client_refused, 1, atomic.SeqCst)
-      agent_log(agent, strings.format(arena, "client tunnel udp:{}: refused: {}", ctx.target, err_text))
-      err_text = ""
+      conn_ok := true
+      gconn := dial_host_port(ctx.tunnel_addr) catch {
+        conn_ok = false
+        break .{}
+      }
+      if conn_ok {
+        stream_init_plain(&gw, gconn)
+        opened = true
+        err_text = tunnel_client_handshake(&gw, ctx.tunnel_addr, ctx.session_id, ctx.grant, ctx.tls_opts, "udp")
+      } else {
+        err_text = strings.format("cannot reach the tunnel port {}", ctx.tunnel_addr)
+      }
     }
-  } else {
-    conn_ok := true
-    gconn := dial_host_port(arena, ctx.tunnel_addr) catch {
-      conn_ok = false
-      break .{}
+    if err_text.len > 0 {
+      console.eprintln("door udp tunnel (session={}): {}", ctx.session_id, err_text)
+    } else if opened && udp_peer_flush(t, idx, &gw) {
+      dec := UdpFrameDecoder{}
+      rbuf: [16384]u8
+      for {
+        n := stream_read(&gw, rbuf[..]) catch 0
+        if n == 0 { break }
+        udp_peer_reply(t, idx, &ctx.addr, &dec, rbuf[..n])
+      }
     }
-    if conn_ok {
-      stream_init_plain(&gw, gconn)
-      opened = true
-      err_text = tunnel_client_handshake(arena, &gw, ctx.tunnel_addr, ctx.session_id, ctx.grant, ctx.tls_opts, "udp")
-    } else {
-      err_text = strings.format(arena, "cannot reach the tunnel port {}", ctx.tunnel_addr)
-    }
-  }
-  if err_text.len > 0 {
-    console.eprintln("door udp tunnel (session={}): {}", ctx.session_id, err_text)
-  } else if opened && udp_peer_flush(t, idx, &gw) {
-    dec := UdpFrameDecoder{}
-    rbuf: [16384]u8
-    for {
-      n := stream_read(&gw, rbuf[..]) catch 0
-      if n == 0 { break }
-      udp_peer_reply(t, idx, &ctx.addr, &dec, rbuf[..n])
-    }
-  }
 
-  // Stop the main loop writing to the stream, then free it.
-  sync.lock(&t.lock)
-  t.peers[idx].state = UdpPeerClosing
-  t.peers[idx].stream = nil
-  for t.peers[idx].writing {
-    _ = sync.condition_wait_timeout(&t.cond, &t.lock, 100 * time.Millisecond) catch .TimedOut
+    // Stop the main loop writing to the stream, then free it.
+    sync.lock(&t.lock)
+    t.peers[idx].state = UdpPeerClosing
+    t.peers[idx].stream = nil
+    for t.peers[idx].writing {
+      _ = sync.condition_wait_timeout(&t.cond, &t.lock, 100 * time.Millisecond) catch .TimedOut
+    }
+    sync.unlock(&t.lock)
+    if opened { stream_close(&gw) }
+    if acquired { agent_client_release(ctx.agent) }
+    udp_peer_release(t, idx)
   }
-  sync.unlock(&t.lock)
-  if opened { stream_close(&gw) }
-  if acquired { agent_client_release(ctx.agent) }
-  udp_peer_release(t, idx)
-  return
 }
 
 // Starts the tunnel of claimed peer `idx` as a client session of connector `agent` to
 // `target`, on a new thread. False (and the slot freed) when no thread could be started.
 pub fn udp_peer_spawn_client(t: *UdpPeerTable, idx: isize, agent: *ConnectorAgent, target: str) bool {
   if idx < 0 { return false }
-  a := thread_arena_alloc()
-  ctx := mem.push<UdpPeerCtx>(a)
-  ctx.arena = a
+  u := #cast(usize, idx)
+  ctx := &t.workers[u]
+  if ctx.thread != nil {
+    _ = posix.join(ctx.thread) catch {}
+    ctx.thread = nil
+    #clear(&ctx.alloc.mem)
+  }
   ctx.t = t
-  ctx.idx = #cast(usize, idx)
+  ctx.idx = u
   sync.lock(&t.lock)
-  ctx.addr = t.peers[ctx.idx].addr
+  ctx.addr = t.peers[u].addr
   sync.unlock(&t.lock)
   ctx.agent = agent
-  ctx.target = strings.clone(a, target)
-  ctx.ready_lock = sync.mutex()
-  sync.lock(&ctx.ready_lock)
-  th := posix.spawn<UdpPeerCtx>(a, udp_peer_thread, ctx, .{ stack_size: 256 * mem.KiB }) catch nil
-  sync.unlock(&ctx.ready_lock)
-  if th == nil {
-    thread_arena_release(a)
+  in ctx.alloc.mem {
+    ctx.target = #clone(target)
+    ctx.thread = posix.spawn<UdpPeerSlot>(udp_peer_thread, ctx, .{ stack_size: 256 * 1024 }) catch nil
+  }
+  if ctx.thread == nil {
     udp_peer_abandon(t, idx)
     return false
   }
@@ -762,25 +770,27 @@ pub fn udp_peer_spawn(
   tls_opts: *const ClientTlsOpts,
 ) bool {
   if idx < 0 { return false }
-  a := thread_arena_alloc()
-  ctx := mem.push<UdpPeerCtx>(a)
-  ctx.arena = a
+  u := #cast(usize, idx)
+  ctx := &t.workers[u]
+  if ctx.thread != nil {
+    _ = posix.join(ctx.thread) catch {}
+    ctx.thread = nil
+    #clear(&ctx.alloc.mem)
+  }
   ctx.t = t
-  ctx.idx = #cast(usize, idx)
+  ctx.idx = u
   sync.lock(&t.lock)
-  ctx.addr = t.peers[ctx.idx].addr
+  ctx.addr = t.peers[u].addr
   sync.unlock(&t.lock)
-  ctx.tunnel_addr = strings.clone(a, tunnel_addr)
-  ctx.session_id = strings.clone(a, session_id)
-  ctx.grant = strings.clone(a, grant_token)
   ctx.tls_opts = tls_opts
   ctx.agent = nil
-  ctx.ready_lock = sync.mutex()
-  sync.lock(&ctx.ready_lock)
-  th := posix.spawn<UdpPeerCtx>(a, udp_peer_thread, ctx, .{ stack_size: 256 * mem.KiB }) catch nil
-  sync.unlock(&ctx.ready_lock)
-  if th == nil {
-    thread_arena_release(a)
+  in ctx.alloc.mem {
+    ctx.tunnel_addr = #clone(tunnel_addr)
+    ctx.session_id = #clone(session_id)
+    ctx.grant = #clone(grant_token)
+    ctx.thread = posix.spawn<UdpPeerSlot>(udp_peer_thread, ctx, .{ stack_size: 256 * 1024 }) catch nil
+  }
+  if ctx.thread == nil {
     udp_peer_abandon(t, idx)
     return false
   }
@@ -811,9 +821,9 @@ pub fn udp_local_recv(fd: isize, buf: []u8, from: *socket.Address, timeout_ns: i
   return .{ count: n, ok: true }
 }
 
-pub fn udp_addr_text(arena: *mem.Arena, a: *const socket.Address) str {
+pub fn udp_addr_text(a: *const socket.Address) str in region {
   ip := socket.address_ip(a)
-  buf := mem.push_bytes(arena, 64)
-  t := socket.ip_text(buf, ip)
-  return strings.format(arena, "{}:{}", t, ip.port)
+  buf: [64]u8
+  t := socket.ip_text(buf[..], ip)
+  return strings.format("{}:{}", t, ip.port)
 }
