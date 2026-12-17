@@ -197,8 +197,7 @@ fn tunnel_pipe_loop(p: *TunnelPipe) {
 
 nocopy struct TunnelConnSlot {
   in_use: bool,
-  thread: *posix.Thread,
-  alloc: SlotMem,
+  alloc: SlotThread,
   ts: *TunnelServer,
   client: net.Connection,
 }
@@ -318,6 +317,7 @@ struct OriginSession {
 pub fn tunnel_recheck_connector_sessions(ts: *TunnelServer) usize in region {
   if ts == nil { return 0 }
   live: [..]OriginSession
+  #reserve(&live, ts.slots.len)
   sync.lock(&ts.slots_lock)
   for i in 0..ts.slots.len {
     sl := &ts.slots[i]
@@ -633,18 +633,14 @@ fn tunnel_accept_loop(ts: *TunnelServer) {
       continue
     }
     s := &ts.conn_slots[#cast(usize, slot_idx)]
-    if s.thread != nil {
-      _ = posix.join(s.thread) catch {}
-      s.thread = nil
-      #clear(&s.alloc.mem)
-    }
+    slot_thread_reset(&s.alloc)
     s.ts = ts
     s.client = client
     _ = atomic.fetch_add_u32(&ts.active_conns, 1, atomic.SeqCst)
     in s.alloc.mem {
-      s.thread = posix.spawn<TunnelConnSlot>(tunnel_handle_conn, s, .{ stack_size: 256 * 1024 }) catch nil
+      s.alloc.thread = posix.spawn<TunnelConnSlot>(tunnel_handle_conn, s, .{ stack_size: 256 * 1024 }) catch nil
     }
-    if s.thread == nil {
+    if s.alloc.thread == nil {
       _ = atomic.fetch_sub_u32(&ts.active_conns, 1, atomic.SeqCst)
       sync.lock(&ts.conn_lock)
       s.in_use = false
@@ -731,11 +727,7 @@ pub fn stop_tunnel_server(ts: *TunnelServer) {
     time.sleep(10 * time.Millisecond)
   }
   for i in 0..ts.conn_slots.len {
-    if ts.conn_slots[i].thread != nil {
-      _ = posix.join(ts.conn_slots[i].thread) catch {}
-      ts.conn_slots[i].thread = nil
-    }
-    release_region(&ts.conn_slots[i].alloc.mem)
+    slot_thread_release(&ts.conn_slots[i].alloc)
   }
   net.listener_close(&ts.listener)
 }
@@ -760,7 +752,7 @@ fn local_tunnel_serve(
   stream_init_plain(&gw, gconn)
   defer stream_close(&gw)
   herr := tunnel_client_handshake(&gw, tunnel_addr, session_id, grant_token, tls_opts, "")
-  if herr.len > 0 {
+  if herr != "" {
     console.eprintln("door tunnel: {}", herr)
     fail .PermissionDenied
   }
@@ -844,11 +836,7 @@ pub fn local_tunnels_init(lt: *LocalTunnels) {
 
 pub fn local_tunnels_close(lt: *LocalTunnels) {
   for i in 0..lt.slots.len {
-    if lt.slots[i].thread != nil {
-      _ = posix.join(lt.slots[i].thread) catch {}
-      lt.slots[i].thread = nil
-    }
-    release_region(&lt.slots[i].alloc.mem)
+    slot_thread_release(&lt.slots[i].alloc)
   }
 }
 
@@ -862,8 +850,7 @@ pub fn local_tunnels_served(lt: *LocalTunnels) u32 {
 
 nocopy struct LocalTunnelSlot {
   in_use: bool,
-  thread: *posix.Thread,
-  alloc: SlotMem,
+  alloc: SlotThread,
   lt: *LocalTunnels,
   conn: net.Connection,
   tunnel_addr: str,
@@ -921,11 +908,7 @@ pub fn local_tunnel_spawn(
     return false
   }
   s := &lt.slots[#cast(usize, slot_idx)]
-  if s.thread != nil {
-    _ = posix.join(s.thread) catch {}
-    s.thread = nil
-    #clear(&s.alloc.mem)
-  }
+  slot_thread_reset(&s.alloc)
   s.lt = lt
   s.conn = c
   s.tls_opts = tls_opts
@@ -934,9 +917,9 @@ pub fn local_tunnel_spawn(
     s.tunnel_addr = #clone(tunnel_addr)
     s.session_id = #clone(session_id)
     s.grant = #clone(grant_token)
-    s.thread = posix.spawn<LocalTunnelSlot>(local_tunnel_thread, s, .{ stack_size: 256 * 1024 }) catch nil
+    s.alloc.thread = posix.spawn<LocalTunnelSlot>(local_tunnel_thread, s, .{ stack_size: 256 * 1024 }) catch nil
   }
-  if s.thread == nil {
+  if s.alloc.thread == nil {
     _ = atomic.fetch_sub_u32(&lt.active, 1, atomic.SeqCst)
     sync.lock(&lt.lock)
     s.in_use = false

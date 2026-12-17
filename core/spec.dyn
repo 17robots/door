@@ -183,6 +183,9 @@ pub fn parse_door_config_source(src: str) DoorLoadResult in region {
     return .{ ok: false, error: "'targets' must be a table" }
   }
   if !dcf.is_missing(tnode) {
+    // Match the API: a target without allowed_roles is admin-only, never open to all.
+    default_admin := #alloc([]str, 1)
+    default_admin[0] = "admin"
     it := tnode.first
     for it != nil {
       if dcf.kind(it) != .Table || it.key.len == 0 {
@@ -194,13 +197,6 @@ pub fn parse_door_config_source(src: str) DoorLoadResult in region {
         return .{ ok: false, error: strings.format("target '{}' missing 'address'", it.key) }
       }
       roles := fr_str_list(&r, it, "allowed_roles")
-      allowed := roles.items
-      if !roles.present {
-        // Match the API: a target without allowed_roles is admin-only, never open to all.
-        dflt := #alloc([]str, 1)
-        dflt[0] = "admin"
-        allowed = dflt
-      }
       via := fr_str_list(&r, it, "via")
       if r.error.len == 0 {
         for v in via.items {
@@ -212,19 +208,23 @@ pub fn parse_door_config_source(src: str) DoorLoadResult in region {
           return .{ ok: false, error: strings.format("target '{}': address '{}' must be host:port", it.key, addr) }
         }
       }
-      spec := TargetSpec{
-        name: it.key,
-        protocol: fr_str(&r, it, "protocol", "tcp"),
-        address: addr,
-        description: fr_str(&r, it, "description", ""),
-        max_session_secs: fr_int_range(&r, it, "max_session_secs", 3600, 1, MaxSessionSecs),
-        require_approval: fr_bool(&r, it, "require_approval", false),
-        record_session: fr_bool(&r, it, "record_session", true),
-        allowed_roles: allowed,
-        via: via.items,
-      }
+      protocol := fr_str(&r, it, "protocol", "tcp")
+      description := fr_str(&r, it, "description", "")
+      max_session_secs := fr_int_range(&r, it, "max_session_secs", 3600, 1, MaxSessionSecs)
+      require_approval := fr_bool(&r, it, "require_approval", false)
+      record_session := fr_bool(&r, it, "record_session", true)
       if r.error.len > 0 { return .{ ok: false, error: r.error } }
-      #push(&tlist, spec)
+      #push(&tlist, .{
+        name: it.key,
+        protocol: protocol,
+        address: addr,
+        description: description,
+        max_session_secs: max_session_secs,
+        require_approval: require_approval,
+        record_session: record_session,
+        allowed_roles: if roles.present { roles.items } else { default_admin },
+        via: via.items,
+      })
       it = it.next
     }
   }
@@ -402,15 +402,17 @@ fn target_same(a: *const TargetRecord, b: *const TargetRecord) bool {
 pub fn sync_config_targets(store: *const DoorStore, specs: []const TargetSpec, cfg_file: str) ConfigSyncResult!io.IoErr in region {
   res := ConfigSyncResult{}
   for i in 0..specs.len {
-    rec := target_spec_record(&specs[i])
-    prev := get_target(store, rec.name) catch .{}
-    if prev.name.len > 0 && target_same(&prev, &rec) {
-      res.unchanged += 1
-      continue
+    region scratch {
+      rec := target_spec_record(&specs[i])
+      prev := get_target(store, rec.name) catch .{}
+      if prev.name.len > 0 && target_same(&prev, &rec) {
+        res.unchanged += 1
+        continue
+      }
+      try upsert_config_target(store, &rec)
+      try record_door_audit(store, "config", "target_upsert", rec.name, "ok", strings.format("source=config file={} address={} roles={}", cfg_file, rec.address, rec.allowed_roles))
+      res.upserted += 1
     }
-    try upsert_config_target(store, &rec)
-    try record_door_audit(store, "config", "target_upsert", rec.name, "ok", strings.format("source=config file={} address={} roles={}", cfg_file, rec.address, rec.allowed_roles))
-    res.upserted += 1
   }
   existing := try list_targets(store)
   for t in existing {
@@ -436,14 +438,17 @@ pub fn sync_config_targets(store: *const DoorStore, specs: []const TargetSpec, c
 pub fn sync_config_connectors(store: *const DoorStore, specs: []const ConnectorSpec, cfg_file: str) []str!io.IoErr in region {
   removed: [..]str
   for c in specs {
-    prev := get_connector(store, c.name) catch .{}
-    roles := join_csv(c.roles)
-    max := if c.max_client_sessions > 0 { c.max_client_sessions } else { DefaultConnectorClientSessions }
-    if prev.name.len > 0 && prev.source == "config" && prev.description == c.description && prev.roles == roles && prev.max_client_sessions == max { continue }
-    try upsert_config_connector(store, c.name, c.description, roles, max)
-    try record_door_audit(store, "config", "connector_upsert", c.name, "ok", strings.format("source=config file={} roles={} max_client_sessions={}", cfg_file, roles, max))
+    region scratch {
+      prev := get_connector(store, c.name) catch .{}
+      roles := join_csv(c.roles)
+      max := if c.max_client_sessions > 0 { c.max_client_sessions } else { DefaultConnectorClientSessions }
+      if prev.name.len > 0 && prev.source == "config" && prev.description == c.description && prev.roles == roles && prev.max_client_sessions == max { continue }
+      try upsert_config_connector(store, c.name, c.description, roles, max)
+      try record_door_audit(store, "config", "connector_upsert", c.name, "ok", strings.format("source=config file={} roles={} max_client_sessions={}", cfg_file, roles, max))
+    }
   }
   existing := try list_connectors(store)
+  #reserve(&removed, existing.len)
   for e in existing {
     if e.source != "config" || connector_declared(specs, e.name) { continue }
     _ = try delete_connector(store, e.name)

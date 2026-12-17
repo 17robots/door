@@ -69,7 +69,7 @@ fn tls_dial(port: u16, opts: *const ClientTlsOpts, host: str, s: *DoorStream) st
 fn tls_roundtrip(port: u16, opts: *const ClientTlsOpts, host: str) str in region {
   s: DoorStream
   err := tls_dial(port, opts, host, &s)
-  if err.len > 0 { return strings.format("error: {}", err) }
+  if err != "" { return strings.format("error: {}", err) }
   defer stream_close(&s)
   stream_write_str(&s, "hello\n") catch { return "error: write" }
   buf: [256]u8

@@ -295,8 +295,10 @@ fn test_connector_selection_round_robin_and_failover() {
     // Connector a goes away (closing or unregistered): b alone serves everything.
     hub.links[0].closing = true
     for _ in 0..3 {
-      c := connector_candidates(hub, "a,b")
-      testing.expect(c.len == 1 && c[0] == "b", "failover to the remaining connector")
+      region scratch {
+        c := connector_candidates(hub, "a,b")
+        testing.expect(c.len == 1 && c[0] == "b", "failover to the remaining connector")
+      }
     }
     hub.links[3].in_use = false
     testing.expect(connector_candidates(hub, "a,b").len == 0, "none left")
@@ -447,13 +449,15 @@ fn test_live_connectors_route_failover_refuse_and_revoke() {
     used_a := false
     used_b := false
     for sid in ["sess_v1", "sess_v2", "sess_v3", "sess_v4"] {
-      add_via_session(&store, &slock, sid, "g", strings.format("UPDATE sessions SET target_name = 'priv', target_address = '{}' WHERE id = '{}';", echo_addr, sid))
-      got := echo_via(ts.port, sid, "g")
-      testing.expect(got == "ECHO:ping", got)
-      testing.expect(wait_status(&store, &slock, sid, "closed"), "via session closes cleanly")
-      via := session_connector(&store, &slock, sid)
-      if via == "ca" { used_a = true }
-      if via == "cb" { used_b = true }
+      region scratch {
+        add_via_session(&store, &slock, sid, "g", strings.format("UPDATE sessions SET target_name = 'priv', target_address = '{}' WHERE id = '{}';", echo_addr, sid))
+        got := echo_via(ts.port, sid, "g")
+        testing.expect(got == "ECHO:ping", got)
+        testing.expect(wait_status(&store, &slock, sid, "closed"), "via session closes cleanly")
+        via := session_connector(&store, &slock, sid)
+        if via == "ca" { used_a = true }
+        if via == "cb" { used_b = true }
+      }
     }
     testing.expect(used_a && used_b, "sessions are spread across both connectors")
 
@@ -461,12 +465,14 @@ fn test_live_connectors_route_failover_refuse_and_revoke() {
     connector_agent_stop(&ra.agent)
     testing.expect(wait_link(hub, "ca", false), "stopped connector is seen as disconnected")
     for i in 0..3 {
-      sid := strings.format("sess_f{}", i)
-      add_via_session(&store, &slock, sid, "g", strings.format("UPDATE sessions SET target_name = 'priv', target_address = '{}' WHERE id = '{}';", echo_addr, sid))
-      got := echo_via(ts.port, sid, "g")
-      testing.expect(got == "ECHO:ping", got)
-      testing.expect(wait_status(&store, &slock, sid, "closed"), "failover session closes")
-      testing.expect(session_connector(&store, &slock, sid) == "cb", "failover session went through cb")
+      region scratch {
+        sid := strings.format("sess_f{}", i)
+        add_via_session(&store, &slock, sid, "g", strings.format("UPDATE sessions SET target_name = 'priv', target_address = '{}' WHERE id = '{}';", echo_addr, sid))
+        got := echo_via(ts.port, sid, "g")
+        testing.expect(got == "ECHO:ping", got)
+        testing.expect(wait_status(&store, &slock, sid, "closed"), "failover session closes")
+        testing.expect(session_connector(&store, &slock, sid) == "cb", "failover session went through cb")
+      }
     }
 
     // The connector's allowlist refuses a target outside it, whatever the gateway asks.

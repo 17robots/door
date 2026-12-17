@@ -279,8 +279,7 @@ nocopy struct AgentLink {
 
 nocopy struct OpenSlot {
   in_use: bool,
-  thread: *posix.Thread,
-  alloc: SlotMem,
+  alloc: SlotThread,
   agent: *ConnectorAgent,
   link: *AgentLink,
   sid: str,
@@ -379,7 +378,7 @@ fn agent_open_thread(ctx: *OpenSlot) {
 
     data: DoorStream
     derr := agent_dial_gateway(agent, &data)
-    if derr.len > 0 {
+    if derr != "" {
       open_refuse(ctx, strings.format("data connection failed: {}", derr))
       return
     }
@@ -418,7 +417,7 @@ fn agent_open_udp(ctx: *OpenSlot, d: *const AllowDecision, port: u16, link_held:
   defer socket.close(ufd)
   data: DoorStream
   derr := agent_dial_gateway(agent, &data)
-  if derr.len > 0 {
+  if derr != "" {
     open_refuse(ctx, strings.format("data connection failed: {}", derr))
     return
   }
@@ -448,11 +447,7 @@ fn agent_spawn_open(agent: *ConnectorAgent, link: *AgentLink, sid: str, nonce: s
   sync.unlock(&agent.open_lock)
   if slot_idx < 0 { return }
   s := &agent.open_slots[#cast(usize, slot_idx)]
-  if s.thread != nil {
-    _ = posix.join(s.thread) catch {}
-    s.thread = nil
-    #clear(&s.alloc.mem)
-  }
+  slot_thread_reset(&s.alloc)
   s.agent = agent
   s.link = link
   _ = atomic.fetch_add_u32(&link.users, 1, atomic.SeqCst)
@@ -460,9 +455,9 @@ fn agent_spawn_open(agent: *ConnectorAgent, link: *AgentLink, sid: str, nonce: s
     s.sid = #clone(sid)
     s.nonce = #clone(nonce)
     s.target = #clone(target)
-    s.thread = posix.spawn<OpenSlot>(agent_open_thread, s, .{ stack_size: 256 * 1024 }) catch nil
+    s.alloc.thread = posix.spawn<OpenSlot>(agent_open_thread, s, .{ stack_size: 256 * 1024 }) catch nil
   }
-  if s.thread == nil {
+  if s.alloc.thread == nil {
     _ = atomic.fetch_sub_u32(&link.users, 1, atomic.SeqCst)
     sync.lock(&agent.open_lock)
     s.in_use = false
@@ -756,8 +751,7 @@ fn agent_client_untrack(agent: *ConnectorAgent, idx: isize) {
 
 nocopy struct CtConnSlot {
   in_use: bool,
-  thread: *posix.Thread,
-  alloc: SlotMem,
+  alloc: SlotThread,
   agent: *ConnectorAgent,
   spec: *const ClientTunnelSpec,
   conn: net.Connection,
@@ -839,19 +833,15 @@ fn agent_ct_accept_loop(ctx: *CtListenCtx) {
       continue
     }
     c := &agent.ct_conn_slots[#cast(usize, slot_idx)]
-    if c.thread != nil {
-      _ = posix.join(c.thread) catch {}
-      c.thread = nil
-      #clear(&c.alloc.mem)
-    }
+    slot_thread_reset(&c.alloc)
     c.agent = agent
     c.spec = spec
     c.conn = conn
     _ = atomic.fetch_add_u32(&agent.ct_conns, 1, atomic.SeqCst)
     in c.alloc.mem {
-      c.thread = posix.spawn<CtConnSlot>(agent_ct_conn_thread, c, .{ stack_size: 256 * 1024 }) catch nil
+      c.alloc.thread = posix.spawn<CtConnSlot>(agent_ct_conn_thread, c, .{ stack_size: 256 * 1024 }) catch nil
     }
-    if c.thread == nil {
+    if c.alloc.thread == nil {
       _ = atomic.fetch_sub_u32(&agent.ct_conns, 1, atomic.SeqCst)
       sync.lock(&agent.ct_conn_lock)
       c.in_use = false
@@ -1015,18 +1005,10 @@ pub fn run_connector(agent: *ConnectorAgent) i32 in region {
   atomic.store_u32(&agent.stop, 1, atomic.SeqCst)
   agent_ct_shutdown(agent)
   for i in 0..agent.open_slots.len {
-    if agent.open_slots[i].thread != nil {
-      _ = posix.join(agent.open_slots[i].thread) catch {}
-      agent.open_slots[i].thread = nil
-    }
-    release_region(&agent.open_slots[i].alloc.mem)
+    slot_thread_release(&agent.open_slots[i].alloc)
   }
   for i in 0..agent.ct_conn_slots.len {
-    if agent.ct_conn_slots[i].thread != nil {
-      _ = posix.join(agent.ct_conn_slots[i].thread) catch {}
-      agent.ct_conn_slots[i].thread = nil
-    }
-    release_region(&agent.ct_conn_slots[i].alloc.mem)
+    slot_thread_release(&agent.ct_conn_slots[i].alloc)
   }
   return rc
 }

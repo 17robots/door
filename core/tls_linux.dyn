@@ -449,7 +449,7 @@ fn api_tls_dial(user: rawptr, conn: *net.Connection, host: str) http.TlsTranspor
 }
 
 // Points the pool's HTTPS at OpenSSL with `opts`. "" on success, else why not.
-pub fn client_pool_apply_tls(pool: *http.ClientPool, opts: *const ClientTlsOpts) str in region {
+pub fn client_pool_apply_tls(pool: *http.ClientPool, opts: *const ClientTlsOpts) str {
   pool.tls_dial = api_tls_dial
   pool.tls_dial_user = #cast(rawptr, opts)
   return ""

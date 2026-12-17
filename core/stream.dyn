@@ -15,6 +15,7 @@ use "core/slice"
 use "heap/strings"
 use "std/net"
 use "std/net/socket"
+use "std/thread/posix"
 use "std/sync"
 use "std/time"
 use kit "../deps/kit"
@@ -24,7 +25,7 @@ pub nocopy struct DoorStream {
   // TLS session (platform handle), nil for plain TCP.
   tls: rawptr,
   // Memory the platform TLS session lives in (darwin).
-  tls_alloc: SlotMem,
+  tls_alloc: TlsMem,
   io_lock: sync.Mutex,
   // Whole writes are serialized so lines written by several threads never interleave.
   write_lock: sync.Mutex,
@@ -53,6 +54,7 @@ pub struct ClientTlsOpts {
 pub fn stream_init_plain(s: *DoorStream, conn: net.Connection) {
   s.conn = conn
   s.tls = nil
+  s.tls_alloc.sess = nil
   #clear(&s.tls_alloc.mem)
   s.io_lock = sync.mutex()
   s.write_lock = sync.mutex()
@@ -269,10 +271,35 @@ pub fn line_buf_read(s: *DoorStream, lb: *LineBuf, timeout_ns: i64) LineRead {
   return .{}
 }
 
-// Wrapper around a region for worker slot structs so concurrent field reads on the slot
-// do not trigger unsynchronized auto-pins (see std/fiber/pool.dyn).
-pub nocopy struct SlotMem {
+// Owns a platform TLS session's backing region on darwin without exposing `mem` directly
+// on `DoorStream`, where reader and writer threads read `tls` concurrently.
+pub nocopy struct TlsMem {
   mem: region,
+  sess: rawptr,
+}
+
+// Owns a worker slot's region and its spawned thread handle inside a nested struct so
+// concurrent field reads on the enclosing slot (e.g. `in_use`) do not trigger unsynchronized
+// auto-pins on `mem` (see std/fiber/pool.dyn).
+pub nocopy struct SlotThread {
+  mem: region,
+  thread: *posix.Thread,
+}
+
+pub fn slot_thread_reset(st: *SlotThread) {
+  if st.thread != nil {
+    _ = posix.join(st.thread) catch {}
+    st.thread = nil
+    #clear(&st.mem)
+  }
+}
+
+pub fn slot_thread_release(st: *SlotThread) {
+  if st.thread != nil {
+    _ = posix.join(st.thread) catch {}
+    st.thread = nil
+  }
+  release_region(&st.mem)
 }
 
 // Releases a struct-owned region handle (callable from defer blocks).

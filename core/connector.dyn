@@ -565,7 +565,7 @@ fn pending_alloc(hub: *ConnectorHub, sid: str, nonce: str, connector: str) isize
 // Opens the upstream of session `sid` through one of the connectors in `via_csv`: asks a
 // connected connector to dial `address`, and waits for its data connection. A connector that
 // refuses, times out or drops is skipped in favour of the next one. Every attempt is audited.
-pub fn connector_open(hub: *ConnectorHub, subject: str, target: str, sid: str, via_csv: str, address: str) ConnectorUpstream in region {
+pub fn connector_open(hub: *ConnectorHub, subject: str, target: str, sid: str, via_csv: str, address: str) ConnectorUpstream in region out {
   if hub == nil {
     return .{ pending: -1, error: "connectors are disabled on this gateway (--connector-port 0)" }
   }
@@ -576,40 +576,46 @@ pub fn connector_open(hub: *ConnectorHub, subject: str, target: str, sid: str, v
   }
   last_err: str = ""
   for name in cands {
-    nonce := random_hex(16)
-    idx := pending_alloc(hub, sid, nonce, name)
-    if idx < 0 { return .{ pending: -1, error: "gateway at capacity (pending connector opens)" } }
-    p := &hub.pending[#cast(usize, idx)]
-    if !link_send(hub, name, strings.format("OPEN {} {} {}\n", sid, nonce, address)) {
+    region scratch {
+      nonce := random_hex(16)
+      idx := pending_alloc(hub, sid, nonce, name)
+      if idx < 0 { return .{ pending: -1, error: "gateway at capacity (pending connector opens)" } }
+      p := &hub.pending[#cast(usize, idx)]
+      if !link_send(hub, name, strings.format("OPEN {} {} {}\n", sid, nonce, address)) {
+        sync.lock(&hub.lock)
+        p.in_use = false
+        sync.unlock(&hub.lock)
+        in out {
+          last_err = strings.format("connector '{}' disconnected", name)
+        }
+        continue
+      }
+      start := time.monotonic_ns()
       sync.lock(&hub.lock)
+      for p.state == PendingWaiting {
+        left := ConnectorOpenTimeout - (time.monotonic_ns() - start)
+        if left <= 0 { break }
+        _ = sync.condition_wait_timeout(&hub.cond, &hub.lock, left) catch .TimedOut
+      }
+      if p.state == PendingDelivered {
+        s := p.data
+        sync.unlock(&hub.lock)
+        audit_open(hub, subject, target, "ok", strings.format("sid={} connector={}", sid, name))
+        return .{ ok: true, stream: s, pending: idx, connector: name }
+      }
+      why := if p.state == PendingRefused {
+        #clone(fixed_str(p.reason[..], p.reason_len))
+      } else {
+        "timed out"
+      }
+      // Released while waiting: a late data connection for this nonce finds nothing.
       p.in_use = false
       sync.unlock(&hub.lock)
-      last_err = strings.format("connector '{}' disconnected", name)
-      continue
+      audit_open(hub, subject, target, "failed", strings.format("sid={} connector={} reason={}", sid, name, why))
+      in out {
+        last_err = strings.format("connector '{}' {}", name, why)
+      }
     }
-    start := time.monotonic_ns()
-    sync.lock(&hub.lock)
-    for p.state == PendingWaiting {
-      left := ConnectorOpenTimeout - (time.monotonic_ns() - start)
-      if left <= 0 { break }
-      _ = sync.condition_wait_timeout(&hub.cond, &hub.lock, left) catch .TimedOut
-    }
-    if p.state == PendingDelivered {
-      s := p.data
-      sync.unlock(&hub.lock)
-      audit_open(hub, subject, target, "ok", strings.format("sid={} connector={}", sid, name))
-      return .{ ok: true, stream: s, pending: idx, connector: name }
-    }
-    why := if p.state == PendingRefused {
-      #clone(fixed_str(p.reason[..], p.reason_len))
-    } else {
-      "timed out"
-    }
-    // Released while waiting: a late data connection for this nonce finds nothing.
-    p.in_use = false
-    sync.unlock(&hub.lock)
-    audit_open(hub, subject, target, "failed", strings.format("sid={} connector={} reason={}", sid, name, why))
-    last_err = strings.format("connector '{}' {}", name, why)
   }
   return .{ pending: -1, error: last_err }
 }
@@ -633,8 +639,7 @@ fn audit_open(hub: *ConnectorHub, subject: str, target: str, outcome: str, detai
 
 nocopy struct HubConnSlot {
   in_use: bool,
-  thread: *posix.Thread,
-  alloc: SlotMem,
+  alloc: SlotThread,
   hub: *ConnectorHub,
   conn: net.Connection,
 }
@@ -898,18 +903,14 @@ fn hub_accept_loop(hub: *ConnectorHub) {
       continue
     }
     s := &hub.conn_slots[#cast(usize, slot_idx)]
-    if s.thread != nil {
-      _ = posix.join(s.thread) catch {}
-      s.thread = nil
-      #clear(&s.alloc.mem)
-    }
+    slot_thread_reset(&s.alloc)
     s.hub = hub
     s.conn = conn
     _ = atomic.fetch_add_u32(&hub.active_conns, 1, atomic.SeqCst)
     in s.alloc.mem {
-      s.thread = posix.spawn<HubConnSlot>(hub_handle_conn, s, .{ stack_size: 256 * 1024 }) catch nil
+      s.alloc.thread = posix.spawn<HubConnSlot>(hub_handle_conn, s, .{ stack_size: 256 * 1024 }) catch nil
     }
-    if s.thread == nil {
+    if s.alloc.thread == nil {
       _ = atomic.fetch_sub_u32(&hub.active_conns, 1, atomic.SeqCst)
       sync.lock(&hub.conn_lock)
       s.in_use = false
@@ -974,11 +975,7 @@ pub fn stop_connector_hub(hub: *ConnectorHub) {
     time.sleep(10 * time.Millisecond)
   }
   for i in 0..hub.conn_slots.len {
-    if hub.conn_slots[i].thread != nil {
-      _ = posix.join(hub.conn_slots[i].thread) catch {}
-      hub.conn_slots[i].thread = nil
-    }
-    release_region(&hub.conn_slots[i].alloc.mem)
+    slot_thread_release(&hub.conn_slots[i].alloc)
   }
   net.listener_close(&hub.listener)
 }

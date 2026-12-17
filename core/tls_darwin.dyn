@@ -26,11 +26,11 @@ pub fn tls_server_ctx_release(ctx: *rawptr) {
   ctx.* = nil
 }
 
-pub fn tls_server_ctx_pin(_ctx: rawptr) str in region {
+pub fn tls_server_ctx_pin(_ctx: rawptr) str {
   return ""
 }
 
-pub fn tls_stream_accept(_s: *DoorStream, _ctx: rawptr, _timeout_ns: i64) str in region {
+pub fn tls_stream_accept(_s: *DoorStream, _ctx: rawptr, _timeout_ns: i64) str {
   return "TLS server termination requires a Linux build of door"
 }
 
@@ -47,6 +47,7 @@ pub fn tls_stream_connect(s: *DoorStream, opts: *const ClientTlsOpts, host: str,
   if opts.has_pin {
     return "certificate pins (--pin / DOOR_PIN) need a Linux build of door; use --ca on macOS"
   }
+  s.tls_alloc.sess = nil
   #clear(&s.tls_alloc.mem)
   fd := s.conn.descriptor
   no_anchors := false
@@ -72,7 +73,8 @@ pub fn tls_stream_connect(s: *DoorStream, opts: *const ClientTlsOpts, host: str,
         break nil
       }
       if !hs_failed {
-        s.tls = #cast(rawptr, sess)
+        s.tls_alloc.sess = #cast(rawptr, sess)
+        s.tls = s.tls_alloc.sess
       }
     }
   }
@@ -125,6 +127,7 @@ pub fn tls_stream_close_notify(s: *DoorStream) {
 
 pub fn tls_stream_free(s: *DoorStream) {
   s.tls = nil
+  s.tls_alloc.sess = nil
   #clear(&s.tls_alloc.mem)
 }
 

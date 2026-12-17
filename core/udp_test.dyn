@@ -66,11 +66,13 @@ fn test_udp_framing() {
 
     sizes: [4]usize = [1, 3, 4096, 1 << 20]
     for sz in sizes {
-      d := decode_all(wire[..n], sz)
-      testing.expect(d.oversized == 1, "the oversized frame is skipped")
-      testing.expect(d.count == 4, strings.format("four frames at chunk size {}", sz))
-      testing.expect(d.frames[0] == "hello" && d.frames[1].len == 0, "payloads survive any split")
-      testing.expect(d.frames[2].len == MaxUdpDatagram && d.frames[3] == "bye", "max-size frame and the one after it")
+      region scratch {
+        d := decode_all(wire[..n], sz)
+        testing.expect(d.oversized == 1, "the oversized frame is skipped")
+        testing.expect(d.count == 4, strings.format("four frames at chunk size {}", sz))
+        testing.expect(d.frames[0] == "hello" && d.frames[1].len == 0, "payloads survive any split")
+        testing.expect(d.frames[2].len == MaxUdpDatagram && d.frames[3] == "bye", "max-size frame and the one after it")
+      }
     }
 
     over := #alloc([]u8, MaxUdpDatagram + 1)
