@@ -2,6 +2,8 @@
 
 use "core/crypto/ed25519"
 use "core/crypto/hmac"
+use "core/crypto/sha256"
+use "core/fmt"
 use "core/io"
 use "core/slice"
 use "heap/encoding/base64"
@@ -24,6 +26,37 @@ pub fn trim_ascii(s: str) str {
 
 pub fn find_byte(s: str, needle: u8) usize {
   return strings.find_byte(s, needle) catch s.len
+}
+
+const HexDigitsLower: str = "0123456789abcdef"
+
+// Lower-case hex encoding into caller-owned `out` (must be at least `data.len * 2` bytes).
+pub fn hex_encode_buf(out: []u8, data: []const u8) str {
+  n := data.len * 2
+  if out.len < n { return "" }
+  for i in 0..data.len {
+    b := data[i]
+    out[i * 2] = HexDigitsLower[b >> 4]
+    out[i * 2 + 1] = HexDigitsLower[b & 15]
+  }
+  return #cast(str, out[..n])
+}
+
+pub fn sha256_hex_buf(out: *[64]u8, data: []const u8) str {
+  digest: [32]u8
+  _ = sha256.sum(digest[..], data)
+  return hex_encode_buf(out.*[..], digest[..])
+}
+
+pub fn sha256_hex_str_buf(out: *[64]u8, text: str) str {
+  return sha256_hex_buf(out, #cast([]const u8, text))
+}
+
+pub fn random_hex_buf(out: []u8, nbytes: usize) str {
+  if nbytes == 0 || nbytes > 32 || out.len < nbytes * 2 { return "" }
+  raw: [32]u8
+  random.fill(raw[..nbytes]) catch { return "" }
+  return hex_encode_buf(out, raw[..nbytes])
 }
 
 pub fn hex_encode(data: []const u8) str in region {
@@ -61,11 +94,23 @@ pub fn generate_key32() [32]u8!io.IoErr {
 }
 
 pub fn mint_door_token(key: *const [32]u8, token_id: str, subject: str) str in region {
-  nonce := random_hex(12)
-  body := strings.format("drt1.{}.{}.{}", token_id, subject, nonce)
+  nonce_buf: [24]u8
+  nonce := random_hex_buf(nonce_buf[..], 12)
   mac: [32]u8
+  mac_hex_buf: [32]u8
+  if 5 + token_id.len + 1 + subject.len + 1 + nonce.len + 1 + 32 <= 256 {
+    stack: [256]u8
+    fb := fmt.buffer(stack[..])
+    fmt.print(&fb, "drt1.{}.{}.{}", token_id, subject, nonce)
+    body := fmt.text(&fb)
+    _ = hmac.sha256(mac[..], key.*[..], body)
+    fmt.write_byte(&fb, '.')
+    fmt.write_str(&fb, hex_encode_buf(mac_hex_buf[..], mac[..16]))
+    return #clone(fmt.text(&fb))
+  }
+  body := strings.format("drt1.{}.{}.{}", token_id, subject, nonce)
   _ = hmac.sha256(mac[..], key.*[..], body)
-  return strings.format("{}.{}", body, hex_encode(mac[..16]))
+  return strings.format("{}.{}", body, hex_encode_buf(mac_hex_buf[..], mac[..16]))
 }
 
 pub struct VerifiedAccessCert {
@@ -206,10 +251,17 @@ pub fn native_http_do(
 
 // Client TLS options for calls to the door API (`--ca` / `--pin`, DOOR_CA / DOOR_PIN),
 // set once by the CLI. Calls to other services (dial) keep the default system roots.
+client_tls_ca_buf: [4096]u8
 client_tls_opts: ClientTlsOpts = .{}
 
 pub fn set_client_tls_options(opts: ClientTlsOpts) {
-  client_tls_opts = opts
+  n := if opts.ca_file.len < client_tls_ca_buf.len { opts.ca_file.len } else { client_tls_ca_buf.len }
+  for i in 0..n { client_tls_ca_buf[i] = opts.ca_file[i] }
+  client_tls_opts = .{
+    ca_file: #cast(str, client_tls_ca_buf[..n]),
+    pin: opts.pin,
+    has_pin: opts.has_pin,
+  }
 }
 
 pub fn get_client_tls_options() *const ClientTlsOpts {
@@ -230,16 +282,6 @@ pub fn native_http_do_tls(
     return try native_http_do(method, url, headers, body, tls_verify, timeout_secs)
   }
   region req {
-    url_copy := #clone(url)
-    method_copy := #clone(method)
-    body_copy: []const u8 = if body.len > 0 { #clone(body) } else { "" }
-    hdrs := #alloc([]http.Header, headers.len)
-    for i in 0..headers.len {
-      hdrs[i] = .{
-        name: #clone(headers[i].name),
-        value: #clone(headers[i].value),
-      }
-    }
     t_ns := if timeout_secs > 0 { timeout_secs * time.Second } else { 30 * time.Second }
     pool := http.ClientPool{ tls_insecure_skip_verify: !tls_verify, timeout_ns: t_ns }
     defer http.pool_close(&pool)
@@ -250,7 +292,7 @@ pub fn native_http_do_tls(
     }
 
     in out {
-      resp := try http.client_fetch(&pool, url_copy, method_copy, hdrs, body_copy, 5)
+      resp := try http.client_fetch(&pool, url, method, headers, body, 5)
       return .{ status: resp.status, raw: resp.raw, body: resp.body, ok: resp.status >= 200 && resp.status < 300 }
     }
   }

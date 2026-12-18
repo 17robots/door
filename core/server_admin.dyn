@@ -5,7 +5,7 @@ use "core/io"
 use json "heap/encoding/json"
 use "heap/strings"
 use "std/net/http"
-use "std/sync"
+use sq "vendor/sqlite"
 
 fn d_targets_list(res: *http.Response, req: *const http.Request, st: *DoorServerState) !io.IoErr {
   region {
@@ -14,33 +14,31 @@ fn d_targets_list(res: *http.Response, req: *const http.Request, st: *DoorServer
       try send_json(res, 401, json_err("unauthorized"))
       return
     }
-    sync.lock(&st.lock)
+    sq.checkout(&st.lock)
     tgts := list_targets(st.store) catch []
-    sync.unlock(&st.lock)
-    b := strings.make_builder(tgts.len * 192 + 32)
-    strings.push(&b, "{\"targets\":[")
+    sq.checkin(&st.lock)
+    w := json.region_writer(tgts.len * 256 + 32)
+    json.object_begin(&w)
+    json.key(&w, "targets")
+    json.array_begin(&w)
     for i in 0..tgts.len {
-      if i > 0 { strings.push(&b, ",") }
       t := &tgts[i]
-      ra_s := if t.require_approval { "true" } else { "false" }
-      rs := if t.record_session { "true" } else { "false" }
-      strings.push_format(
-        &b,
-        "{{\"name\":{},\"protocol\":{},\"address\":{},\"description\":{},\"max_session_secs\":{},\"require_approval\":{},\"record_session\":{},\"allowed_roles\":{},\"source\":{},\"via\":{}}}",
-        json.write_string(t.name),
-        json.write_string(t.protocol),
-        json.write_string(t.address),
-        json.write_string(t.description),
-        t.max_session_secs,
-        ra_s,
-        rs,
-        json.write_string(t.allowed_roles),
-        json.write_string(t.source),
-        json.write_string(t.via),
-      )
+      json.object_begin(&w)
+      json.field(&w, "name", t.name)
+      json.field(&w, "protocol", t.protocol)
+      json.field(&w, "address", t.address)
+      json.field(&w, "description", t.description)
+      json.field(&w, "max_session_secs", t.max_session_secs)
+      json.field(&w, "require_approval", t.require_approval)
+      json.field(&w, "record_session", t.record_session)
+      json.field(&w, "allowed_roles", t.allowed_roles)
+      json.field(&w, "source", t.source)
+      json.field(&w, "via", t.via)
+      json.object_end(&w)
     }
-    strings.push(&b, "]}")
-    try send_json(res, 200, strings.text(&b))
+    json.array_end(&w)
+    json.object_end(&w)
+    try send_json(res, 200, json.finish(&w) catch "{}")
   }
 }
 
@@ -81,15 +79,13 @@ fn d_targets_upsert(res: *http.Response, req: *const http.Request, st: *DoorServ
       via_list := split_via(rec.via)
       missing: str = ""
       for v in via_list {
-        region scratch {
-          sync.lock(&st.lock)
-          cr := get_connector(st.store, v) catch .{}
-          sync.unlock(&st.lock)
-          if cr.name.len == 0 {
-            missing = v
-          }
+        sq.checkout(&st.lock)
+        exists := connector_exists(st.store, v) catch false
+        sq.checkin(&st.lock)
+        if !exists {
+          missing = v
+          break
         }
-        if missing.len > 0 { break }
       }
       if missing.len > 0 {
         try send_json(res, 400, json_err(strings.format("via connector '{}' does not exist (create it with `door connector create {}`)", missing, missing)))
@@ -100,13 +96,13 @@ fn d_targets_upsert(res: *http.Response, req: *const http.Request, st: *DoorServ
       try send_json(res, 400, json_err(strings.format("max_session_secs must be between 1 and {}", MaxSessionSecs)))
       return
     }
-    sync.lock(&st.lock)
+    sq.checkout(&st.lock)
     ok := true
     upsert_target(st.store, &rec) catch { ok = false }
     if ok {
       _ = record_door_audit(st.store, sub.subject, "target_upsert", rec.name, "ok", rec.address) catch {}
     }
-    sync.unlock(&st.lock)
+    sq.checkin(&st.lock)
     if !ok {
       try send_json(res, 500, json_err("failed to store target"))
       return
@@ -134,12 +130,12 @@ fn d_targets_delete(res: *http.Response, req: *const http.Request, st: *DoorServ
       try send_json(res, 400, json_err(msg))
       return
     }
-    sync.lock(&st.lock)
+    sq.checkout(&st.lock)
     existed := delete_target(st.store, name) catch false
     if existed {
       _ = record_door_audit(st.store, sub.subject, "target_delete", name, "ok", "deleted") catch {}
     }
-    sync.unlock(&st.lock)
+    sq.checkin(&st.lock)
     if !existed {
       try send_json(res, 404, json_err(strings.format("target '{}' not found", name)))
       return
@@ -156,19 +152,26 @@ fn d_tokens_list(res: *http.Response, req: *const http.Request, st: *DoorServerS
       try send_json(res, 403, json_err("admin role required"))
       return
     }
-    sync.lock(&st.lock)
+    sq.checkout(&st.lock)
     toks := list_door_tokens(st.store) catch []
-    sync.unlock(&st.lock)
-    b := strings.make_builder(toks.len * 128 + 32)
-    strings.push(&b, "{\"tokens\":[")
+    sq.checkin(&st.lock)
+    w := json.region_writer(toks.len * 144 + 32)
+    json.object_begin(&w)
+    json.key(&w, "tokens")
+    json.array_begin(&w)
     for i in 0..toks.len {
-      if i > 0 { strings.push(&b, ",") }
       t := &toks[i]
-      rv := if t.revoked { "true" } else { "false" }
-      strings.push_format(&b, "{{\"id\":{},\"subject\":{},\"roles\":{},\"expires_at\":{},\"revoked\":{}}}", json.write_string(t.id), json.write_string(t.subject), json.write_string(t.roles), t.expires_at, rv)
+      json.object_begin(&w)
+      json.field(&w, "id", t.id)
+      json.field(&w, "subject", t.subject)
+      json.field(&w, "roles", t.roles)
+      json.field(&w, "expires_at", t.expires_at)
+      json.field(&w, "revoked", t.revoked)
+      json.object_end(&w)
     }
-    strings.push(&b, "]}")
-    try send_json(res, 200, strings.text(&b))
+    json.array_end(&w)
+    json.object_end(&w)
+    try send_json(res, 200, json.finish(&w) catch "{}")
   }
 }
 
@@ -215,19 +218,27 @@ fn d_token_create(res: *http.Response, req: *const http.Request, st: *DoorServer
     tid := strings.format("dtok_{}", random_hex(6))
     raw := mint_door_token(&st.store.signing_key, tid, subject)
     audit_detail := strings.format("id={} roles={} ttl={}", tid, roles, ttl)
-    sync.lock(&st.lock)
+    sq.checkout(&st.lock)
     ok := true
     upsert_door_token(st.store, tid, subject, roles, raw, ttl) catch { ok = false }
     if ok {
       _ = record_door_audit(st.store, sub.subject, "token_create", subject, "ok", audit_detail) catch {}
     }
-    sync.unlock(&st.lock)
+    sq.checkin(&st.lock)
     if !ok {
       try send_json(res, 500, json_err("failed to store token"))
       return
     }
     exp: i64 = if ttl > 0 { now_unix_secs() + ttl } else { 0 }
-    try send_json(res, 200, strings.format("{{\"id\":{},\"subject\":{},\"roles\":{},\"expires_at\":{},\"token\":{}}}", json.write_string(tid), json.write_string(subject), json.write_string(roles), exp, json.write_string(raw)))
+    w := json.region_writer(256)
+    json.object_begin(&w)
+    json.field(&w, "id", tid)
+    json.field(&w, "subject", subject)
+    json.field(&w, "roles", roles)
+    json.field(&w, "expires_at", exp)
+    json.field(&w, "token", raw)
+    json.object_end(&w)
+    try send_json(res, 200, json.finish(&w) catch "{}")
   }
 }
 
@@ -239,17 +250,22 @@ fn d_token_revoke(res: *http.Response, req: *const http.Request, st: *DoorServer
       return
     }
     tid := http.param(req, "id") catch ""
-    sync.lock(&st.lock)
+    sq.checkout(&st.lock)
     found := revoke_door_token(st.store, tid) catch false
     if found {
       _ = record_door_audit(st.store, sub.subject, "token_revoke", tid, "ok", "revoked") catch {}
     }
-    sync.unlock(&st.lock)
+    sq.checkin(&st.lock)
     if !found {
       try send_json(res, 404, json_err("token not found"))
       return
     }
-    try send_json(res, 200, strings.format("{{\"revoked\":true,\"id\":{}}}", json.write_string(tid)))
+    w := json.region_writer(64)
+    json.object_begin(&w)
+    json.field(&w, "revoked", true)
+    json.field(&w, "id", tid)
+    json.object_end(&w)
+    try send_json(res, 200, json.finish(&w) catch "{}")
   }
 }
 
@@ -260,18 +276,30 @@ fn d_audit_list(res: *http.Response, req: *const http.Request, st: *DoorServerSt
       try send_json(res, 401, json_err("unauthorized"))
       return
     }
-    sync.lock(&st.lock)
+    sq.checkout(&st.lock)
     recs := list_door_audit_scoped(st.store, 100, sub.subject, subject_is_admin(&sub)) catch []
-    sync.unlock(&st.lock)
-    b := strings.make_builder(recs.len * 224 + 32)
-    strings.push(&b, "{\"audit\":[")
+    sq.checkin(&st.lock)
+    w := json.region_writer(recs.len * 256 + 32)
+    json.object_begin(&w)
+    json.key(&w, "audit")
+    json.array_begin(&w)
     for i in 0..recs.len {
-      if i > 0 { strings.push(&b, ",") }
       a := &recs[i]
-      strings.push_format(&b, "{{\"id\":{},\"subject\":{},\"action\":{},\"target\":{},\"outcome\":{},\"detail\":{},\"created_at\":{},\"entry_hash\":{},\"hash_version\":{}}}", a.id, json.write_string(a.subject), json.write_string(a.action), json.write_string(a.target), json.write_string(a.outcome), json.write_string(a.detail), a.created_at, json.write_string(a.entry_hash), a.hash_version)
+      json.object_begin(&w)
+      json.field(&w, "id", a.id)
+      json.field(&w, "subject", a.subject)
+      json.field(&w, "action", a.action)
+      json.field(&w, "target", a.target)
+      json.field(&w, "outcome", a.outcome)
+      json.field(&w, "detail", a.detail)
+      json.field(&w, "created_at", a.created_at)
+      json.field(&w, "entry_hash", a.entry_hash)
+      json.field(&w, "hash_version", a.hash_version)
+      json.object_end(&w)
     }
-    strings.push(&b, "]}")
-    try send_json(res, 200, strings.text(&b))
+    json.array_end(&w)
+    json.object_end(&w)
+    try send_json(res, 200, json.finish(&w) catch "{}")
   }
 }
 
@@ -282,14 +310,22 @@ fn d_audit_verify(res: *http.Response, req: *const http.Request, st: *DoorServer
       try send_json(res, 401, json_err("unauthorized"))
       return
     }
-    sync.lock(&st.lock)
+    sq.checkout(&st.lock)
     vr := verify_door_audit_chain(st.store)
-    sync.unlock(&st.lock)
-    if !vr.ok {
-      try send_json(res, 409, strings.format("{{\"ok\":false,\"checked\":{},\"count\":{},\"broken_id\":{},\"last_id\":{},\"head_hash\":{},\"checkpoint\":{},\"error\":{}}}", vr.checked, vr.checked, vr.broken_id, vr.last_id, json.write_string(vr.head_hash), json.write_string(vr.checkpoint), json.write_string(vr.error)))
-      return
-    }
-    try send_json(res, 200, strings.format("{{\"ok\":true,\"checked\":{},\"count\":{},\"last_id\":{},\"head_hash\":{},\"checkpoint\":{}}}", vr.checked, vr.checked, vr.last_id, json.write_string(vr.head_hash), json.write_string(vr.checkpoint)))
+    sq.checkin(&st.lock)
+    w := json.region_writer(256)
+    json.object_begin(&w)
+    json.field(&w, "ok", vr.ok)
+    json.field(&w, "checked", vr.checked)
+    json.field(&w, "count", vr.checked)
+    if !vr.ok { json.field(&w, "broken_id", vr.broken_id) }
+    json.field(&w, "last_id", vr.last_id)
+    json.field(&w, "head_hash", vr.head_hash)
+    json.field(&w, "checkpoint", vr.checkpoint)
+    if !vr.ok { json.field(&w, "error", vr.error) }
+    json.object_end(&w)
+    status: u16 = if vr.ok { 200 } else { 409 }
+    try send_json(res, status, json.finish(&w) catch "{}")
   }
 }
 
@@ -314,13 +350,21 @@ fn d_audit_reanchor(res: *http.Response, req: *const http.Request, st: *DoorServ
       try send_json(res, 400, json_err("missing confirm_head_hash (the head_hash reported by /v1/audit/verify)"))
       return
     }
-    sync.lock(&st.lock)
+    sq.checkout(&st.lock)
     r := reanchor_door_audit(st.store, confirm, sub.subject)
-    sync.unlock(&st.lock)
+    sq.checkin(&st.lock)
     if !r.ok {
       try send_json(res, 409, json_err(r.error))
       return
     }
-    try send_json(res, 200, strings.format("{{\"reanchored\":true,\"previous\":{},\"last_id\":{},\"count\":{},\"head_hash\":{}}}", json.write_string(r.previous), r.last_id, r.count, json.write_string(r.head_hash)))
+    w := json.region_writer(256)
+    json.object_begin(&w)
+    json.field(&w, "reanchored", true)
+    json.field(&w, "previous", r.previous)
+    json.field(&w, "last_id", r.last_id)
+    json.field(&w, "count", r.count)
+    json.field(&w, "head_hash", r.head_hash)
+    json.object_end(&w)
+    try send_json(res, 200, json.finish(&w) catch "{}")
   }
 }

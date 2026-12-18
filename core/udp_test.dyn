@@ -11,6 +11,7 @@ use "std/sync"
 use "std/testing"
 use "std/thread/posix"
 use "std/time"
+use sq "vendor/sqlite"
 
 // Feeds `wire` to a fresh decoder `chunk` bytes at a time; returns the frames (as text) and
 // how many oversized frames were skipped.
@@ -268,10 +269,10 @@ fn add_udp_session(store: *DoorStore, sid: str, grant: str, target: str, addr: s
   _ = create_session(store, &SessionRecord{ id: sid, subject: "alice", target_name: target, target_address: addr, protocol: protocol, grant_hash: sha256_hex_str(grant), status: "authorized", expires_at: now + 600, created_at: now }) catch {}
 }
 
-fn audit_has(store: *DoorStore, slock: *sync.Mutex, needle: str) bool in region {
-  sync.lock(slock)
+fn audit_has(store: *DoorStore, slock: *sq.Gate, needle: str) bool in region {
+  sq.checkout(slock)
   rows := list_door_audit(store, 200) catch []
-  sync.unlock(slock)
+  sq.checkin(slock)
   for r in rows {
     if strings.contains(r.detail, needle) { return true }
   }
@@ -289,14 +290,12 @@ fn test_live_udp_tunnel_direct_target() {
     udp_raise_send_buffer(efd)
     defer socket.close(efd)
     es := UdpEchoSrv{ lock: sync.mutex(), fd: efd }
-    sync.lock(&es.lock)
     eth := posix.spawn<UdpEchoSrv>(udp_echo_loop, &es, .{ stack_size: 256 * 1024 }) catch nil
-    sync.unlock(&es.lock)
     testing.expect(eth != nil, "echo thread spawned")
 
     store := open_mem_store()
     defer close_door_store(&store)
-    slock := sync.mutex()
+    slock := sq.gate()
     _ = upsert_target(&store, &TargetRecord{ name: "syslog", protocol: "udp", address: echo_addr, max_session_secs: 600, record_session: true, allowed_roles: "admin" }) catch {}
     _ = upsert_target(&store, &TargetRecord{ name: "ssh", protocol: "ssh", address: echo_addr, max_session_secs: 600, allowed_roles: "admin" }) catch {}
     add_udp_session(&store, "sess_u1", "gu1", "syslog", echo_addr, "udp")
@@ -344,9 +343,9 @@ fn test_live_udp_tunnel_direct_target() {
     testing.expect(wait_status(&store, &slock, "sess_u2", "failed"), "the wrong-transport session is failed")
     testing.expect(audit_has(&store, &slock, "sid=sess_u1 transport=udp"), "session_connect records the transport")
     testing.expect(audit_has(&store, &slock, "transport=udp datagrams_in=4 datagrams_out=3 dropped=2"), audit_dump(&store, &slock))
-    sync.lock(&slock)
-    s1 := get_session(&store, "sess_u1") catch .{}
-    sync.unlock(&slock)
+    sq.checkout(&slock)
+    s1 := get_session_summary(&store, "sess_u1") catch .{}
+    sq.checkin(&slock)
     testing.expect(s1.bytes_in == 14 && s1.bytes_out == 38, strings.format("payload bytes metered (in={} out={})", s1.bytes_in, s1.bytes_out))
 
     // `door connect` side: a local peer's first datagram opens its own session, the reply
@@ -399,10 +398,10 @@ fn test_live_udp_tunnel_direct_target() {
   }
 }
 
-fn audit_dump(store: *DoorStore, slock: *sync.Mutex) str in region {
-  sync.lock(slock)
+fn audit_dump(store: *DoorStore, slock: *sq.Gate) str in region {
+  sq.checkout(slock)
   rows := list_door_audit(store, 200) catch []
-  sync.unlock(slock)
+  sq.checkin(slock)
   b: strings.Builder
   for r in rows {
     strings.push(&b, r.action)

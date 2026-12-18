@@ -1,5 +1,6 @@
 // High-Speed Evented Control Plane + Zero-Trust Tunnel Server for door (`door server`).
 
+use "core/fmt"
 use "core/io"
 use "heap/encoding/base64"
 use json "heap/encoding/json"
@@ -9,9 +10,9 @@ use "std/net"
 use "std/net/http"
 use "std/net/http/evented"
 use "std/process/signal"
-use "std/sync"
 use tasks "std/thread/pool"
 use "std/thread/posix"
+use sq "vendor/sqlite"
 use kit "../deps/kit"
 
 pub struct DoorServerConfig {
@@ -56,7 +57,7 @@ struct DoorServerState {
   enable_ui: bool,
   dial_ca_pubkey: str,
   roles: []RoleSpec,
-  lock: sync.Mutex,
+  lock: sq.Gate,
 }
 
 door_routes: [31]http.Route<DoorServerState> = [
@@ -98,7 +99,11 @@ fn send_json(res: *http.Response, status: u16, body: str) !io.IoErr {
 }
 
 fn json_err(msg: str) str in region {
-  return strings.format("{{\"error\":{}}}", json.write_string(msg))
+  w := json.region_writer(msg.len + 24)
+  json.object_begin(&w)
+  json.field(&w, "error", msg)
+  json.object_end(&w)
+  return json.finish(&w) catch "{\"error\":\"internal error\"}"
 }
 
 fn door_authenticate(req: *const http.Request, st: *DoorServerState) DoorAuthSubject in region {
@@ -121,7 +126,7 @@ fn door_authenticate(req: *const http.Request, st: *DoorServerState) DoorAuthSub
       }
     }
   }
-  // 2. Bearer token (or X-Door-Token) lookup in SQLite
+  // 2. Bearer token (or X-Door-Token) lookup in SQLite (hash outside the gate).
   auth := http.header(req.raw, "Authorization") catch ""
   raw_tok := if strings.starts_with(auth, "Bearer ") || strings.starts_with(auth, "bearer ") {
     trim_ascii(auth[7..])
@@ -132,9 +137,11 @@ fn door_authenticate(req: *const http.Request, st: *DoorServerState) DoorAuthSub
     raw_tok = trim_ascii(http.header(req.raw, "X-Door-Token") catch "")
   }
   if raw_tok.len == 0 { return .{ ok: false } }
-  sync.lock(&st.lock)
-  tok := lookup_door_token(st.store, raw_tok) catch .{}
-  sync.unlock(&st.lock)
+  th_buf: [64]u8
+  th := sha256_hex_str_buf(&th_buf, raw_tok)
+  sq.checkout(&st.lock)
+  tok := lookup_door_token_by_hash(st.store, th) catch .{}
+  sq.checkin(&st.lock)
   if tok.id.len == 0 { return .{ ok: false } }
   return .{ ok: true, subject: tok.subject, roles: tok.roles, via_cert: false, token_id: tok.id, token_expires_at: tok.expires_at }
 }
@@ -236,15 +243,16 @@ fn bc_roles(c: *BodyCheck, obj: *const json.Value, key: str, fallback: str) str 
     return fallback
   }
   b: strings.Builder
+  n := json.count(v)
   first := true
-  for i in 0..json.count(v) {
+  for i in 0..n {
     e := json.at(v, i)
     if json.kind(e) != .String {
       bc_fail(c, key, "must contain only strings")
       return fallback
     }
     if e.text.len > 0 {
-      if !first { strings.push(&b, ",") }
+      if !first { strings.push_byte(&b, ',') }
       first = false
       strings.push(&b, e.text)
     }
@@ -338,11 +346,19 @@ fn d_web_ui_suite(res: *http.Response, _req: *const http.Request, st: *DoorServe
 
 fn d_health(res: *http.Response, _req: *const http.Request, st: *DoorServerState) !io.IoErr {
   region {
-    has_ca := if st.dial_ca_pubkey.len > 0 { "true" } else { "false" }
-    tls_s := if st.tls_on { "true" } else { "false" }
     links := kit.suite_links_from_env()
-    suite_json := kit.suite_links_json(&links)
-    try send_json(res, 200, strings.format("{{\"status\":\"ok\",\"version\":{},\"tunnel_port\":{},\"connector_port\":{},\"tls\":{},\"dial_ca_configured\":{},\"suite\":{}}}", json.write_string(door_version()), st.tunnel_port, st.connector_port, tls_s, has_ca, suite_json))
+    w := json.region_writer(256)
+    json.object_begin(&w)
+    json.field(&w, "status", "ok")
+    json.field(&w, "version", door_version())
+    json.field(&w, "tunnel_port", st.tunnel_port)
+    json.field(&w, "connector_port", st.connector_port)
+    json.field(&w, "tls", st.tls_on)
+    json.field(&w, "dial_ca_configured", st.dial_ca_pubkey.len > 0)
+    json.key(&w, "suite")
+    json.raw(&w, kit.suite_links_json(&links))
+    json.object_end(&w)
+    try send_json(res, 200, json.finish(&w) catch "{}")
   }
 }
 
@@ -353,22 +369,24 @@ fn d_whoami(res: *http.Response, req: *const http.Request, st: *DoorServerState)
       try send_json(res, 401, json_err("unauthorized"))
       return
     }
-    adm: str = "false"
-    if subject_is_admin(&sub) { adm = "true" }
-    vc: str = "false"
-    if sub.via_cert { vc = "true" }
-    try send_json(res, 200, strings.format("{{\"subject\":{},\"roles\":{},\"admin\":{},\"via_cert\":{}}}", json.write_string(sub.subject), json.write_string(sub.roles), adm, vc))
+    w := json.region_writer(128)
+    json.object_begin(&w)
+    json.field(&w, "subject", sub.subject)
+    json.field(&w, "roles", sub.roles)
+    json.field(&w, "admin", subject_is_admin(&sub))
+    json.field(&w, "via_cert", sub.via_cert)
+    json.object_end(&w)
+    try send_json(res, 200, json.finish(&w) catch "{}")
   }
 }
 
 fn d_metrics(res: *http.Response, _req: *const http.Request, st: *DoorServerState) !io.IoErr {
-  region {
-    sync.lock(&st.lock)
-    m := get_door_metrics(st.store) catch .{}
-    sync.unlock(&st.lock)
-    body := strings.format("# TYPE door_targets_total gauge\ndoor_targets_total {}\n# TYPE door_sessions_total gauge\ndoor_sessions_total {}\n# TYPE door_sessions_active gauge\ndoor_sessions_active {}\n", m.targets_total, m.sessions_total, m.sessions_active)
-    try http.respond_str(res, body, .{ status: 200, content_type: "text/plain; version=0.0.4" })
-  }
+  sq.checkout(&st.lock)
+  m := get_door_metrics(st.store) catch .{}
+  sq.checkin(&st.lock)
+  buf: [256]u8
+  body := fmt.format_to(buf[..], "# TYPE door_targets_total gauge\ndoor_targets_total {}\n# TYPE door_sessions_total gauge\ndoor_sessions_total {}\n# TYPE door_sessions_active gauge\ndoor_sessions_active {}\n", m.targets_total, m.sessions_total, m.sessions_active) catch ""
+  try http.respond_str(res, body, .{ status: 200, content_type: "text/plain; version=0.0.4" })
 }
 
 fn d_fallback(res: *http.Response, req: *const http.Request, st: *DoorServerState) !io.IoErr {
@@ -415,7 +433,7 @@ pub fn serve_door(store: *DoorStore, cfg: *const DoorServerConfig) !io.IoErr {
       enable_ui: cfg.enable_ui,
       dial_ca_pubkey: cfg.dial_ca_pubkey,
       roles: cfg.roles,
-      lock: sync.mutex(),
+      lock: sq.gate(),
     }
 
     // TLS on all three ports, or none.

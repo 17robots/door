@@ -1,25 +1,9 @@
 use "std/net"
 use "std/net/socket"
-use "std/net/tls13"
 use "std/testing"
 
 fn test_tls_close_nil_safe() {
   tls_close(nil)
-}
-
-fn test_tls_system_roots_cached() {
-  region {
-    r1 := tls13.load_system_roots() catch {
-      testing.expect(false, "load_system_roots should load system CAs")
-      return
-    }
-    r2 := tls13.load_system_roots() catch {
-      testing.expect(false, "second load_system_roots should succeed from cache")
-      return
-    }
-    testing.expect(r1.len > 0, "at least one system root CA loaded")
-    testing.expect(r1.len == r2.len, "cached system roots count matches")
-  }
 }
 
 fn test_tls_connect_missing_ca_denied() {

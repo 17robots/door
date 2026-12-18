@@ -148,12 +148,19 @@ pub fn parse_door_config_source(src: str) DoorLoadResult in region {
   if rr.error.len > 0 { return .{ ok: false, error: rr.error } }
 
   // Connectors first: targets refer to them by name in `via`.
-  clist: [..]ConnectorSpec
   cnode := dcf.get(root, "connectors")
   if !dcf.is_missing(cnode) && dcf.kind(cnode) != .Table {
     return .{ ok: false, error: "'connectors' must be a table" }
   }
   if !dcf.is_missing(cnode) {
+    ccount: usize = 0
+    cit := cnode.first
+    for cit != nil {
+      ccount += 1
+      cit = cit.next
+    }
+    clist := #alloc([]ConnectorSpec, ccount)
+    cidx: usize = 0
     it := cnode.first
     for it != nil {
       if dcf.kind(it) != .Table || it.key.len == 0 {
@@ -171,13 +178,13 @@ pub fn parse_door_config_source(src: str) DoorLoadResult in region {
       if rerr.len > 0 {
         return .{ ok: false, error: strings.format("connector '{}': {}", it.key, rerr) }
       }
-      #push(&clist, .{ name: it.key, description: desc, roles: croles.items, max_client_sessions: cmax })
+      clist[cidx] = .{ name: it.key, description: desc, roles: croles.items, max_client_sessions: cmax }
+      cidx += 1
       it = it.next
     }
+    cfg.connectors = clist
   }
-  cfg.connectors = clist[..]
 
-  tlist: [..]TargetSpec
   tnode := dcf.get(root, "targets")
   if !dcf.is_missing(tnode) && dcf.kind(tnode) != .Table {
     return .{ ok: false, error: "'targets' must be a table" }
@@ -186,6 +193,14 @@ pub fn parse_door_config_source(src: str) DoorLoadResult in region {
     // Match the API: a target without allowed_roles is admin-only, never open to all.
     default_admin := #alloc([]str, 1)
     default_admin[0] = "admin"
+    tcount: usize = 0
+    tit := tnode.first
+    for tit != nil {
+      tcount += 1
+      tit = tit.next
+    }
+    tlist := #alloc([]TargetSpec, tcount)
+    tidx: usize = 0
     it := tnode.first
     for it != nil {
       if dcf.kind(it) != .Table || it.key.len == 0 {
@@ -214,7 +229,7 @@ pub fn parse_door_config_source(src: str) DoorLoadResult in region {
       require_approval := fr_bool(&r, it, "require_approval", false)
       record_session := fr_bool(&r, it, "record_session", true)
       if r.error.len > 0 { return .{ ok: false, error: r.error } }
-      #push(&tlist, .{
+      tlist[tidx] = .{
         name: it.key,
         protocol: protocol,
         address: addr,
@@ -224,18 +239,26 @@ pub fn parse_door_config_source(src: str) DoorLoadResult in region {
         record_session: record_session,
         allowed_roles: if roles.present { roles.items } else { default_admin },
         via: via.items,
-      })
+      }
+      tidx += 1
       it = it.next
     }
+    cfg.targets = tlist
   }
-  cfg.targets = tlist[..]
 
-  rlist: [..]RoleSpec
   rnode := dcf.get(root, "roles")
   if !dcf.is_missing(rnode) && dcf.kind(rnode) != .Table {
     return .{ ok: false, error: "'roles' must be a table" }
   }
   if !dcf.is_missing(rnode) {
+    rcount: usize = 0
+    rit := rnode.first
+    for rit != nil {
+      rcount += 1
+      rit = rit.next
+    }
+    rlist := #alloc([]RoleSpec, rcount)
+    ridx: usize = 0
     it := rnode.first
     for it != nil {
       if dcf.kind(it) != .Table || it.key.len == 0 {
@@ -244,11 +267,12 @@ pub fn parse_door_config_source(src: str) DoorLoadResult in region {
       r := FieldReader{ scope: strings.format("role '{}'", it.key) }
       subs := fr_str_list(&r, it, "subjects")
       if r.error.len > 0 { return .{ ok: false, error: r.error } }
-      #push(&rlist, .{ name: it.key, subjects: subs.items })
+      rlist[ridx] = .{ name: it.key, subjects: subs.items }
+      ridx += 1
       it = it.next
     }
+    cfg.roles = rlist
   }
-  cfg.roles = rlist[..]
   return .{ config: cfg, ok: true }
 }
 
@@ -361,7 +385,7 @@ pub fn roles_for_subject(roles: []const RoleSpec, subject: str) str in region {
   for r in roles {
     for s in r.subjects {
       if s == subject {
-        if !first { strings.push(&b, ",") }
+        if !first { strings.push_byte(&b, ',') }
         first = false
         strings.push(&b, r.name)
         break

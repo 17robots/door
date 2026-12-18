@@ -217,7 +217,6 @@ pub fn udp_bind_ip4(ip: [4]u8, port: u16) isize!io.IoErr {
 // --- Relaying datagrams (gateway and connector) ---
 
 struct UdpPump {
-  lock: sync.Mutex,
   // Source: a framed stream, or (src_fd >= 0) a connected UDP socket.
   src: *DoorStream,
   src_fd: isize,
@@ -284,8 +283,6 @@ fn udp_pump_feed(p: *UdpPump, dec: *UdpFrameDecoder, data: []const u8, frame_buf
 }
 
 fn udp_pump_loop(p: *UdpPump) {
-  sync.lock(&p.lock)
-  sync.unlock(&p.lock)
   frame: [16386]u8
   if p.src_fd >= 0 {
     rbuf: [16385]u8
@@ -335,8 +332,6 @@ fn udp_pump_loop(p: *UdpPump) {
   // Wake the other direction: its source is this pump's destination stream (a pump reading
   // a socket notices `stop` on its own).
   if p.dst_fd < 0 && p.dst != nil { stream_shutdown(p.dst) }
-  sync.lock(&p.lock)
-  sync.unlock(&p.lock)
   return
 }
 
@@ -365,11 +360,9 @@ pub fn udp_relay(client: *DoorStream, up: *DoorStream, up_fd: isize, record: boo
     rec_in = #alloc([]u8, 8192)
     rec_out = #alloc([]u8, 8192)
   }
-  p_in := UdpPump{ lock: sync.mutex(), src: client, src_fd: -1, dst: up, dst_fd: up_fd, stop: &stop, record: record, rec_buf: rec_in }
-  p_out := UdpPump{ lock: sync.mutex(), src: up, src_fd: up_fd, dst: client, dst_fd: -1, stop: &stop, record: record, rec_buf: rec_out }
-  sync.lock(&p_in.lock)
+  p_in := UdpPump{ src: client, src_fd: -1, dst: up, dst_fd: up_fd, stop: &stop, record: record, rec_buf: rec_in }
+  p_out := UdpPump{ src: up, src_fd: up_fd, dst: client, dst_fd: -1, stop: &stop, record: record, rec_buf: rec_out }
   th := posix.spawn<UdpPump>(udp_pump_loop, &p_in, .{ stack_size: 256 * 1024 }) catch nil
-  sync.unlock(&p_in.lock)
   if th == nil {
     stream_shutdown(client)
     return .{}
@@ -378,8 +371,6 @@ pub fn udp_relay(client: *DoorStream, up: *DoorStream, up_fd: isize, record: boo
   stream_shutdown(client)
   if up != nil && up_fd < 0 { stream_shutdown(up) }
   _ = posix.join(th) catch {}
-  sync.lock(&p_in.lock)
-  sync.unlock(&p_in.lock)
   return .{
     bytes_in: p_in.bytes_moved,
     bytes_out: p_out.bytes_moved,
@@ -664,9 +655,9 @@ fn udp_peer_reply(t: *UdpPeerTable, idx: usize, to: *const socket.Address, dec: 
 fn udp_peer_thread(ctx: *UdpPeerSlot) {
   t := ctx.t
   idx := ctx.idx
+  gw: DoorStream
 
   region {
-    gw: DoorStream
     opened := false
     err_text: str = ""
     acquired := false

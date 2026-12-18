@@ -7,9 +7,9 @@ use json "heap/encoding/json"
 use "heap/strings"
 use "std/crypto/random"
 use "std/net/http"
-use "std/sync"
+use sq "vendor/sqlite"
 
-fn push_connector_json(b: *strings.Builder, st: *DoorServerState, c: *const ConnectorRecord) in region {
+fn write_connector_json(w: *json.Writer, st: *DoorServerState, c: *const ConnectorRecord) in region {
   live := hub_link_status(st.hub, c.name)
   last_seen := c.last_seen
   if live.connected && live.last_seen > last_seen { last_seen = live.last_seen }
@@ -28,29 +28,24 @@ fn push_connector_json(b: *strings.Builder, st: *DoorServerState, c: *const Conn
   } else {
     "disconnected"
   }
-  b2s := if live.connected { "true" } else { "false" }
-  ht := if connector_token_active(c) { "true" } else { "false" }
-  rv := if c.revoked { "true" } else { "false" }
-  strings.push_format(
-    b,
-    "{{\"name\":{},\"description\":{},\"source\":{},\"status\":{},\"connected\":{},\"has_token\":{},\"revoked\":{},\"created_at\":{},\"token_issued_at\":{},\"connected_at\":{},\"last_seen\":{},\"version\":{},\"remote_addr\":{},\"roles\":{},\"max_client_sessions\":{},\"client_sessions\":{}}}",
-    json.write_string(c.name),
-    json.write_string(c.description),
-    json.write_string(c.source),
-    json.write_string(status),
-    b2s,
-    ht,
-    rv,
-    c.created_at,
-    c.token_issued_at,
-    live.connected_at,
-    last_seen,
-    json.write_string(version),
-    json.write_string(remote),
-    json.write_string(c.roles),
-    connector_client_limit(c),
-    hub_client_sessions(st.hub, c.name),
-  )
+  json.object_begin(w)
+  json.field(w, "name", c.name)
+  json.field(w, "description", c.description)
+  json.field(w, "source", c.source)
+  json.field(w, "status", status)
+  json.field(w, "connected", live.connected)
+  json.field(w, "has_token", connector_token_active(c))
+  json.field(w, "revoked", c.revoked)
+  json.field(w, "created_at", c.created_at)
+  json.field(w, "token_issued_at", c.token_issued_at)
+  json.field(w, "connected_at", live.connected_at)
+  json.field(w, "last_seen", last_seen)
+  json.field(w, "version", version)
+  json.field(w, "remote_addr", remote)
+  json.field(w, "roles", c.roles)
+  json.field(w, "max_client_sessions", connector_client_limit(c))
+  json.field(w, "client_sessions", hub_client_sessions(st.hub, c.name))
+  json.object_end(w)
 }
 
 fn d_connectors_list(res: *http.Response, req: *const http.Request, st: *DoorServerState) !io.IoErr {
@@ -60,17 +55,19 @@ fn d_connectors_list(res: *http.Response, req: *const http.Request, st: *DoorSer
       try send_json(res, 403, json_err("admin role required"))
       return
     }
-    sync.lock(&st.lock)
+    sq.checkout(&st.lock)
     cons := list_connectors(st.store) catch []
-    sync.unlock(&st.lock)
-    b := strings.make_builder(cons.len * 256 + 32)
-    strings.push(&b, "{\"connectors\":[")
+    sq.checkin(&st.lock)
+    w := json.region_writer(cons.len * 288 + 32)
+    json.object_begin(&w)
+    json.key(&w, "connectors")
+    json.array_begin(&w)
     for i in 0..cons.len {
-      if i > 0 { strings.push(&b, ",") }
-      push_connector_json(&b, st, &cons[i])
+      write_connector_json(&w, st, &cons[i])
     }
-    strings.push(&b, "]}")
-    try send_json(res, 200, strings.text(&b))
+    json.array_end(&w)
+    json.object_end(&w)
+    try send_json(res, 200, json.finish(&w) catch "{}")
   }
 }
 
@@ -79,7 +76,13 @@ fn d_connectors_list(res: *http.Response, req: *const http.Request, st: *DoorSer
 pub fn mint_connector_token() str!io.IoErr in region {
   raw: [32]u8
   random.fill(raw[..]) catch { fail .Unsupported }
-  return strings.format("dcn_{}", hex_encode(raw[..]))
+  buf: [68]u8
+  buf[0] = 'd'
+  buf[1] = 'c'
+  buf[2] = 'n'
+  buf[3] = '_'
+  _ = hex_encode_buf(buf[4..], raw[..])
+  return #clone(#cast(str, buf[..]))
 }
 
 // POST /v1/connectors {"name": "...", "description": "..."} — creates the connector (if it is
@@ -117,7 +120,7 @@ fn d_connector_create(res: *http.Response, req: *const http.Request, st: *DoorSe
     has_desc := bc_present(parsed, "description")
     has_roles := bc_present(parsed, "roles")
     detail: str = if has_roles { strings.format("token issued roles={}", roles) } else { "token issued" }
-    sync.lock(&st.lock)
+    sq.checkout(&st.lock)
     failed := false
     issued := issue_connector_token(st.store, name, tok) catch {
       failed = true
@@ -132,7 +135,7 @@ fn d_connector_create(res: *http.Response, req: *const http.Request, st: *DoorSe
       }
       record_door_audit(st.store, sub.subject, "connector_create", name, "ok", detail) catch {}
     }
-    sync.unlock(&st.lock)
+    sq.checkin(&st.lock)
     if failed {
       try send_json(res, 500, json_err("failed to store connector"))
       return
@@ -141,7 +144,13 @@ fn d_connector_create(res: *http.Response, req: *const http.Request, st: *DoorSe
       try send_json(res, 409, json_err(strings.format("connector '{}' already has an active token; revoke it first (door connector revoke {})", name, name)))
       return
     }
-    try send_json(res, 200, strings.format("{{\"name\":{},\"token\":{},\"note\":\"shown once; give it to the connector via DOOR_CONNECTOR_TOKEN or a 0600 --token-file\"}}", json.write_string(name), json.write_string(tok)))
+    w := json.region_writer(256)
+    json.object_begin(&w)
+    json.field(&w, "name", name)
+    json.field(&w, "token", tok)
+    json.field(&w, "note", "shown once; give it to the connector via DOOR_CONNECTOR_TOKEN or a 0600 --token-file")
+    json.object_end(&w)
+    try send_json(res, 200, json.finish(&w) catch "{}")
   }
 }
 
@@ -155,12 +164,12 @@ fn d_connector_revoke(res: *http.Response, req: *const http.Request, st: *DoorSe
       return
     }
     name := http.param(req, "name") catch ""
-    sync.lock(&st.lock)
+    sq.checkout(&st.lock)
     found := revoke_connector(st.store, name) catch false
     if found {
       record_door_audit(st.store, sub.subject, "connector_revoke", name, "ok", "revoked") catch {}
     }
-    sync.unlock(&st.lock)
+    sq.checkin(&st.lock)
     if !found {
       try send_json(res, 404, json_err(strings.format("connector '{}' not found", name)))
       return
@@ -169,8 +178,14 @@ fn d_connector_revoke(res: *http.Response, req: *const http.Request, st: *DoorSe
     // Its client sessions end as terminated (and audited); then every tunnel it carries or opened is cut.
     _ = tunnel_recheck_connector_sessions(st.tunnel)
     cut := tunnel_kill_connector(st.tunnel, name)
-    ds := if dropped { "true" } else { "false" }
-    try send_json(res, 200, strings.format("{{\"revoked\":true,\"name\":{},\"link_dropped\":{},\"tunnels_cut\":{}}}", json.write_string(name), ds, cut))
+    w := json.region_writer(128)
+    json.object_begin(&w)
+    json.field(&w, "revoked", true)
+    json.field(&w, "name", name)
+    json.field(&w, "link_dropped", dropped)
+    json.field(&w, "tunnels_cut", cut)
+    json.object_end(&w)
+    try send_json(res, 200, json.finish(&w) catch "{}")
   }
 }
 
@@ -200,17 +215,23 @@ fn d_connector_roles(res: *http.Response, req: *const http.Request, st: *DoorSer
       return
     }
     roles_detail := strings.format("roles={}", roles)
-    sync.lock(&st.lock)
+    sq.checkout(&st.lock)
     found := set_connector_roles(st.store, name, roles) catch false
     if found {
       record_door_audit(st.store, sub.subject, "connector_roles", name, "ok", roles_detail) catch {}
     }
-    sync.unlock(&st.lock)
+    sq.checkin(&st.lock)
     if !found {
       try send_json(res, 404, json_err(strings.format("connector '{}' not found", name)))
       return
     }
     cut := tunnel_recheck_connector_sessions(st.tunnel)
-    try send_json(res, 200, strings.format("{{\"name\":{},\"roles\":{},\"client_sessions_cut\":{}}}", json.write_string(name), json.write_string(roles), cut))
+    w := json.region_writer(128)
+    json.object_begin(&w)
+    json.field(&w, "name", name)
+    json.field(&w, "roles", roles)
+    json.field(&w, "client_sessions_cut", cut)
+    json.object_end(&w)
+    try send_json(res, 200, json.finish(&w) catch "{}")
   }
 }

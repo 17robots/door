@@ -11,6 +11,7 @@ use "std/sync"
 use "std/testing"
 use "std/thread/posix"
 use "std/time"
+use sq "vendor/sqlite"
 
 fn test_client_tunnel_specs() {
   region {
@@ -106,7 +107,7 @@ fn test_connector_roles_api() {
     defer close_door_store(&store)
     _ = upsert_door_token(&store, "admin", "root", "admin", "raw-admin", 0) catch {}
     _ = upsert_door_token(&store, "dtok_b", "bob", "dba", "raw-bob", 600) catch {}
-    st := DoorServerState{ store: &store, lock: sync.mutex() }
+    st := DoorServerState{ store: &store, lock: sq.gate() }
     adm := tok_auth("raw-admin")
 
     made := api_named(&st, d_connector_create, "POST", "/v1/connectors", adm, "", "", "{\"name\":\"ship\",\"roles\":[\"shipper\"]}")
@@ -152,9 +153,7 @@ fn start_agent_ct(r: *AgentRunner, token: str, allow: str, gw_port: u16, tunnels
   })
   berr := connector_client_tunnels_bind(&r.agent)
   testing.expect(berr.len == 0, berr)
-  sync.lock(&r.lock)
   t := posix.spawn<AgentRunner>(agent_runner_loop, r, .{ stack_size: 256 * 1024 }) catch nil
-  sync.unlock(&r.lock)
   return t
 }
 
@@ -183,14 +182,14 @@ fn tunnel_echo(port: u16, msg: str, out: *net.Connection) str in region {
   return #clone(#cast(str, buf[..n]))
 }
 
-fn ship_sessions(store: *DoorStore, slock: *sync.Mutex) []SessionRecord in region {
-  sync.lock(slock)
+fn ship_sessions(store: *DoorStore, slock: *sq.Gate) []SessionRecord in region {
+  sq.checkout(slock)
   rows := list_sessions_scoped(store, 100, "connector:ship", false) catch []
-  sync.unlock(slock)
+  sq.checkin(slock)
   return rows
 }
 
-fn ship_session_with(store: *DoorStore, slock: *sync.Mutex, target: str, status: str) SessionRecord in region {
+fn ship_session_with(store: *DoorStore, slock: *sq.Gate, target: str, status: str) SessionRecord in region {
   for _ in 0..1000 {
     for s in ship_sessions(store, slock) {
       if s.target_name == target && s.status == status { return s }
@@ -219,9 +218,7 @@ fn test_live_connector_client_tunnels() {
     eaddr = socket.ipv4(127, 0, 0, 1, listening_port(el.descriptor, 0))
     echo_addr := loopback_addr(listening_port(el.descriptor, 0))
     echo := MultiEcho{ lock: sync.mutex(), listener: el }
-    sync.lock(&echo.lock)
     eth := posix.spawn<MultiEcho>(multi_echo_loop, &echo, .{ stack_size: 256 * 1024 }) catch nil
-    sync.unlock(&echo.lock)
 
     ufd := socket.open(socket.AddressFamilyIpv4, socket.SocketDatagram, 0) catch -1
     uaddr := socket.ipv4(127, 0, 0, 1, 0)
@@ -229,13 +226,11 @@ fn test_live_connector_client_tunnels() {
     udp_echo_addr := loopback_addr(listening_port(ufd, 0))
     defer socket.close(ufd)
     ues := UdpEchoSrv{ lock: sync.mutex(), fd: ufd }
-    sync.lock(&ues.lock)
     uth := posix.spawn<UdpEchoSrv>(udp_echo_loop, &ues, .{ stack_size: 256 * 1024 }) catch nil
-    sync.unlock(&ues.lock)
 
     store := open_mem_store()
     defer close_door_store(&store)
-    slock := sync.mutex()
+    slock := sq.gate()
     _ = issue_connector_token(&store, "srv", "tok-srv") catch false
     _ = issue_connector_token(&store, "ship", "tok-ship") catch false
     _ = set_connector_roles(&store, "ship", "shipper") catch false
@@ -310,10 +305,12 @@ fn test_live_connector_client_tunnels() {
     testing.expect(wait_u32(&rp.agent.client_live, 1), "only the UDP peer's session is still open")
 
     // A connector's client grant never works on the public tunnel port.
-    sync.lock(&slock)
+    cx_gh_buf: [64]u8
+    cx_gh := sha256_hex_str_buf(&cx_gh_buf, "gcx")
+    sq.checkout(&slock)
     now := now_unix_secs()
-    _ = create_session(&store, &SessionRecord{ id: "sess_cx", subject: "connector:ship", target_name: "siem", target_address: echo_addr, protocol: "tcp", grant_hash: sha256_hex("gcx"), status: "authorized", expires_at: now + 60, created_at: now }) catch {}
-    sync.unlock(&slock)
+    _ = create_session(&store, &SessionRecord{ id: "sess_cx", subject: "connector:ship", target_name: "siem", target_address: echo_addr, protocol: "tcp", grant_hash: cx_gh, status: "authorized", expires_at: now + 60, created_at: now }) catch {}
+    sq.checkin(&slock)
     cx := handshake(ts.port, "sess_cx", "gcx")
     testing.expect(strings.contains(read_reply(&cx), "unauthorized"), "connector grants are refused on the tunnel port")
     net.connection_close(&cx)
@@ -341,9 +338,9 @@ fn test_live_connector_client_tunnels() {
 
     // Revoking the role cuts the live sessions (TCP and UDP) and refuses new ones.
     sa1 := ship_session_with(&store, &slock, "siem", "active")
-    sync.lock(&slock)
+    sq.checkout(&slock)
     _ = set_connector_roles(&store, "ship", "") catch false
-    sync.unlock(&slock)
+    sq.checkin(&slock)
     testing.expect(tunnel_recheck_connector_sessions(ts) == 2, "role removal cuts both client sessions")
     tb: [16]u8
     testing.expect((net.connection_read(&a, tb[..]) catch 0) == 0, "the cut TCP session is closed")
@@ -354,15 +351,15 @@ fn test_live_connector_client_tunnels() {
     testing.expect(tunnel_echo(p_siem, "d", nil).len == 0, "no roles: nothing reachable")
 
     // Revoking the connector cuts its client sessions; it exits with 3 and closes its listeners.
-    sync.lock(&slock)
+    sq.checkout(&slock)
     _ = set_connector_roles(&store, "ship", "shipper") catch false
-    sync.unlock(&slock)
+    sq.checkin(&slock)
     b := net.Connection{}
     testing.expect(tunnel_echo(p_siem, "b", &b) == "ECHO:b", "session before revoke")
     sb := ship_session_with(&store, &slock, "siem", "active")
-    sync.lock(&slock)
+    sq.checkout(&slock)
     _ = revoke_connector(&store, "ship") catch false
-    sync.unlock(&slock)
+    sq.checkin(&slock)
     testing.expect(hub_drop_connector(hub, "ship"), "revoke drops the link")
     _ = tunnel_recheck_connector_sessions(ts)
     _ = tunnel_kill_connector(ts, "ship")

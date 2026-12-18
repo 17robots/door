@@ -106,12 +106,12 @@ fn read_reply(c: *net.Connection) str in region {
   return #clone(#cast(str, lbuf[..n]))
 }
 
-fn wait_status(store: *DoorStore, slock: *sync.Mutex, sid: str, want: str) bool {
+fn wait_status(store: *DoorStore, slock: *sq.Gate, sid: str, want: str) bool {
   for _ in 0..1000 {
-    region scratch {
-      sync.lock(slock)
-      s := get_session(store, sid) catch .{}
-      sync.unlock(slock)
+    region {
+      sq.checkout(slock)
+      s := get_session_summary(store, sid) catch .{}
+      sq.checkin(slock)
       if s.status == want { return true }
     }
     time.sleep(10 * time.Millisecond)
@@ -119,9 +119,11 @@ fn wait_status(store: *DoorStore, slock: *sync.Mutex, sid: str, want: str) bool 
   return false
 }
 
-fn add_session(store: *DoorStore, sid: str, grant: str, status: str, ttl: i64, addr: str) in region {
+fn add_session(store: *DoorStore, sid: str, grant: str, status: str, ttl: i64, addr: str) {
   now := now_unix_secs()
-  _ = create_session(store, &SessionRecord{ id: sid, subject: "alice", target_name: "hold", target_address: addr, protocol: "tcp", grant_hash: sha256_hex_str(grant), status: status, expires_at: now + ttl, created_at: now }) catch {}
+  gh_buf: [64]u8
+  gh := sha256_hex_str_buf(&gh_buf, grant)
+  _ = create_session(store, &SessionRecord{ id: sid, subject: "alice", target_name: "hold", target_address: addr, protocol: "tcp", grant_hash: gh, status: status, expires_at: now + ttl, created_at: now }) catch {}
 }
 
 fn test_tunnel_capacity_terminate_and_deadline() {
@@ -135,14 +137,12 @@ fn test_tunnel_capacity_terminate_and_deadline() {
     haddr = socket.ipv4(127, 0, 0, 1, listening_port(hl.descriptor, 0))
     hold_addr := loopback_addr(listening_port(hl.descriptor, 0))
     hs := HoldSrv{ lock: sync.mutex(), listener: hl }
-    sync.lock(&hs.lock)
     hth := posix.spawn<HoldSrv>(hold_srv_loop, &hs, .{ stack_size: 256 * 1024 }) catch nil
-    sync.unlock(&hs.lock)
     testing.expect(hth != nil, "hold thread spawned")
 
     store := open_mem_store()
     defer close_door_store(&store)
-    slock := sync.mutex()
+    slock := sq.gate()
     _ = upsert_target(&store, &TargetRecord{ name: "hold", protocol: "tcp", address: hold_addr, max_session_secs: 600, allowed_roles: "admin" }) catch {}
     add_session(&store, "sess_c1", "g1", "authorized", 600, hold_addr)
     add_session(&store, "sess_c2", "g2", "authorized", 600, hold_addr)
@@ -164,9 +164,9 @@ fn test_tunnel_capacity_terminate_and_deadline() {
     c2 := handshake(ts.port, "sess_c2", "g2")
     testing.expect(read_reply(&c2) == "ERR gateway at capacity", "tunnel past capacity is refused")
     net.connection_close(&c2)
-    sync.lock(&slock)
-    s2 := get_session(&store, "sess_c2") catch .{}
-    sync.unlock(&slock)
+    sq.checkout(&slock)
+    s2 := get_session_summary(&store, "sess_c2") catch .{}
+    sq.checkin(&slock)
     testing.expect(s2.status == "authorized", "refused tunnel does not consume the grant")
 
     // The kill switch reaches the registered tunnel.
@@ -183,9 +183,9 @@ fn test_tunnel_capacity_terminate_and_deadline() {
 
     // max_session_secs is enforced on a live tunnel: the reaper cuts it at the deadline. The
     // session is made here, so a slow machine cannot let it expire before the handshake.
-    sync.lock(&slock)
+    sq.checkout(&slock)
     add_session(&store, "sess_c4", "g4", "authorized", 2, hold_addr)
-    sync.unlock(&slock)
+    sq.checkin(&slock)
     start := now_unix_secs()
     c4 := handshake(ts.port, "sess_c4", "g4")
     testing.expect(read_reply(&c4) == "OK", "short session opens")
@@ -583,7 +583,7 @@ fn test_jit_pickup_bound_to_requesting_credential() {
     _ = upsert_door_token(&store, "admin", "root", "admin", "raw-admin", 0) catch {}
     _ = upsert_door_token(&store, "dtok_b1", "bob", "dba", "raw-bob-1", 600) catch {}
     _ = upsert_door_token(&store, "dtok_b2", "bob", "dba", "raw-bob-2", 600) catch {}
-    st := DoorServerState{ store: &store, tunnel_port: 9202, lock: sync.mutex() }
+    st := DoorServerState{ store: &store, tunnel_port: 9202, lock: sq.gate() }
     adm := tok_auth("raw-admin")
     b1 := tok_auth("raw-bob-1")
     b2 := tok_auth("raw-bob-2")
@@ -643,7 +643,7 @@ fn test_dial_cert_identity_and_roles() {
     random.fill(seed[..]) catch {}
     pub_k: [32]u8
     ed25519.public_key(pub_k[..], seed[..]) catch {}
-    st := DoorServerState{ store: &store, tunnel_port: 9202, dial_ca_pubkey: base64_encode_str(pub_k[..]), roles: cfg.config.roles, lock: sync.mutex() }
+    st := DoorServerState{ store: &store, tunnel_port: 9202, dial_ca_pubkey: base64_encode_str(pub_k[..]), roles: cfg.config.roles, lock: sq.gate() }
     adm := tok_auth("raw-admin")
     root_cert := cert_auth(seed[..], "root", "db")
     alice := cert_auth(seed[..], "alice", "db")
@@ -724,9 +724,7 @@ fn test_terminate_inside_register_activate_window() {
     haddr = socket.ipv4(127, 0, 0, 1, listening_port(hl.descriptor, 0))
     hold_addr := loopback_addr(listening_port(hl.descriptor, 0))
     hs := HoldSrv{ lock: sync.mutex(), listener: hl }
-    sync.lock(&hs.lock)
     hth := posix.spawn<HoldSrv>(hold_srv_loop, &hs, .{ stack_size: 256 * 1024 }) catch nil
-    sync.unlock(&hs.lock)
 
     store := open_mem_store()
     defer close_door_store(&store)
@@ -735,7 +733,7 @@ fn test_terminate_inside_register_activate_window() {
     now := now_unix_secs()
     _ = create_session(&store, &SessionRecord{ id: "sess_race", subject: "alice", target_name: "hold", target_address: hold_addr, protocol: "tcp", grant_hash: sha256_hex("g-race"), status: "authorized", expires_at: now + 600, created_at: now }) catch {}
 
-    st := DoorServerState{ store: &store, lock: sync.mutex() }
+    st := DoorServerState{ store: &store, lock: sq.gate() }
     ts := start_tunnel_server(&store, &st.lock, "127.0.0.1", 0) catch {
       testing.expect(false, "start_tunnel_server failed")
       return
@@ -775,10 +773,10 @@ fn test_terminate_inside_register_activate_window() {
       time.sleep(10 * time.Millisecond)
     }
     testing.expect(released, "handshake finished")
-    sync.lock(&st.lock)
-    s := get_session(&store, "sess_race") catch .{}
+    sq.checkout(&st.lock)
+    s := get_session_summary(&store, "sess_race") catch .{}
     audit := list_door_audit(&store, 100) catch []
-    sync.unlock(&st.lock)
+    sq.checkin(&st.lock)
     testing.expect(s.status == "terminated", s.status)
     connected := false
     for e in audit {

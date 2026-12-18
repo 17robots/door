@@ -3,10 +3,11 @@
 // Routing, auth, and BodyCheck live in server.dyn.
 
 use "core/io"
+use "core/slice"
 use json "heap/encoding/json"
 use "heap/strings"
 use "std/net/http"
-use "std/sync"
+use sq "vendor/sqlite"
 
 pub struct struct_grant {
   session_id: str,
@@ -21,14 +22,30 @@ pub struct PreparedSession {
 }
 
 // Prepares a new session record, grant token, SHA-256 grant hash, and audit detail
-// completely outside any mutex lock.
+// completely outside any mutex lock. Packs the generated strings into a single region
+// buffer so authorizing a session performs 1 allocation instead of 6.
 pub fn prepare_session(subject: str, tgt: *const TargetRecord, reason: str, with_grant: bool) PreparedSession in region {
-  sid := strings.format("sess_{}", random_hex(8))
+  sid_rnd: [16]u8
+  _ = random_hex_buf(sid_rnd[..], 8)
+  // Layout: "sess_" (5) + 16 = 21 | "sid=" (4) + 21 = 25 | optional "gr_" (3) + 32 = 35 | hash 64
+  total: usize = if with_grant { 21 + 25 + 35 + 64 } else { 21 + 25 }
+  buf := #alloc([]u8, total)
+  _ = slice.copy(buf[0..5], "sess_")
+  _ = slice.copy(buf[5..21], sid_rnd[..])
+  sid := #cast(str, buf[0..21])
+  _ = slice.copy(buf[21..25], "sid=")
+  _ = slice.copy(buf[25..46], buf[0..21])
+  audit_detail := #cast(str, buf[21..46])
   grant: str = ""
   grant_hash: str = ""
   if with_grant {
-    grant = strings.format("gr_{}", random_hex(16))
-    grant_hash = sha256_hex_str(grant)
+    _ = slice.copy(buf[46..49], "gr_")
+    _ = random_hex_buf(buf[49..81], 16)
+    grant = #cast(str, buf[46..81])
+    gh_buf: [64]u8
+    gh := sha256_hex_str_buf(&gh_buf, grant)
+    _ = slice.copy(buf[81..145], #cast([]const u8, gh))
+    grant_hash = #cast(str, buf[81..145])
   }
   now := now_unix_secs()
   // Bounded before the addition, so `now + ttl` cannot overflow even for legacy rows.
@@ -49,7 +66,7 @@ pub fn prepare_session(subject: str, tgt: *const TargetRecord, reason: str, with
       created_at: now,
     },
     grant_token: grant,
-    audit_detail: strings.format("sid={}", sid),
+    audit_detail: audit_detail,
   }
 }
 
@@ -88,9 +105,9 @@ fn d_session_authorize(res: *http.Response, req: *const http.Request, st: *DoorS
       return
     }
 
-    sync.lock(&st.lock)
+    sq.checkout(&st.lock)
     tgt := get_target(st.store, tname) catch .{}
-    sync.unlock(&st.lock)
+    sq.checkin(&st.lock)
     if tgt.name.len == 0 {
       try send_json(res, 404, json_err(strings.format("target '{}' not found", tname)))
       return
@@ -98,9 +115,9 @@ fn d_session_authorize(res: *http.Response, req: *const http.Request, st: *DoorS
 
     // Enforce identity policy: `dial-access-cert-v1` target scope AND RBAC role match.
     if !access_allowed(sub.roles, sub.via_cert, sub.cert_targets, &tgt) {
-      sync.lock(&st.lock)
+      sq.checkout(&st.lock)
       _ = record_door_audit(st.store, sub.subject, "session_authorize", tgt.name, "denied", "RBAC/cert target scope denied") catch {}
-      sync.unlock(&st.lock)
+      sq.checkin(&st.lock)
       try send_json(res, 403, json_err(strings.format("access denied to target '{}'", tgt.name)))
       return
     }
@@ -120,30 +137,34 @@ fn d_session_authorize(res: *http.Response, req: *const http.Request, st: *DoorS
         requester_cert_targets: join_csv(sub.cert_targets),
         via_cert: sub.via_cert,
       }
-      sync.lock(&st.lock)
+      sq.checkout(&st.lock)
       _ = create_access_request(st.store, &ar) catch {}
       _ = record_door_audit(st.store, sub.subject, "jit_request", tgt.name, "pending", rid) catch {}
-      sync.unlock(&st.lock)
-      try send_json(res, 202, strings.format("{{\"pending_approval\":true,\"request_id\":{},\"target\":{}}}", json.write_string(rid), json.write_string(tgt.name)))
+      sq.checkin(&st.lock)
+      w := json.region_writer(128)
+      json.object_begin(&w)
+      json.field(&w, "pending_approval", true)
+      json.field(&w, "request_id", rid)
+      json.field(&w, "target", tgt.name)
+      json.object_end(&w)
+      try send_json(res, 202, json.finish(&w) catch "{}")
       return
     }
 
     prep := prepare_session(sub.subject, &tgt, reason, true)
-    sync.lock(&st.lock)
+    sq.checkout(&st.lock)
     commit_prepared_session_locked(st.store, &prep)
-    sync.unlock(&st.lock)
-    try send_json(
-      res,
-      200,
-      strings.format(
-        "{{\"authorized\":true,\"session_id\":{},\"grant_token\":{},\"tunnel_port\":{},\"protocol\":{},\"expires_at\":{}}}",
-        json.write_string(prep.rec.id),
-        json.write_string(prep.grant_token),
-        st.tunnel_port,
-        json.write_string(tgt.protocol),
-        prep.rec.expires_at,
-      ),
-    )
+    sq.checkin(&st.lock)
+    w := json.region_writer(192)
+    json.object_begin(&w)
+    json.field(&w, "authorized", true)
+    json.field(&w, "session_id", prep.rec.id)
+    json.field(&w, "grant_token", prep.grant_token)
+    json.field(&w, "tunnel_port", st.tunnel_port)
+    json.field(&w, "protocol", tgt.protocol)
+    json.field(&w, "expires_at", prep.rec.expires_at)
+    json.object_end(&w)
+    try send_json(res, 200, json.finish(&w) catch "{}")
   }
 }
 
@@ -154,32 +175,32 @@ fn d_sessions_list(res: *http.Response, req: *const http.Request, st: *DoorServe
       try send_json(res, 401, json_err("unauthorized"))
       return
     }
-    sync.lock(&st.lock)
+    sq.checkout(&st.lock)
     sess := list_sessions_summary_scoped(st.store, 100, sub.subject, subject_is_admin(&sub)) catch []
-    sync.unlock(&st.lock)
-    b := strings.make_builder(sess.len * 224 + 32)
-    strings.push(&b, "{\"sessions\":[")
+    sq.checkin(&st.lock)
+    w := json.region_writer(sess.len * 256 + 32)
+    json.object_begin(&w)
+    json.key(&w, "sessions")
+    json.array_begin(&w)
     for i in 0..sess.len {
-      if i > 0 { strings.push(&b, ",") }
       s := &sess[i]
-      strings.push_format(
-        &b,
-        "{{\"id\":{},\"subject\":{},\"target_name\":{},\"protocol\":{},\"status\":{},\"bytes_in\":{},\"bytes_out\":{},\"created_at\":{},\"expires_at\":{},\"ended_at\":{},\"connector\":{}}}",
-        json.write_string(s.id),
-        json.write_string(s.subject),
-        json.write_string(s.target_name),
-        json.write_string(s.protocol),
-        json.write_string(s.status),
-        s.bytes_in,
-        s.bytes_out,
-        s.created_at,
-        s.expires_at,
-        s.ended_at,
-        json.write_string(s.connector),
-      )
+      json.object_begin(&w)
+      json.field(&w, "id", s.id)
+      json.field(&w, "subject", s.subject)
+      json.field(&w, "target_name", s.target_name)
+      json.field(&w, "protocol", s.protocol)
+      json.field(&w, "status", s.status)
+      json.field(&w, "bytes_in", s.bytes_in)
+      json.field(&w, "bytes_out", s.bytes_out)
+      json.field(&w, "created_at", s.created_at)
+      json.field(&w, "expires_at", s.expires_at)
+      json.field(&w, "ended_at", s.ended_at)
+      json.field(&w, "connector", s.connector)
+      json.object_end(&w)
     }
-    strings.push(&b, "]}")
-    try send_json(res, 200, strings.text(&b))
+    json.array_end(&w)
+    json.object_end(&w)
+    try send_json(res, 200, json.finish(&w) catch "{}")
   }
 }
 
@@ -191,18 +212,24 @@ fn d_session_terminate(res: *http.Response, req: *const http.Request, st: *DoorS
       return
     }
     sid := http.param(req, "id") catch ""
-    sync.lock(&st.lock)
-    s := get_session(st.store, sid) catch .{}
+    sq.checkout(&st.lock)
+    s := get_session_summary(st.store, sid) catch .{}
+    if s.id.len > 0 {
+      _ = update_session_state(st.store, sid, "terminated", s.bytes_in, s.bytes_out, "", now_unix_secs()) catch {}
+      _ = record_door_audit(st.store, sub.subject, "session_terminate", s.target_name, "ok", sid) catch {}
+    }
+    sq.checkin(&st.lock)
     if s.id.len == 0 {
-      sync.unlock(&st.lock)
       try send_json(res, 404, json_err("session not found"))
       return
     }
-    _ = update_session_state(st.store, sid, "terminated", s.bytes_in, s.bytes_out, "", now_unix_secs()) catch {}
-    _ = record_door_audit(st.store, sub.subject, "session_terminate", s.target_name, "ok", sid) catch {}
-    sync.unlock(&st.lock)
     _ = tunnel_kill_session(st.tunnel, sid)
-    try send_json(res, 200, strings.format("{{\"terminated\":true,\"id\":{}}}", json.write_string(sid)))
+    w := json.region_writer(64)
+    json.object_begin(&w)
+    json.field(&w, "terminated", true)
+    json.field(&w, "id", sid)
+    json.object_end(&w)
+    try send_json(res, 200, json.finish(&w) catch "{}")
   }
 }
 
@@ -214,9 +241,9 @@ fn d_session_recording(res: *http.Response, req: *const http.Request, st: *DoorS
       return
     }
     sid := http.param(req, "id") catch ""
-    sync.lock(&st.lock)
+    sq.checkout(&st.lock)
     s := get_session(st.store, sid) catch .{}
-    sync.unlock(&st.lock)
+    sq.checkin(&st.lock)
     if s.id.len == 0 {
       try send_json(res, 404, json_err("session not found"))
       return
@@ -225,16 +252,28 @@ fn d_session_recording(res: *http.Response, req: *const http.Request, st: *DoorS
       try send_json(res, 403, json_err("only admins or the session's own subject may read its recording"))
       return
     }
-    try send_json(res, 200, strings.format("{{\"id\":{},\"target\":{},\"bytes_in\":{},\"bytes_out\":{},\"recording\":{}}}", json.write_string(s.id), json.write_string(s.target_name), s.bytes_in, s.bytes_out, json.write_string(s.recording)))
+    w := json.region_writer(s.recording.len + 160)
+    json.object_begin(&w)
+    json.field(&w, "id", s.id)
+    json.field(&w, "target", s.target_name)
+    json.field(&w, "bytes_in", s.bytes_in)
+    json.field(&w, "bytes_out", s.bytes_out)
+    json.field(&w, "recording", s.recording)
+    json.object_end(&w)
+    try send_json(res, 200, json.finish(&w) catch "{}")
   }
 }
 
-fn push_request_json(b: *strings.Builder, r: *const AccessRequestRecord) in region {
-  strings.push_format(b, "{{\"id\":{},\"subject\":{},\"target_name\":{},\"reason\":{},\"status\":{},\"reviewer\":{},\"session_id\":{},\"created_at\":{},\"decided_at\":{}}}", json.write_string(r.id), json.write_string(r.subject), json.write_string(r.target_name), json.write_string(r.reason), json.write_string(r.status), json.write_string(r.reviewer), json.write_string(r.session_id), r.created_at, r.decided_at)
-}
-
-fn request_json(r: *const AccessRequestRecord) str in region {
-  return strings.format("{{\"id\":{},\"subject\":{},\"target_name\":{},\"reason\":{},\"status\":{},\"reviewer\":{},\"session_id\":{},\"created_at\":{},\"decided_at\":{}}}", json.write_string(r.id), json.write_string(r.subject), json.write_string(r.target_name), json.write_string(r.reason), json.write_string(r.status), json.write_string(r.reviewer), json.write_string(r.session_id), r.created_at, r.decided_at)
+fn write_request_fields(w: *json.Writer, r: *const AccessRequestRecord) {
+  json.field(w, "id", r.id)
+  json.field(w, "subject", r.subject)
+  json.field(w, "target_name", r.target_name)
+  json.field(w, "reason", r.reason)
+  json.field(w, "status", r.status)
+  json.field(w, "reviewer", r.reviewer)
+  json.field(w, "session_id", r.session_id)
+  json.field(w, "created_at", r.created_at)
+  json.field(w, "decided_at", r.decided_at)
 }
 
 fn d_requests_list(res: *http.Response, req: *const http.Request, st: *DoorServerState) !io.IoErr {
@@ -244,17 +283,21 @@ fn d_requests_list(res: *http.Response, req: *const http.Request, st: *DoorServe
       try send_json(res, 401, json_err("unauthorized"))
       return
     }
-    sync.lock(&st.lock)
+    sq.checkout(&st.lock)
     reqs := list_access_requests_scoped(st.store, sub.subject, subject_is_admin(&sub)) catch []
-    sync.unlock(&st.lock)
-    b := strings.make_builder(reqs.len * 192 + 32)
-    strings.push(&b, "{\"requests\":[")
+    sq.checkin(&st.lock)
+    w := json.region_writer(reqs.len * 224 + 32)
+    json.object_begin(&w)
+    json.key(&w, "requests")
+    json.array_begin(&w)
     for i in 0..reqs.len {
-      if i > 0 { strings.push(&b, ",") }
-      push_request_json(&b, &reqs[i])
+      json.object_begin(&w)
+      write_request_fields(&w, &reqs[i])
+      json.object_end(&w)
     }
-    strings.push(&b, "]}")
-    try send_json(res, 200, strings.text(&b))
+    json.array_end(&w)
+    json.object_end(&w)
+    try send_json(res, 200, json.finish(&w) catch "{}")
   }
 }
 
@@ -268,60 +311,69 @@ fn d_request_get(res: *http.Response, req: *const http.Request, st: *DoorServerS
       return
     }
     rid := http.param(req, "id") catch ""
-    sync.lock(&st.lock)
-    ar := get_access_request(st.store, rid) catch .{}
     s := SessionRecord{}
     tgt := TargetRecord{}
+    sq.checkout(&st.lock)
+    ar := get_access_request(st.store, rid) catch .{}
     if ar.id.len > 0 && sub.subject == ar.subject && ar.status == "approved" && ar.session_id.len > 0 {
-      s = get_session(st.store, ar.session_id) catch .{}
+      s = get_session_summary(st.store, ar.session_id) catch .{}
       if s.id.len > 0 && s.status == "authorized" && s.grant_hash.len == 0 && now_unix_secs() < s.expires_at {
         tgt = get_target(st.store, ar.target_name) catch .{}
       }
     }
-    sync.unlock(&st.lock)
+    sq.checkin(&st.lock)
     if ar.id.len == 0 || !subject_can_see(&sub, ar.subject) {
       try send_json(res, 404, json_err("request not found"))
       return
     }
-    grant_part: str = ""
+    w := json.region_writer(384)
+    json.object_begin(&w)
+    write_request_fields(&w, &ar)
     if sub.subject == ar.subject && ar.status == "approved" && ar.session_id.len > 0 {
       if s.id.len > 0 && s.status == "authorized" && s.grant_hash.len == 0 && now_unix_secs() < s.expires_at {
         // The grant goes only to the credential that made the request, and only while that
         // credential is still allowed to reach the target.
         if !is_requesting_credential(&sub, &ar) {
           denied_detail := strings.format("req={} not the requesting credential", ar.id)
-          sync.lock(&st.lock)
+          sq.checkout(&st.lock)
           _ = record_door_audit(st.store, sub.subject, "jit_grant_pickup", ar.target_name, "denied", denied_detail) catch {}
-          sync.unlock(&st.lock)
+          sq.checkin(&st.lock)
           try send_json(res, 403, json_err("the grant can only be collected with the credential that made the request"))
           return
         }
         if tgt.name.len == 0 || !access_allowed(sub.roles, sub.via_cert, sub.cert_targets, &tgt) {
           denied_detail := strings.format("req={} requester no longer allowed", ar.id)
-          sync.lock(&st.lock)
+          sq.checkout(&st.lock)
           _ = record_door_audit(st.store, sub.subject, "jit_grant_pickup", ar.target_name, "denied", denied_detail) catch {}
-          sync.unlock(&st.lock)
+          sq.checkin(&st.lock)
           try send_json(res, 403, json_err(strings.format("requester is no longer allowed to access target '{}'", ar.target_name)))
           return
         }
-        grant := strings.format("gr_{}", random_hex(16))
-        grant_hash := sha256_hex_str(grant)
+        grant_buf: [35]u8
+        _ = slice.copy(grant_buf[0..3], "gr_")
+        _ = random_hex_buf(grant_buf[3..35], 16)
+        grant := #cast(str, grant_buf[..])
+        gh_buf: [64]u8
+        grant_hash := sha256_hex_str_buf(&gh_buf, grant)
         ok_detail := strings.format("req={} sid={}", ar.id, s.id)
-        sync.lock(&st.lock)
+        sq.checkout(&st.lock)
         claimed := set_session_grant_once(st.store, s.id, grant_hash) catch false
         if claimed {
           _ = record_door_audit(st.store, sub.subject, "jit_grant_pickup", ar.target_name, "ok", ok_detail) catch {}
         }
-        sync.unlock(&st.lock)
+        sq.checkin(&st.lock)
         if claimed {
-          grant_part = strings.format(",\"grant_token\":{},\"tunnel_port\":{},\"protocol\":{},\"expires_at\":{}", json.write_string(grant), st.tunnel_port, json.write_string(s.protocol), s.expires_at)
+          json.field(&w, "grant_token", grant)
+          json.field(&w, "tunnel_port", st.tunnel_port)
+          json.field(&w, "protocol", s.protocol)
+          json.field(&w, "expires_at", s.expires_at)
         }
       } else if s.id.len > 0 && s.grant_hash.len > 0 {
-        grant_part = ",\"grant_picked_up\":true"
+        json.field(&w, "grant_picked_up", true)
       }
     }
-    base := request_json(&ar)
-    try send_json(res, 200, strings.format("{}{}}}", base[..base.len - 1], grant_part))
+    json.object_end(&w)
+    try send_json(res, 200, json.finish(&w) catch "{}")
   }
 }
 
@@ -333,18 +385,17 @@ fn d_request_approve(res: *http.Response, req: *const http.Request, st: *DoorSer
       return
     }
     rid := http.param(req, "id") catch ""
-    sync.lock(&st.lock)
-    empty_r := AccessRequestRecord{}
-    ar := get_access_request(st.store, rid) catch empty_r
     tgt := TargetRecord{}
     tok := DoorTokenRecord{}
+    sq.checkout(&st.lock)
+    ar := get_access_request(st.store, rid) catch .{}
     if ar.id.len > 0 && ar.status == "pending" {
       tgt = get_target(st.store, ar.target_name) catch .{}
       if tgt.name.len > 0 && !ar.via_cert {
         tok = get_usable_door_token(st.store, ar.requester_token_id) catch .{}
       }
     }
-    sync.unlock(&st.lock)
+    sq.checkin(&st.lock)
     if ar.id.len == 0 {
       try send_json(res, 404, json_err("request not found"))
       return
@@ -367,9 +418,9 @@ fn d_request_approve(res: *http.Response, req: *const http.Request, st: *DoorSer
     } else {
       if tok.id.len == 0 || tok.subject != ar.subject {
         denied_detail := strings.format("req={} requester credential no longer valid", rid)
-        sync.lock(&st.lock)
+        sq.checkout(&st.lock)
         _ = record_door_audit(st.store, sub.subject, "jit_approve", ar.target_name, "denied", denied_detail) catch {}
-        sync.unlock(&st.lock)
+        sq.checkin(&st.lock)
         try send_json(res, 403, json_err("requester's token is revoked, expired or unknown"))
         return
       }
@@ -377,27 +428,35 @@ fn d_request_approve(res: *http.Response, req: *const http.Request, st: *DoorSer
     }
     if !access_allowed(roles, ar.via_cert, cert_targets, &tgt) {
       denied_detail := strings.format("req={} requester no longer allowed", rid)
-      sync.lock(&st.lock)
+      sq.checkout(&st.lock)
       _ = record_door_audit(st.store, sub.subject, "jit_approve", ar.target_name, "denied", denied_detail) catch {}
-      sync.unlock(&st.lock)
+      sq.checkin(&st.lock)
       try send_json(res, 403, json_err(strings.format("requester is not allowed to access target '{}'", tgt.name)))
       return
     }
     prep := prepare_session(ar.subject, &tgt, ar.reason, false)
     approve_detail := strings.format("req={} sid={}", rid, prep.rec.id)
-    sync.lock(&st.lock)
+    sq.checkout(&st.lock)
     claimed := transition_access_request(st.store, rid, "pending", "approved", sub.subject) catch false
     if claimed {
       commit_prepared_session_locked(st.store, &prep)
       _ = set_access_request_session(st.store, rid, prep.rec.id) catch {}
       _ = record_door_audit(st.store, sub.subject, "jit_approve", ar.target_name, "ok", approve_detail) catch {}
     }
-    sync.unlock(&st.lock)
+    sq.checkin(&st.lock)
     if !claimed {
       try send_json(res, 409, json_err("request is no longer pending"))
       return
     }
-    try send_json(res, 200, strings.format("{{\"approved\":true,\"request_id\":{},\"session_id\":{},\"subject\":{},\"expires_at\":{}}}", json.write_string(rid), json.write_string(prep.rec.id), json.write_string(ar.subject), prep.rec.expires_at))
+    w := json.region_writer(192)
+    json.object_begin(&w)
+    json.field(&w, "approved", true)
+    json.field(&w, "request_id", rid)
+    json.field(&w, "session_id", prep.rec.id)
+    json.field(&w, "subject", ar.subject)
+    json.field(&w, "expires_at", prep.rec.expires_at)
+    json.object_end(&w)
+    try send_json(res, 200, json.finish(&w) catch "{}")
   }
 }
 
@@ -410,48 +469,58 @@ fn d_request_deny(res: *http.Response, req: *const http.Request, st: *DoorServer
     }
     rid := http.param(req, "id") catch ""
     deny_detail := strings.format("req={}", rid)
-    sync.lock(&st.lock)
+    sq.checkout(&st.lock)
     ar := get_access_request(st.store, rid) catch .{}
+    sq.checkin(&st.lock)
     if ar.id.len == 0 {
-      sync.unlock(&st.lock)
       try send_json(res, 404, json_err("request not found"))
       return
     }
     if ar.status == "pending" {
+      sq.checkout(&st.lock)
       ok := transition_access_request(st.store, rid, "pending", "denied", sub.subject) catch false
       if ok {
         _ = record_door_audit(st.store, sub.subject, "jit_deny", ar.target_name, "denied", deny_detail) catch {}
       }
-      sync.unlock(&st.lock)
+      sq.checkin(&st.lock)
       if !ok {
         try send_json(res, 409, json_err("request is no longer pending"))
         return
       }
-      try send_json(res, 200, strings.format("{{\"denied\":true,\"request_id\":{}}}", json.write_string(rid)))
+      w := json.region_writer(96)
+      json.object_begin(&w)
+      json.field(&w, "denied", true)
+      json.field(&w, "request_id", rid)
+      json.object_end(&w)
+      try send_json(res, 200, json.finish(&w) catch "{}")
       return
     }
     if ar.status == "approved" {
       // Changing one's mind after approval revokes the session and cuts any live tunnel.
+      revoke_detail := strings.format("req={} sid={}", rid, ar.session_id)
+      sq.checkout(&st.lock)
       ok := transition_access_request(st.store, rid, "approved", "revoked", sub.subject) catch false
       if !ok {
-        sync.unlock(&st.lock)
+        sq.checkin(&st.lock)
         try send_json(res, 409, json_err("request is no longer approved"))
         return
       }
-      s := get_session(st.store, ar.session_id) catch .{}
+      s := get_session_summary(st.store, ar.session_id) catch .{}
       if s.id.len > 0 && (s.status == "authorized" || s.status == "active") {
         _ = update_session_state(st.store, s.id, "terminated", s.bytes_in, s.bytes_out, "", now_unix_secs()) catch {}
       }
-      sync.unlock(&st.lock)
-      revoke_detail := strings.format("req={} sid={}", rid, ar.session_id)
-      sync.lock(&st.lock)
       _ = record_door_audit(st.store, sub.subject, "jit_revoke", ar.target_name, "ok", revoke_detail) catch {}
-      sync.unlock(&st.lock)
+      sq.checkin(&st.lock)
       if ar.session_id.len > 0 { _ = tunnel_kill_session(st.tunnel, ar.session_id) }
-      try send_json(res, 200, strings.format("{{\"denied\":true,\"request_id\":{},\"revoked_session\":{}}}", json.write_string(rid), json.write_string(ar.session_id)))
+      w := json.region_writer(128)
+      json.object_begin(&w)
+      json.field(&w, "denied", true)
+      json.field(&w, "request_id", rid)
+      json.field(&w, "revoked_session", ar.session_id)
+      json.object_end(&w)
+      try send_json(res, 200, json.finish(&w) catch "{}")
       return
     }
-    sync.unlock(&st.lock)
     try send_json(res, 409, json_err(strings.format("request is already {}", ar.status)))
   }
 }
