@@ -335,10 +335,15 @@ pub fn tunnel_recheck_connector_sessions(ts: *TunnelServer) usize in region {
     }
     if why.len > 0 {
       update_session_state(ts.store, o.sid, "terminated", sess.bytes_in, sess.bytes_out, "", now_unix_secs()) catch {}
-      record_door_audit(ts.store, "system", "session_terminate", sess.target_name, "ok", strings.format("sid={} subject={} {}", o.sid, sess.subject, why)) catch {}
     }
     sync.unlock(ts.store_lock)
-    if why.len > 0 && tunnel_kill_session(ts, o.sid) { n += 1 }
+    if why.len > 0 {
+      detail := strings.format("sid={} subject={} {}", o.sid, sess.subject, why)
+      sync.lock(ts.store_lock)
+      record_door_audit(ts.store, "system", "session_terminate", sess.target_name, "ok", detail) catch {}
+      sync.unlock(ts.store_lock)
+      if tunnel_kill_session(ts, o.sid) { n += 1 }
+    }
   }
   return n
 }
@@ -430,15 +435,19 @@ pub fn tunnel_serve_session(ts: *TunnelServer, client: *DoorStream, sid: str, gr
     return
   }
   // A UDP-only target never gets a TCP stream, and a TCP target never gets datagrams.
-  wrong_transport: str = ""
-  if use_udp && !protocol_allows_udp(tgt.protocol) {
-    wrong_transport = strings.format("ERR target '{}' does not carry UDP (protocol {})\n", tgt.name, tgt.protocol)
-  } else if !use_udp && !protocol_allows_tcp(tgt.protocol) {
-    wrong_transport = strings.format("ERR target '{}' is UDP only (protocol udp); use a door that speaks UDP tunnels\n", tgt.name)
-  }
-  if wrong_transport.len > 0 {
+  bad_udp := use_udp && !protocol_allows_udp(tgt.protocol)
+  bad_tcp := !use_udp && !protocol_allows_tcp(tgt.protocol)
+  if bad_udp || bad_tcp {
     update_session_state(ts.store, sid, "failed", 0, 0, "", now_unix_secs()) catch {}
-    record_door_audit(ts.store, sess.subject, "session_connect", sess.target_name, "denied", strings.format("sid={} transport={} protocol={}", sid, transport, tgt.protocol)) catch {}
+    sync.unlock(ts.store_lock)
+    wrong_transport := if bad_udp {
+      strings.format("ERR target '{}' does not carry UDP (protocol {})\n", tgt.name, tgt.protocol)
+    } else {
+      strings.format("ERR target '{}' is UDP only (protocol udp); use a door that speaks UDP tunnels\n", tgt.name)
+    }
+    denied_detail := strings.format("sid={} transport={} protocol={}", sid, transport, tgt.protocol)
+    sync.lock(ts.store_lock)
+    record_door_audit(ts.store, sess.subject, "session_connect", sess.target_name, "denied", denied_detail) catch {}
     sync.unlock(ts.store_lock)
     stream_write_str(client, wrong_transport) catch {}
     return
@@ -513,6 +522,11 @@ pub fn tunnel_serve_session(ts: *TunnelServer, client: *DoorStream, sid: str, gr
   // 3c. Re-check and consume the grant now that the tunnel is reachable by terminate:
   // a terminate that landed after step 2 is seen here; one that lands after this
   // point finds the registered slot and shuts it down.
+  // Build the connect audit detail outside store_lock to keep the critical section short.
+  ok_detail := if via_name.len > 0 { strings.format("sid={} via={}", sid, via_name) } else { strings.format("sid={}", sid) }
+  if use_udp { ok_detail = strings.format("{} transport=udp", ok_detail) }
+  if origin.len > 0 { ok_detail = strings.format("{} origin=connector-link", ok_detail) }
+
   sync.lock(ts.store_lock)
   // A connector client session: the connector and its roles must still allow the target.
   // A revocation that lands after this point finds the registered slot and cuts it.
@@ -523,22 +537,21 @@ pub fn tunnel_serve_session(ts: *TunnelServer, client: *DoorStream, sid: str, gr
   activated := false
   if denied.len > 0 {
     update_session_state(ts.store, sid, "terminated", 0, 0, "", now_unix_secs()) catch {}
-    record_door_audit(ts.store, sess.subject, "session_connect", sess.target_name, "denied", strings.format("sid={} {}", sid, denied)) catch {}
   } else {
     activated = activate_session(ts.store, sid) catch false
   }
   if activated {
-    detail := strings.format("sid={}", sid)
     if via_name.len > 0 {
-      detail = strings.format("sid={} via={}", sid, via_name)
       set_session_connector(ts.store, sid, via_name) catch {}
     }
-    if use_udp { detail = strings.format("{} transport=udp", detail) }
-    if origin.len > 0 { detail = strings.format("{} origin=connector-link", detail) }
-    record_door_audit(ts.store, sess.subject, "session_connect", sess.target_name, "ok", detail) catch {}
+    record_door_audit(ts.store, sess.subject, "session_connect", sess.target_name, "ok", ok_detail) catch {}
   }
   sync.unlock(ts.store_lock)
   if denied.len > 0 {
+    denied_detail := strings.format("sid={} {}", sid, denied)
+    sync.lock(ts.store_lock)
+    record_door_audit(ts.store, sess.subject, "session_connect", sess.target_name, "denied", denied_detail) catch {}
+    sync.unlock(ts.store_lock)
     stream_write_str(client, strings.format("ERR {}\n", denied)) catch {}
     return
   }
@@ -602,7 +615,10 @@ fn tunnel_finish(ts: *TunnelServer, sid: str, sess: *const SessionRecord, bytes_
     "closed"
   }
   _ = update_session_state(ts.store, sid, final_st, bytes_in, bytes_out, rec_str, now_unix_secs()) catch {}
-  _ = record_door_audit(ts.store, sess.subject, "session_close", sess.target_name, "ok", strings.format("sid={} in={} out={} status={}{}", sid, bytes_in, bytes_out, final_st, extra)) catch {}
+  sync.unlock(ts.store_lock)
+  close_detail := strings.format("sid={} in={} out={} status={}{}", sid, bytes_in, bytes_out, final_st, extra)
+  sync.lock(ts.store_lock)
+  _ = record_door_audit(ts.store, sess.subject, "session_close", sess.target_name, "ok", close_detail) catch {}
   sync.unlock(ts.store_lock)
 }
 

@@ -631,14 +631,22 @@ fn agent_client_answer(agent: *ConnectorAgent, line: str) {
 // Counts one more client session against the gateway's limit. "" when it may start, else why not.
 fn agent_client_acquire(agent: *ConnectorAgent) str in region {
   sync.lock(&agent.lock)
-  defer sync.unlock(&agent.lock)
-  if agent.cur == nil { return "not connected to the gateway" }
-  if agent.client_max == 0 { return "the gateway does not serve client tunnels for connectors (upgrade it)" }
+  if agent.cur == nil {
+    sync.unlock(&agent.lock)
+    return "not connected to the gateway"
+  }
+  max_open := agent.client_max
+  if max_open == 0 {
+    sync.unlock(&agent.lock)
+    return "the gateway does not serve client tunnels for connectors (upgrade it)"
+  }
   live := atomic.load_u32(&agent.client_live, atomic.SeqCst)
-  if live >= agent.client_max {
-    return strings.format("client session limit reached ({} open)", agent.client_max)
+  if live >= max_open {
+    sync.unlock(&agent.lock)
+    return strings.format("client session limit reached ({} open)", max_open)
   }
   atomic.store_u32(&agent.client_live, live + 1, atomic.SeqCst)
+  sync.unlock(&agent.lock)
   return ""
 }
 
@@ -654,6 +662,7 @@ fn agent_client_release(agent: *ConnectorAgent) {
 // control link, then attaches the granted session on a new connection to the connector port.
 // "" with `gw` open and ready for the session's bytes (or frames), else why not (`gw` closed).
 fn agent_client_open(agent: *ConnectorAgent, target: str, transport: str, gw: *DoorStream) str in region {
+  id := random_hex(8)
   sync.lock(&agent.lock)
   link := agent.cur
   if link == nil {
@@ -674,7 +683,6 @@ fn agent_client_open(agent: *ConnectorAgent, target: str, transport: str, gw: *D
   r := &agent.reqs[#cast(usize, idx)]
   r.* = .{}
   r.in_use = true
-  id := random_hex(8)
   _ = copy_into(r.id[..], id)
   // Keeps the link's stream alive while writing (agent_link_once waits for users).
   _ = atomic.fetch_add_u32(&link.users, 1, atomic.SeqCst)
@@ -691,18 +699,16 @@ fn agent_client_open(agent: *ConnectorAgent, target: str, transport: str, gw: *D
     if left > 100 * time.Millisecond { left = 100 * time.Millisecond }
     _ = sync.condition_wait_timeout(&agent.cond, &agent.lock, left) catch .TimedOut
   }
-  done := r.done
-  ok := r.ok
-  sid := #clone(fixed_str(r.sid[..], r.sid_len))
-  grant := #clone(fixed_str(r.grant[..], r.grant_len))
-  why := #clone(fixed_str(r.err[..], r.err_len))
+  snap := r.*
   r.in_use = false
   sync.unlock(&agent.lock)
+  sid := fixed_str(snap.sid[..], snap.sid_len)
+  grant := fixed_str(snap.grant[..], snap.grant_len)
   if !wrote { return "the gateway link dropped" }
-  if !done {
+  if !snap.done {
     return if agent_stopped(agent) { "connector stopping" } else { "no answer from the gateway" }
   }
-  if !ok { return why }
+  if !snap.ok { return #clone(fixed_str(snap.err[..], snap.err_len)) }
 
   derr := agent_dial_gateway(agent, gw)
   if derr.len > 0 { return strings.format("data connection failed: {}", derr) }

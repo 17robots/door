@@ -114,6 +114,9 @@ fn d_connector_create(res: *http.Response, req: *const http.Request, st: *DoorSe
       try send_json(res, 500, json_err("no secure random source available"))
       return
     }
+    has_desc := bc_present(parsed, "description")
+    has_roles := bc_present(parsed, "roles")
+    detail: str = if has_roles { strings.format("token issued roles={}", roles) } else { "token issued" }
     sync.lock(&st.lock)
     failed := false
     issued := issue_connector_token(st.store, name, tok) catch {
@@ -121,13 +124,11 @@ fn d_connector_create(res: *http.Response, req: *const http.Request, st: *DoorSe
       break false
     }
     if issued {
-      detail: str = "token issued"
-      if bc_present(parsed, "description") {
+      if has_desc {
         _ = set_connector_description(st.store, name, description) catch false
       }
-      if bc_present(parsed, "roles") {
+      if has_roles {
         _ = set_connector_roles(st.store, name, roles) catch false
-        detail = strings.format("token issued roles={}", roles)
       }
       record_door_audit(st.store, sub.subject, "connector_create", name, "ok", detail) catch {}
     }
@@ -198,10 +199,11 @@ fn d_connector_roles(res: *http.Response, req: *const http.Request, st: *DoorSer
       try send_json(res, 400, json_err(rerr))
       return
     }
+    roles_detail := strings.format("roles={}", roles)
     sync.lock(&st.lock)
     found := set_connector_roles(st.store, name, roles) catch false
     if found {
-      record_door_audit(st.store, sub.subject, "connector_roles", name, "ok", strings.format("roles={}", roles)) catch {}
+      record_door_audit(st.store, sub.subject, "connector_roles", name, "ok", roles_detail) catch {}
     }
     sync.unlock(&st.lock)
     if !found {

@@ -4,11 +4,14 @@
 //   - Live zero-trust full-duplex audited TCP tunnel with recording, single-use grant rejection, & audit chain verification
 
 use "core/crypto/ed25519"
+use "core/fmt"
+use "core/io"
 use json "heap/encoding/json"
 use "heap/strings"
 use "std/crypto/random"
 use "std/fs"
 use "std/net"
+use "std/net/http"
 use "std/net/socket"
 use "std/sync"
 use "std/testing"
@@ -201,7 +204,8 @@ fn test_live_audited_zero_trust_tunnel_and_audit_chain() {
     vr_bad := verify_door_audit_chain(&store)
     testing.expect(!vr_bad.ok && vr_bad.broken_id == 1, "door audit tamper detected")
 
-    ui_html := DoorWebUiHtml
+    ui_html := door_web_ui_html()
+    testing.expect(DoorWebUiHtmlGz.len > 1000 && DoorWebUiHtmlGz.len < ui_html.len / 3, "embedded Door Web UI is pre-gzipped")
     testing.expect(ui_html.len > 4000 && strings.contains(ui_html, "/v1/sessions"), "embedded Door Web UI intact")
     testing.expect(strings.contains(ui_html, "id=\"target-form-panel\" class=\"panel\" data-closable"), "collapsible target form panel present")
     testing.expect(strings.contains(ui_html, "id=\"conn-form-panel\" class=\"panel\" data-closable"), "collapsible connector form panel present")
@@ -211,6 +215,33 @@ fn test_live_audited_zero_trust_tunnel_and_audit_chain() {
     testing.expect(strings.contains(ui_html, "KitUI.confirmInline"), "KitUI.confirmInline wired")
     testing.expect(strings.contains(ui_html, "actions-cell"), "single-line actions-cell wired")
     testing.expect(!strings.contains(ui_html, "confirm("), "no browser confirm() dialogs remain")
+
+    // Verify /ui serves pre-gzipped bytes when Accept-Encoding: gzip is sent and raw HTML otherwise.
+    ui_st := DoorServerState{ enable_ui: true }
+    gz_req_raw := "GET /ui HTTP/1.1\r\nHost: localhost\r\nAccept-Encoding: gzip, deflate\r\n\r\n"
+    gz_req := http.Request{ raw: gz_req_raw, method: "GET", target: "/ui", path: "/ui", header_length: gz_req_raw.len }
+    gz_storage := #alloc([]u8, 64 * 1024)
+    gz_buf := fmt.buffer(gz_storage)
+    gz_res := http.Response{ output: io.buffer_writer(&gz_buf) }
+    d_web_ui(&gz_res, &gz_req, &ui_st) catch { testing.expect(false, "gzip /ui failed") }
+    gz_raw := fmt.text(&gz_buf)
+    testing.expect(gz_res.status == 200, "gzip /ui returns 200")
+    testing.expect(strings.contains(gz_raw, "Content-Encoding: gzip\r\n"), "gzip /ui sets Content-Encoding: gzip")
+    testing.expect(strings.contains(gz_raw, "Vary: Accept-Encoding\r\n"), "gzip /ui sets Vary: Accept-Encoding")
+    gz_sep := strings.find(gz_raw, "\r\n\r\n") catch gz_raw.len
+    testing.expect(gz_sep + 4 <= gz_raw.len && gz_raw.len - (gz_sep + 4) == DoorWebUiHtmlGz.len, "gzip /ui body matches pre-compressed bytes")
+
+    plain_req_raw := "GET /ui HTTP/1.1\r\nHost: localhost\r\n\r\n"
+    plain_req := http.Request{ raw: plain_req_raw, method: "GET", target: "/ui", path: "/ui", header_length: plain_req_raw.len }
+    plain_storage := #alloc([]u8, 128 * 1024)
+    plain_buf := fmt.buffer(plain_storage)
+    plain_res := http.Response{ output: io.buffer_writer(&plain_buf) }
+    d_web_ui(&plain_res, &plain_req, &ui_st) catch { testing.expect(false, "plain /ui failed") }
+    plain_raw := fmt.text(&plain_buf)
+    testing.expect(plain_res.status == 200, "plain /ui returns 200")
+    testing.expect(!strings.contains(plain_raw, "Content-Encoding: gzip"), "plain /ui omits Content-Encoding")
+    testing.expect(strings.contains(plain_raw, "Vary: Accept-Encoding\r\n"), "plain /ui sets Vary: Accept-Encoding")
+    testing.expect(strings.contains(plain_raw, "/v1/sessions"), "plain /ui serves decompressed HTML")
   }
 }
 

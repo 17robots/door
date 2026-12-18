@@ -78,9 +78,10 @@ fn d_targets_upsert(res: *http.Response, req: *const http.Request, st: *DoorServ
       return
     }
     if rec.via.len > 0 {
+      via_list := split_via(rec.via)
       sync.lock(&st.lock)
       missing: str = ""
-      for v in split_via(rec.via) {
+      for v in via_list {
         cr := get_connector(st.store, v) catch .{}
         if cr.name.len == 0 {
           missing = v
@@ -210,12 +211,13 @@ fn d_token_create(res: *http.Response, req: *const http.Request, st: *DoorServer
       return
     }
     tid := strings.format("dtok_{}", random_hex(6))
-    sync.lock(&st.lock)
     raw := mint_door_token(&st.store.signing_key, tid, subject)
+    audit_detail := strings.format("id={} roles={} ttl={}", tid, roles, ttl)
+    sync.lock(&st.lock)
     ok := true
     upsert_door_token(st.store, tid, subject, roles, raw, ttl) catch { ok = false }
     if ok {
-      _ = record_door_audit(st.store, sub.subject, "token_create", subject, "ok", strings.format("id={} roles={} ttl={}", tid, roles, ttl)) catch {}
+      _ = record_door_audit(st.store, sub.subject, "token_create", subject, "ok", audit_detail) catch {}
     }
     sync.unlock(&st.lock)
     if !ok {

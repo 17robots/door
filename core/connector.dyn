@@ -238,6 +238,10 @@ pub fn connector_candidates(hub: *ConnectorHub, via_csv: str) []str in region {
 pub fn hub_link_status(hub: *ConnectorHub, name: str) ConnectorLinkStatus in region {
   st := ConnectorLinkStatus{}
   if hub == nil { return st }
+  ver_buf: [32]u8
+  ver_len: usize = 0
+  rem_buf: [64]u8
+  rem_len: usize = 0
   sync.lock(&hub.lock)
   for i in 0..hub.links.len {
     l := &hub.links[i]
@@ -245,12 +249,18 @@ pub fn hub_link_status(hub: *ConnectorHub, name: str) ConnectorLinkStatus in reg
       st.connected = true
       st.connected_at = l.connected_at
       st.last_seen = l.last_seen
-      st.version = #clone(fixed_str(l.version[..], l.version_len))
-      st.remote = #clone(fixed_str(l.remote[..], l.remote_len))
+      ver_buf = l.version
+      ver_len = l.version_len
+      rem_buf = l.remote
+      rem_len = l.remote_len
       break
     }
   }
   sync.unlock(&hub.lock)
+  if st.connected {
+    st.version = #clone(fixed_str(ver_buf[..], ver_len))
+    st.remote = #clone(fixed_str(rem_buf[..], rem_len))
+  }
   return st
 }
 
@@ -352,7 +362,6 @@ pub fn hub_client_sessions(hub: *ConnectorHub, name: str) u32 {
 fn client_grant_reserve(hub: *ConnectorHub, name: str, limit: i64, why: *str) isize in region {
   now := time.monotonic_ns()
   sync.lock(&hub.lock)
-  defer sync.unlock(&hub.lock)
   mine: i64 = 0
   free: isize = -1
   for i in 0..hub.clients.len {
@@ -366,10 +375,12 @@ fn client_grant_reserve(hub: *ConnectorHub, name: str, limit: i64, why: *str) is
     if fixed_str(g.connector[..], g.connector_len) == name { mine += 1 }
   }
   if mine >= limit {
+    sync.unlock(&hub.lock)
     why.* = strings.format("connector client session limit reached ({} open)", limit)
     return -1
   }
   if free < 0 {
+    sync.unlock(&hub.lock)
     why.* = "gateway at capacity (connector client sessions)"
     return -1
   }
@@ -378,16 +389,22 @@ fn client_grant_reserve(hub: *ConnectorHub, name: str, limit: i64, why: *str) is
   g.in_use = true
   g.connector_len = copy_into(g.connector[..], name)
   g.issued_ns = now
+  sync.unlock(&hub.lock)
   return free
 }
 
-fn client_grant_set(hub: *ConnectorHub, idx: isize, sid: str, grant_hash: str) {
+fn client_grant_set(hub: *ConnectorHub, idx: isize, name: str, sid: str, grant_hash: str) bool {
   sync.lock(&hub.lock)
   g := &hub.clients[#cast(usize, idx)]
+  if !g.in_use || fixed_str(g.connector[..], g.connector_len) != name {
+    sync.unlock(&hub.lock)
+    return false
+  }
   g.sid_len = copy_into(g.sid[..], sid)
   _ = copy_into(g.grant_hash[..], grant_hash)
   g.issued_ns = time.monotonic_ns()
   sync.unlock(&hub.lock)
+  return true
 }
 
 fn client_grant_release(hub: *ConnectorHub, idx: isize) {
@@ -434,6 +451,7 @@ fn hub_client_request(hub: *ConnectorHub, s: *DoorStream, name: str, args: str) 
     sync.lock(hub.store_lock)
     rec := get_connector(hub.store, name) catch .{}
     tgt := get_target(hub.store, target) catch .{}
+    sync.unlock(hub.store_lock)
     if tgt.name.len == 0 {
       why = strings.format("target '{}' not found", target)
     } else {
@@ -443,14 +461,23 @@ fn hub_client_request(hub: *ConnectorHub, s: *DoorStream, name: str, args: str) 
       idx = client_grant_reserve(hub, name, connector_client_limit(&rec), &why)
     }
     if why.len == 0 {
-      g := issue_session_in_store(hub.store, subject, &tgt, "connector client tunnel", true)
-      sid = g.session_id
-      grant = g.grant_token
-      client_grant_set(hub, idx, sid, sha256_hex_str(grant))
-    } else {
-      record_door_audit(hub.store, subject, "session_authorize", target, "denied", strings.format("connector client tunnel transport={}: {}", transport, why)) catch {}
+      prep := prepare_session(subject, &tgt, "connector client tunnel", true)
+      sync.lock(hub.store_lock)
+      commit_prepared_session_locked(hub.store, &prep)
+      sync.unlock(hub.store_lock)
+      if client_grant_set(hub, idx, name, prep.rec.id, prep.rec.grant_hash) {
+        sid = prep.rec.id
+        grant = prep.grant_token
+      } else {
+        why = "connector link dropped"
+      }
     }
-    sync.unlock(hub.store_lock)
+    if why.len > 0 {
+      denied_detail := strings.format("connector client tunnel transport={}: {}", transport, why)
+      sync.lock(hub.store_lock)
+      record_door_audit(hub.store, subject, "session_authorize", target, "denied", denied_detail) catch {}
+      sync.unlock(hub.store_lock)
+    }
   }
   if why.len > 0 {
     console.println("door: connector '{}' client tunnel to '{}' refused: {}", name, target, why)
@@ -484,15 +511,18 @@ fn hub_client_data(hub: *ConnectorHub, s: *DoorStream, args: str) in region {
     idx = #cast(isize, i)
     break
   }
-  origin: str = ""
+  origin_buf: [64]u8
+  origin_len: usize = 0
   live := false
   ts := hub.tunnel
   if idx >= 0 {
     g := &hub.clients[#cast(usize, idx)]
-    origin = #clone(fixed_str(g.connector[..], g.connector_len))
+    origin_buf = g.connector
+    origin_len = g.connector_len
+    cname := fixed_str(g.connector[..], g.connector_len)
     for i in 0..hub.links.len {
       l := &hub.links[i]
-      if l.in_use && !l.closing && link_name(l) == origin {
+      if l.in_use && !l.closing && link_name(l) == cname {
         live = true
         break
       }
@@ -505,6 +535,7 @@ fn hub_client_data(hub: *ConnectorHub, s: *DoorStream, args: str) in region {
     _ = atomic.fetch_add_u32(&ts.active_conns, 1, atomic.SeqCst)
   }
   sync.unlock(&hub.lock)
+  origin := fixed_str(origin_buf[..], origin_len)
   if !serving {
     stream_write_str(s, "ERR unknown or expired client session\n") catch {}
     return
@@ -603,14 +634,13 @@ pub fn connector_open(hub: *ConnectorHub, subject: str, target: str, sid: str, v
         audit_open(hub, subject, target, "ok", strings.format("sid={} connector={}", sid, name))
         return .{ ok: true, stream: s, pending: idx, connector: name }
       }
-      why := if p.state == PendingRefused {
-        #clone(fixed_str(p.reason[..], p.reason_len))
-      } else {
-        "timed out"
-      }
+      refused := p.state == PendingRefused
+      reason_buf := p.reason
+      reason_len := p.reason_len
       // Released while waiting: a late data connection for this nonce finds nothing.
       p.in_use = false
       sync.unlock(&hub.lock)
+      why := if refused { fixed_str(reason_buf[..], reason_len) } else { "timed out" }
       audit_open(hub, subject, target, "failed", strings.format("sid={} connector={} reason={}", sid, name, why))
       in out {
         last_err = strings.format("connector '{}' {}", name, why)
@@ -715,10 +745,12 @@ fn hub_control(hub: *ConnectorHub, s: *DoorStream, args: str, remote: str) in re
   token := f1.value
   version := next_field(f1.rest).value
   if version.len > 32 { version = version[..32] }
+  remote_detail := strings.format("remote={}", remote)
+  connect_detail := strings.format("remote={} version={}", remote, version)
   sync.lock(hub.store_lock)
   rec := lookup_connector_by_token(hub.store, token) catch .{}
   if rec.name.len == 0 {
-    record_door_audit(hub.store, "connector", "connector_auth", "", "denied", strings.format("remote={}", remote)) catch {}
+    record_door_audit(hub.store, "connector", "connector_auth", "", "denied", remote_detail) catch {}
     sync.unlock(hub.store_lock)
     stream_write_str(s, "ERR unauthorized connector\n") catch {}
     console.eprintln("door: refused a connector with an unknown or revoked token from {}", remote)
@@ -726,7 +758,10 @@ fn hub_control(hub: *ConnectorHub, s: *DoorStream, args: str, remote: str) in re
   }
   now := now_unix_secs()
   touch_connector(hub.store, rec.name, now, version, remote) catch {}
-  record_door_audit(hub.store, strings.format("connector:{}", rec.name), "connector_connect", rec.name, "ok", strings.format("remote={} version={}", remote, version)) catch {}
+  sync.unlock(hub.store_lock)
+  conn_subj := connector_identity(rec.name)
+  sync.lock(hub.store_lock)
+  record_door_audit(hub.store, conn_subj, "connector_connect", rec.name, "ok", connect_detail) catch {}
   sync.unlock(hub.store_lock)
 
   // Register the link. A connector that connects again replaces its previous link.

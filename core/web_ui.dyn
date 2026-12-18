@@ -1,2 +1,14 @@
 // Embedded Zero-Dependency Door Zero-Trust Access Gateway Console.
-pub const DoorWebUiHtml: str = #load("web_ui.html")
+// Pre-compressed from core/web_ui.html via `deck web-ui`
+// (`gzip -9 -n -c core/web_ui.html > core/web_ui.html.gz`).
+
+use gzip "heap/compress/gzip"
+
+pub const DoorWebUiHtmlGz: []const u8 = #load("web_ui.html.gz")
+
+// Decompresses the embedded console HTML into the active region for clients
+// that do not advertise `Accept-Encoding: gzip` and for tests.
+pub fn door_web_ui_html() str in region {
+  inflated := gzip.decompress(DoorWebUiHtmlGz) catch { return "" }
+  return #cast(str, inflated.value)
+}

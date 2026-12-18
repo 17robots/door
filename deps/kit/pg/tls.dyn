@@ -1,5 +1,4 @@
-#target(kernel: darwin)
-// macOS PostgreSQL STARTTLS upgrade via pure-Dyn std/db/postgres + std/net/tls13.
+// PostgreSQL STARTTLS upgrade via pure-Dyn std/db/postgres + std/net/tls13.
 
 use "core/io"
 use pgdb "std/db/postgres"

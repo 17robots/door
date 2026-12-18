@@ -240,6 +240,8 @@ fn d_ui_session_create(res: *http.Response, req: *const http.Request, st: *DoorS
       if rem < ttl { ttl = rem }
     }
     raw_cookie := strings.format("das_{}", random_hex(24))
+    cert_csv := join_csv(sub.cert_targets)
+    audit_detail := strings.format("ttl={}", ttl)
     sync.lock(&st.lock)
     exp := create_ui_session(
       st.store,
@@ -248,11 +250,11 @@ fn d_ui_session_create(res: *http.Response, req: *const http.Request, st: *DoorS
       sub.subject,
       sub.roles,
       sub.via_cert,
-      join_csv(sub.cert_targets),
+      cert_csv,
       ttl,
     ) catch 0
     if exp > 0 {
-      _ = record_door_audit(st.store, sub.subject, "ui_session_create", "app_proxy", "ok", strings.format("ttl={}", ttl)) catch {}
+      _ = record_door_audit(st.store, sub.subject, "ui_session_create", "app_proxy", "ok", audit_detail) catch {}
     }
     sync.unlock(&st.lock)
     if exp == 0 {
@@ -466,8 +468,9 @@ fn app_proxy_send_result(res: *http.Response, req: *const http.Request, st: *Doo
   // Record successful proxied access in the tamper-evident audit chain.
   detail_target := upstream_target
   if detail_target.len > 200 { detail_target = detail_target[..200] }
+  audit_detail := strings.format("{} {} -> {}", req.method, detail_target, up.status)
   sync.lock(&st.lock)
-  _ = record_door_audit(st.store, subject, "app_proxy", tgt_name, "ok", strings.format("{} {} -> {}", req.method, detail_target, up.status)) catch {}
+  _ = record_door_audit(st.store, subject, "app_proxy", tgt_name, "ok", audit_detail) catch {}
   sync.unlock(&st.lock)
 
   // Parse upstream response headers, stripping hop-by-hop headers and rewriting redirects.
@@ -587,7 +590,10 @@ fn d_app_proxy(res: *http.Response, req: *const http.Request, st: *DoorServerSta
 
     // Zero SSRF: only targets explicitly registered with `protocol == "http"` may be proxied.
     if tgt.protocol != "http" {
-      _ = record_door_audit(st.store, sub.subject, "app_proxy", tgt.name, "denied", strings.format("non-http protocol '{}'", tgt.protocol)) catch {}
+      sync.unlock(&st.lock)
+      denied_detail := strings.format("non-http protocol '{}'", tgt.protocol)
+      sync.lock(&st.lock)
+      _ = record_door_audit(st.store, sub.subject, "app_proxy", tgt.name, "denied", denied_detail) catch {}
       sync.unlock(&st.lock)
       try send_json(res, 400, json_err(strings.format("target '{}' uses protocol '{}', not http; browser app proxy only allows http targets", tgt.name, tgt.protocol)))
       return

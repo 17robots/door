@@ -265,21 +265,40 @@ fn parse_object_body(res: *http.Response, req: *const http.Request) *const json.
   return parsed
 }
 
-fn d_web_ui(res: *http.Response, _req: *const http.Request, st: *DoorServerState) !io.IoErr {
+fn d_web_ui(res: *http.Response, req: *const http.Request, st: *DoorServerState) !io.IoErr {
   if !st.enable_ui {
     try http.respond_str(res, "Door Web UI disabled (pass --ui)\n", .{ status: 404, content_type: "text/plain" })
     return
   }
-  try http.respond(res, DoorWebUiHtml, .{
-    status: 200,
-    content_type: "text/html; charset=utf-8",
-    headers: [
-      .{ name: "X-Content-Type-Options", value: "nosniff" },
-      .{ name: "X-Frame-Options", value: "DENY" },
-      .{ name: "Referrer-Policy", value: "no-referrer" },
-      .{ name: "Content-Security-Policy", value: "default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; connect-src 'self'; frame-ancestors 'none'" },
-    ],
-  })
+  if http.accepts_encoding(req, "gzip") {
+    try http.respond(res, DoorWebUiHtmlGz, .{
+      status: 200,
+      content_type: "text/html; charset=utf-8",
+      headers: [
+        .{ name: "Content-Encoding", value: "gzip" },
+        .{ name: "Vary", value: "Accept-Encoding" },
+        .{ name: "X-Content-Type-Options", value: "nosniff" },
+        .{ name: "X-Frame-Options", value: "DENY" },
+        .{ name: "Referrer-Policy", value: "no-referrer" },
+        .{ name: "Content-Security-Policy", value: "default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; connect-src 'self'; frame-ancestors 'none'" },
+      ],
+    })
+    return
+  }
+  region {
+    html := door_web_ui_html()
+    try http.respond_str(res, html, .{
+      status: 200,
+      content_type: "text/html; charset=utf-8",
+      headers: [
+        .{ name: "Vary", value: "Accept-Encoding" },
+        .{ name: "X-Content-Type-Options", value: "nosniff" },
+        .{ name: "X-Frame-Options", value: "DENY" },
+        .{ name: "Referrer-Policy", value: "no-referrer" },
+        .{ name: "Content-Security-Policy", value: "default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; connect-src 'self'; frame-ancestors 'none'" },
+      ],
+    })
+  }
 }
 
 fn d_web_ui_css(res: *http.Response, _req: *const http.Request, st: *DoorServerState) !io.IoErr {
