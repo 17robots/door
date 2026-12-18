@@ -68,9 +68,9 @@ pub nocopy struct TunnelServer {
   // Effective capacity (<= MaxTunnelSlots); tests lower it to exercise the full path.
   max_tunnels: usize,
   // Test seam (nil in production): when set, a handshake that has registered its slot
-  // waits on this mutex before consuming the grant, so tests can land a terminate exactly
-  // inside the register -> activate window.
-  test_gate: *sync.Mutex,
+  // waits while this atomic flag is non-zero before consuming the grant, so tests can
+  // land a terminate exactly inside the register -> activate window.
+  test_gate: *atomic.AtomicU32,
   // TLS server context for the tunnel port (nil: plain TCP).
   tls_ctx: rawptr,
   // Connector links for `via` targets (nil: connectors disabled).
@@ -306,8 +306,10 @@ pub fn tunnel_kill_connector(ts: *TunnelServer, connector: str) usize {
 }
 
 struct OriginSession {
-  sid: str,
-  origin: str,
+  sid: [64]u8,
+  sid_len: usize,
+  origin: [64]u8,
+  origin_len: usize,
 }
 
 // Re-checks every live connector client session against its connector's current token and
@@ -316,33 +318,38 @@ struct OriginSession {
 // without holding the store lock. Returns how many it cut.
 pub fn tunnel_recheck_connector_sessions(ts: *TunnelServer) usize in region {
   if ts == nil { return 0 }
-  live: [..]OriginSession
-  #reserve(&live, ts.slots.len)
+  live := #alloc([]OriginSession, ts.slots.len)
+  live_count: usize = 0
   sync.lock(&ts.slots_lock)
   for i in 0..ts.slots.len {
     sl := &ts.slots[i]
     if !sl.in_use || sl.origin_len == 0 { continue }
-    #push(&live, .{ sid: #clone(fixed_str(sl.session_id[..], sl.session_id_len)), origin: #clone(fixed_str(sl.origin[..], sl.origin_len)) })
+    live[live_count] = .{ sid: sl.session_id, sid_len: sl.session_id_len, origin: sl.origin, origin_len: sl.origin_len }
+    live_count += 1
   }
   sync.unlock(&ts.slots_lock)
   n: usize = 0
-  for o in live {
-    sync.lock(ts.store_lock)
-    sess := get_session(ts.store, o.sid) catch .{}
-    why: str = ""
-    if sess.id.len > 0 && sess.status == "active" {
-      why = connector_client_recheck_locked(ts.store, o.origin, sess.target_name)
-    }
-    if why.len > 0 {
-      update_session_state(ts.store, o.sid, "terminated", sess.bytes_in, sess.bytes_out, "", now_unix_secs()) catch {}
-    }
-    sync.unlock(ts.store_lock)
-    if why.len > 0 {
-      detail := strings.format("sid={} subject={} {}", o.sid, sess.subject, why)
+  for i in 0..live_count {
+    region scratch {
+      sid := fixed_str(live[i].sid[..], live[i].sid_len)
+      origin := fixed_str(live[i].origin[..], live[i].origin_len)
       sync.lock(ts.store_lock)
-      record_door_audit(ts.store, "system", "session_terminate", sess.target_name, "ok", detail) catch {}
+      sess := get_session(ts.store, sid) catch .{}
+      why: str = ""
+      if sess.id.len > 0 && sess.status == "active" {
+        why = connector_client_recheck_locked(ts.store, origin, sess.target_name)
+      }
+      if why.len > 0 {
+        update_session_state(ts.store, sid, "terminated", sess.bytes_in, sess.bytes_out, "", now_unix_secs()) catch {}
+      }
       sync.unlock(ts.store_lock)
-      if tunnel_kill_session(ts, o.sid) { n += 1 }
+      if why.len > 0 {
+        detail := strings.format("sid={} subject={} {}", sid, sess.subject, why)
+        sync.lock(ts.store_lock)
+        record_door_audit(ts.store, "system", "session_terminate", sess.target_name, "ok", detail) catch {}
+        sync.unlock(ts.store_lock)
+        if tunnel_kill_session(ts, sid) { n += 1 }
+      }
     }
   }
   return n
@@ -515,8 +522,9 @@ pub fn tunnel_serve_session(ts: *TunnelServer, client: *DoorStream, sid: str, gr
   }
   defer tunnel_unregister_active(ts, slot)
   if ts.test_gate != nil {
-    sync.lock(ts.test_gate)
-    sync.unlock(ts.test_gate)
+    for atomic.load_u32(ts.test_gate, atomic.Acquire) != 0 {
+      time.sleep(1 * time.Millisecond)
+    }
   }
 
   // 3c. Re-check and consume the grant now that the tunnel is reachable by terminate:

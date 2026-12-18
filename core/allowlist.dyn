@@ -151,7 +151,12 @@ fn parse_port_spec(spec: str, lo: *u16, hi: *u16) bool {
 // Each entry is [udp: | tcp:]<CIDR | IPv4 | [IPv6 or IPv6 CIDR] | host name>:<port | lo-hi | *>.
 // Without a prefix (or with "tcp:") an entry allows TCP only; with "udp:" it allows UDP only.
 pub fn parse_allowlist(text: str) Allowlist in region {
+  count: usize = 1
+  for c in text {
+    if c == ',' { count += 1 }
+  }
   rules: [..]AllowRule
+  #reserve(&rules, count)
   pos: usize = 0
   for pos < text.len {
     e := pos

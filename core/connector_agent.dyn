@@ -61,7 +61,13 @@ fn valid_target_ref(t: str) bool {
 // [udp: | tcp:]<target>=<listen address>:<port>. The listen address must be loopback
 // (127.0.0.0/8 or "localhost"): the connector never offers a door session to its network.
 pub fn parse_client_tunnels(text: str) ClientTunnelList in region {
+  count: usize = 1
+  for c in text {
+    if c == ',' { count += 1 }
+  }
+  if count > MaxClientTunnels { count = MaxClientTunnels }
   items: [..]ClientTunnelSpec
+  #reserve(&items, count)
   pos: usize = 0
   for pos < text.len {
     e := pos

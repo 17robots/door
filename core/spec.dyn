@@ -426,7 +426,9 @@ pub fn sync_config_targets(store: *const DoorStore, specs: []const TargetSpec, c
     }
     if declared { continue }
     _ = try delete_target(store, t.name)
-    try record_door_audit(store, "config", "target_delete", t.name, "ok", strings.format("removed from config file={}", cfg_file))
+    region scratch {
+      try record_door_audit(store, "config", "target_delete", t.name, "ok", strings.format("removed from config file={}", cfg_file))
+    }
     res.deleted += 1
   }
   return res
@@ -452,7 +454,9 @@ pub fn sync_config_connectors(store: *const DoorStore, specs: []const ConnectorS
   for e in existing {
     if e.source != "config" || connector_declared(specs, e.name) { continue }
     _ = try delete_connector(store, e.name)
-    try record_door_audit(store, "config", "connector_delete", e.name, "ok", strings.format("removed from config file={}", cfg_file))
+    region scratch {
+      try record_door_audit(store, "config", "connector_delete", e.name, "ok", strings.format("removed from config file={}", cfg_file))
+    }
     #push(&removed, e.name)
   }
   return removed[..]

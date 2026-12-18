@@ -356,6 +356,11 @@ fn app_proxy_do_upstream(req: *const http.Request, st: *DoorServerState, subject
   req_head := req.raw[..req.header_length]
   req_conn_tokens := collect_connection_tokens(req_head)
   fwd_hdrs: [..]http.Header
+  fwd_cap: usize = 4
+  for b in req_head {
+    if b == '\n' { fwd_cap += 1 }
+  }
+  #reserve(&fwd_hdrs, fwd_cap)
 
   at := find_crlf(req_head, 0) + 2
   for at + 1 < req_head.len {
@@ -478,6 +483,11 @@ fn app_proxy_send_result(res: *http.Response, req: *const http.Request, st: *Doo
   up_head := up.raw[..up_head_len]
   up_conn_tokens := collect_connection_tokens(up_head)
   resp_hdrs: [..]http.Header
+  resp_cap: usize = 0
+  for b in up_head {
+    if b == '\n' { resp_cap += 1 }
+  }
+  #reserve(&resp_hdrs, resp_cap)
   resp_ct: str = ""
 
   rat := find_crlf(up_head, 0) + 2

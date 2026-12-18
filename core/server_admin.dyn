@@ -79,16 +79,18 @@ fn d_targets_upsert(res: *http.Response, req: *const http.Request, st: *DoorServ
     }
     if rec.via.len > 0 {
       via_list := split_via(rec.via)
-      sync.lock(&st.lock)
       missing: str = ""
       for v in via_list {
-        cr := get_connector(st.store, v) catch .{}
-        if cr.name.len == 0 {
-          missing = v
-          break
+        region scratch {
+          sync.lock(&st.lock)
+          cr := get_connector(st.store, v) catch .{}
+          sync.unlock(&st.lock)
+          if cr.name.len == 0 {
+            missing = v
+          }
         }
+        if missing.len > 0 { break }
       }
-      sync.unlock(&st.lock)
       if missing.len > 0 {
         try send_json(res, 400, json_err(strings.format("via connector '{}' does not exist (create it with `door connector create {}`)", missing, missing)))
         return

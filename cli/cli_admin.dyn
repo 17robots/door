@@ -383,7 +383,9 @@ fn cmd_connector_run(args: []const str) i32 in region {
     console.println("door connector {}: dialing gateway {} (outbound only; this process listens on no port)", core.door_version(), gw)
   } else {
     for i in 0..cts.items.len {
-      console.println("door connector: client tunnel {} (sessions ride the gateway link)", core.client_tunnel_text(&cts.items[i]))
+      region scratch {
+        console.println("door connector: client tunnel {} (sessions ride the gateway link)", core.client_tunnel_text(&cts.items[i]))
+      }
     }
     console.println("door connector {}: dialing gateway {} (outbound only; listens only on its client tunnels' loopback ports)", core.door_version(), gw)
   }

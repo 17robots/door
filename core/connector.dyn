@@ -852,9 +852,11 @@ fn hub_control(hub: *ConnectorHub, s: *DoorStream, args: str, remote: str) in re
   l.stream = nil
   sync.unlock(&hub.lock)
   if revoked_or_replaced { why = "dropped by the gateway" }
+  disc_sub := strings.format("connector:{}", rec.name)
+  disc_detail := strings.format("remote={} reason={}", remote, why)
   sync.lock(hub.store_lock)
   touch_connector(hub.store, rec.name, now_unix_secs(), "", "") catch {}
-  record_door_audit(hub.store, strings.format("connector:{}", rec.name), "connector_disconnect", rec.name, "ok", strings.format("remote={} reason={}", remote, why)) catch {}
+  record_door_audit(hub.store, disc_sub, "connector_disconnect", rec.name, "ok", disc_detail) catch {}
   sync.unlock(hub.store_lock)
   console.println("door: connector '{}' disconnected ({})", rec.name, why)
 }

@@ -106,12 +106,14 @@ fn read_reply(c: *net.Connection) str in region {
   return #clone(#cast(str, lbuf[..n]))
 }
 
-fn wait_status(store: *DoorStore, slock: *sync.Mutex, sid: str, want: str) bool in region {
+fn wait_status(store: *DoorStore, slock: *sync.Mutex, sid: str, want: str) bool {
   for _ in 0..1000 {
-    sync.lock(slock)
-    s := get_session(store, sid) catch .{}
-    sync.unlock(slock)
-    if s.status == want { return true }
+    region scratch {
+      sync.lock(slock)
+      s := get_session(store, sid) catch .{}
+      sync.unlock(slock)
+      if s.status == want { return true }
+    }
     time.sleep(10 * time.Millisecond)
   }
   return false
@@ -741,8 +743,8 @@ fn test_terminate_inside_register_activate_window() {
     defer stop_tunnel_server(ts)
     st.tunnel_port = ts.port
     st.tunnel = ts
-    gate := sync.mutex()
-    sync.lock(&gate)
+    gate: atomic.AtomicU32
+    atomic.store_u32(&gate, 1, atomic.SeqCst)
     ts.test_gate = &gate
 
     c := handshake(ts.port, "sess_race", "g-race")
@@ -759,7 +761,7 @@ fn test_terminate_inside_register_activate_window() {
     // The admin terminates inside the window, through the real API handler.
     term := api(&st, d_session_terminate, "POST", "/v1/sessions/:id/terminate", tok_auth("raw-admin"), "sess_race", "{}")
     testing.expect(term.status == 200, term.body)
-    sync.unlock(&gate)
+    atomic.store_u32(&gate, 0, atomic.Release)
 
     reply := read_reply(&c)
     testing.expect(reply != "OK", "tunnel terminated inside the window never opens")
