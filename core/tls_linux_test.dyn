@@ -13,6 +13,7 @@ use "std/sync"
 use "std/testing"
 use "std/thread/posix"
 use "std/time"
+use sq "vendor/sqlite"
 
 // Self-signed EC P-256, CN/SAN localhost + IP 127.0.0.1, valid until 2126.
 const TestCertPem: str = "-----BEGIN CERTIFICATE-----\nMIIBeDCCAR+gAwIBAgITWJXYn9NWmw65694SqllUcIUspzAKBggqhkjOPQQDAjAU\nMRIwEAYDVQQDDAlsb2NhbGhvc3QwIBcNMjYxMjA5MDE0MDI5WhgPMjEyNjExMTUw\nMTQwMjlaMBQxEjAQBgNVBAMMCWxvY2FsaG9zdDBZMBMGByqGSM49AgEGCCqGSM49\nAwEHA0IABPBPWeuYPCnQwc23K1XJnrWUQCqDyrdWz+oJjg+ugXrhQrp4tnAwEna0\nko8xy//pAFWb9+1Z7M03qmaXbiMQrAqjTjBMMB0GA1UdDgQWBBRjenEmKR601Ofd\nveepVaKq1SC5HzAPBgNVHRMBAf8EBTADAQH/MBoGA1UdEQQTMBGCCWxvY2FsaG9z\ndIcEfwAAATAKBggqhkjOPQQDAgNHADBEAiAhmue5gjLTk6+tgG+5QmKAEU49pXK/\n+sAb9HQIbu7GoQIgQBz+miCS2nJIlcBmD3I75gSqQ2PEY0VAQ6CN+UpL7/A=\n-----END CERTIFICATE-----\n"
@@ -106,9 +107,7 @@ fn test_tls_trust_ca_and_pins() {
     port := listening_port(l.descriptor, 0)
     addr = socket.ipv4(127, 0, 0, 1, port)
     srv := TlsEchoSrv{ lock: sync.mutex(), listener: l, ctx: ctx }
-    sync.lock(&srv.lock)
     th := posix.spawn<TlsEchoSrv>(tls_echo_loop, &srv, .{ stack_size: 256 * 1024 }) catch nil
-    sync.unlock(&srv.lock)
 
     ca := ClientTlsOpts{ ca_file: paths[0] }
     got := tls_roundtrip(port, &ca, "127.0.0.1")
@@ -200,9 +199,7 @@ fn spawn_tls_agent(r: *TlsAgentRunner, gw_port: u16, token: str, opts: ClientTls
     tls_opts: opts,
     max_backoff_secs: 1,
   })
-  sync.lock(&r.lock)
   t := posix.spawn<TlsAgentRunner>(tls_agent_loop, r, .{ stack_size: 256 * 1024 }) catch nil
-  sync.unlock(&r.lock)
   return t
 }
 
@@ -228,9 +225,7 @@ fn test_connector_tls_link_and_plain_gateway_refusal() {
     gw := #alloc(PlainGw)
     gw.lock = sync.mutex()
     gw.listener = gl
-    sync.lock(&gw.lock)
     gth := posix.spawn<PlainGw>(plain_gw_loop, gw, .{ stack_size: 256 * 1024 }) catch nil
-    sync.unlock(&gw.lock)
     r0 := #alloc(TlsAgentRunner)
     ath := spawn_tls_agent(r0, gport, "dcn_secret_never_in_clear", .{ ca_file: paths[0] })
     // Wait until the connector has talked to the plain gateway (a loaded machine may take a
@@ -268,7 +263,7 @@ fn test_connector_tls_link_and_plain_gateway_refusal() {
     defer tls_server_ctx_release(&ctx)
     store := open_mem_store()
     defer close_door_store(&store)
-    slock := sync.mutex()
+    slock := sq.gate()
     _ = issue_connector_token(&store, "tls-a", "tok-tls-a") catch false
     _ = issue_connector_token(&store, "tls-b", "tok-tls-b") catch false
     hub := start_connector_hub(&store, &slock, "127.0.0.1", 0, ctx, 1) catch {

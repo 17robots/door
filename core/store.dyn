@@ -1,6 +1,7 @@
 // SQLite State Store for door: targets, zero-trust sessions (grants, bytes, transcripts),
 // JIT break-glass access approval requests, revocable tokens, and SHA-256 tamper-evident audit chain.
 
+use "core/crypto/sha256"
 use "core/fmt"
 use "core/io"
 use "core/parse"
@@ -185,20 +186,20 @@ fn exec_sql(store: *const DoorStore, sql: str) !io.IoErr {
 }
 
 fn column_exists(store: *const DoorStore, table: str, column: str) bool!io.IoErr {
-  region {
-    q := try sq.prepare_str(store.db, strings.format("SELECT COUNT(*) FROM pragma_table_info('{}') WHERE name = ?", table))
-    defer sq.finalize(&q.statement)
-    try sq.bind_str(&q.statement, 1, column)
-    if !(try sq.next(&q.statement)) { return false }
-    return sq.integer(&q.statement, 0) > 0
-  }
+  sql_buf: [160]u8
+  sql := fmt.format_to(sql_buf[..], "SELECT COUNT(*) FROM pragma_table_info('{}') WHERE name = ?", table) catch ""
+  q := try sq.prepare_str(store.db, sql)
+  defer sq.finalize(&q.statement)
+  try sq.bind_str(&q.statement, 1, column)
+  if !(try sq.next(&q.statement)) { return false }
+  return sq.integer(&q.statement, 0) > 0
 }
 
 fn ensure_column(store: *const DoorStore, table: str, column: str, decl: str) !io.IoErr {
   if try column_exists(store, table, column) { return }
-  region {
-    try exec_sql(store, strings.format("ALTER TABLE {} ADD COLUMN {} {}", table, column, decl))
-  }
+  sql_buf: [256]u8
+  sql := fmt.format_to(sql_buf[..], "ALTER TABLE {} ADD COLUMN {} {}", table, column, decl) catch ""
+  try exec_sql(store, sql)
 }
 
 // Brings an existing state DB up to the current schema. Idempotent.
@@ -224,12 +225,12 @@ pub fn migrate_door_schema(store: *const DoorStore) !io.IoErr {
   try exec_sql(store, "UPDATE sessions SET subject = 'dial:' || subject WHERE subject NOT LIKE 'dial:%' AND id IN (SELECT session_id FROM access_requests WHERE via_cert = 1 AND session_id != '')")
   try exec_sql(store, "UPDATE access_requests SET subject = 'dial:' || subject WHERE via_cert = 1 AND subject NOT LIKE 'dial:%'")
   // Trust-on-first-use: anchor the current audit head if no checkpoint exists yet.
-  region {
-    ck := try read_meta_checkpoint(store)
-    if !ck.present {
-      head := try read_audit_head(store)
-      if head.present { try write_meta_checkpoint(store, &head) }
-    }
+  ck_buf: [128]u8
+  ck := try read_meta_checkpoint_buf(store, ck_buf[..])
+  if !ck.present {
+    head_buf: [128]u8
+    head := try read_audit_head_buf(store, head_buf[..])
+    if head.present { try write_meta_checkpoint(store, &head) }
   }
 }
 
@@ -308,6 +309,7 @@ pub fn list_targets(store: *const DoorStore) []TargetRecord!io.IoErr in region {
   stmt := try cached_stmt(store, SqlListTargets)
   defer sq.done(stmt)
   rows: [..]TargetRecord
+  #reserve(&rows, 16)
   for try sq.next(stmt) {
     #push(&rows, read_target_row(stmt))
   }
@@ -345,10 +347,20 @@ pub fn create_session(store: *const DoorStore, s: *const SessionRecord) !io.IoEr
 }
 
 const SqlGetSession: str = "SELECT id, subject, target_name, target_address, protocol, grant_hash, status, reason, bytes_in, bytes_out, recording, expires_at, created_at, ended_at, connector FROM sessions WHERE id = ?"
+const SqlGetSessionSummary: str = "SELECT id, subject, target_name, target_address, protocol, grant_hash, status, reason, bytes_in, bytes_out, '', expires_at, created_at, ended_at, connector FROM sessions WHERE id = ?"
+const SqlGetSessionStatus: str = "SELECT status FROM sessions WHERE id = ?"
 const SqlListSessionsAll: str = "SELECT id, subject, target_name, target_address, protocol, grant_hash, status, reason, bytes_in, bytes_out, recording, expires_at, created_at, ended_at, connector FROM sessions ORDER BY created_at DESC LIMIT ?"
 const SqlListSessionsBySubject: str = "SELECT id, subject, target_name, target_address, protocol, grant_hash, status, reason, bytes_in, bytes_out, recording, expires_at, created_at, ended_at, connector FROM sessions WHERE subject = ? ORDER BY created_at DESC LIMIT ?"
 const SqlListSessionsSummaryAll: str = "SELECT id, subject, target_name, target_address, protocol, grant_hash, status, reason, bytes_in, bytes_out, '', expires_at, created_at, ended_at, connector FROM sessions ORDER BY created_at DESC LIMIT ?"
 const SqlListSessionsSummaryBySubject: str = "SELECT id, subject, target_name, target_address, protocol, grant_hash, status, reason, bytes_in, bytes_out, '', expires_at, created_at, ended_at, connector FROM sessions WHERE subject = ? ORDER BY created_at DESC LIMIT ?"
+
+pub fn session_is_terminated(store: *const DoorStore, id: str) bool!io.IoErr {
+  stmt := try cached_stmt(store, SqlGetSessionStatus)
+  defer sq.done(stmt)
+  try sq.bind_str(stmt, 1, id)
+  if !(try sq.next(stmt)) { return false }
+  return sq.borrowed_str(stmt, 0) == "terminated"
+}
 
 fn read_session_row(st: *const sq.Statement) SessionRecord in region {
   return .{
@@ -370,12 +382,21 @@ fn read_session_row(st: *const sq.Statement) SessionRecord in region {
   }
 }
 
-pub fn get_session(store: *const DoorStore, id: str) SessionRecord!io.IoErr in region {
-  stmt := try cached_stmt(store, SqlGetSession)
+fn query_session(store: *const DoorStore, id: str, with_recording: bool) SessionRecord!io.IoErr in region {
+  sql := if with_recording { SqlGetSession } else { SqlGetSessionSummary }
+  stmt := try cached_stmt(store, sql)
   defer sq.done(stmt)
   try sq.bind_str(stmt, 1, id)
   if !(try sq.next(stmt)) { fail .NotFound }
   return read_session_row(stmt)
+}
+
+pub fn get_session(store: *const DoorStore, id: str) SessionRecord!io.IoErr in region {
+  return try query_session(store, id, true)
+}
+
+pub fn get_session_summary(store: *const DoorStore, id: str) SessionRecord!io.IoErr in region {
+  return try query_session(store, id, false)
 }
 
 pub fn list_sessions(store: *const DoorStore, limit: i64) []SessionRecord!io.IoErr in region {
@@ -397,6 +418,8 @@ fn query_sessions_scoped(store: *const DoorStore, limit: i64, subject: str, all:
     try sq.bind_i64(stmt, 2, limit)
   }
   rows: [..]SessionRecord
+  cap: usize = if limit > 0 && limit < 64 { #cast(usize, limit) } else { 32 }
+  #reserve(&rows, cap)
   for try sq.next(stmt) {
     #push(&rows, read_session_row(stmt))
   }
@@ -528,6 +551,7 @@ pub fn list_access_requests_scoped(store: *const DoorStore, subject: str, all: b
   defer sq.done(stmt)
   if !all { try sq.bind_str(stmt, 1, subject) }
   rows: [..]AccessRequestRecord
+  #reserve(&rows, 16)
   for try sq.next(stmt) {
     #push(&rows, read_request_row(stmt))
   }
@@ -561,11 +585,12 @@ pub fn set_access_request_session(store: *const DoorStore, id: str, session_id: 
 // ttl_secs == 0 stores a token that never expires (callers must opt in explicitly);
 // negative or over-long TTLs are rejected. Re-storing the same token value under an id never
 // clears a revocation; a different value (a rotation) replaces the row and is usable.
-pub fn upsert_door_token(store: *const DoorStore, id: str, subject: str, roles: str, raw_token: str, ttl_secs: i64) !io.IoErr in region {
+pub fn upsert_door_token(store: *const DoorStore, id: str, subject: str, roles: str, raw_token: str, ttl_secs: i64) !io.IoErr {
   if ttl_secs < 0 || ttl_secs > MaxTokenTtlSecs { fail .InvalidInput }
   now := now_unix_secs()
   exp: i64 = if ttl_secs > 0 { now + ttl_secs } else { 0 }
-  th := sha256_hex_str(raw_token)
+  th_buf: [64]u8
+  th := sha256_hex_str_buf(&th_buf, raw_token)
   stmt := try cached_stmt(store, "INSERT INTO tokens (id, subject, roles, token_hash, expires_at, revoked, created_at) VALUES (?, ?, ?, ?, ?, 0, ?) ON CONFLICT(id) DO UPDATE SET subject=excluded.subject, roles=excluded.roles, token_hash=excluded.token_hash, expires_at=excluded.expires_at, revoked=CASE WHEN tokens.token_hash = excluded.token_hash THEN tokens.revoked ELSE 0 END")
   defer sq.done(stmt)
   try sq.bind_str(stmt, 1, id)
@@ -582,18 +607,20 @@ const SqlGetTokenById: str = "SELECT id, subject, roles, token_hash, expires_at,
 const SqlListTokens: str = "SELECT id, subject, roles, token_hash, expires_at, revoked, created_at FROM tokens ORDER BY created_at DESC"
 
 // Whether token `id` exists, is revoked, and has the hash of `raw_token`.
-fn token_revoked_with_value(store: *const DoorStore, id: str, raw_token: str) bool!io.IoErr in region {
+fn token_revoked_with_value(store: *const DoorStore, id: str, raw_token: str) bool!io.IoErr {
   q := try sq.prepare_str(store.db, "SELECT token_hash, revoked FROM tokens WHERE id = ?")
   defer sq.finalize(&q.statement)
   try sq.bind_str(&q.statement, 1, id)
   if !(try sq.next(&q.statement)) { return false }
-  return sq.integer(&q.statement, 1) != 0 && sq.text_str(&q.statement, 0) == sha256_hex_str(raw_token)
+  if sq.integer(&q.statement, 1) == 0 { return false }
+  th_buf: [64]u8
+  return sq.borrowed_str(&q.statement, 0) == sha256_hex_str_buf(&th_buf, raw_token)
 }
 
 // Installs the configured (`--admin-token` / DOOR_ADMIN_TOKEN) admin token as token id "admin"
 // at startup. Returns false, changing nothing, when that exact token value was revoked: a
 // revocation must survive restarts. A different value is a rotation that replaces the row.
-pub fn install_admin_token(store: *const DoorStore, raw_token: str) bool!io.IoErr in region {
+pub fn install_admin_token(store: *const DoorStore, raw_token: str) bool!io.IoErr {
   if try token_revoked_with_value(store, "admin", raw_token) { return false }
   try upsert_door_token(store, "admin", "root", "admin", raw_token, 0)
   return true
@@ -617,16 +644,21 @@ fn token_usable(rec: *const DoorTokenRecord) bool {
   return true
 }
 
-pub fn lookup_door_token(store: *const DoorStore, raw_token: str) DoorTokenRecord!io.IoErr in region {
-  if raw_token.len == 0 { fail .PermissionDenied }
-  th := sha256_hex_str(raw_token)
+pub fn lookup_door_token_by_hash(store: *const DoorStore, token_hash: str) DoorTokenRecord!io.IoErr in region {
+  if token_hash.len == 0 { fail .PermissionDenied }
   stmt := try cached_stmt(store, SqlLookupToken)
   defer sq.done(stmt)
-  try sq.bind_str(stmt, 1, th)
+  try sq.bind_str(stmt, 1, token_hash)
   if !(try sq.next(stmt)) { fail .PermissionDenied }
   rec := read_token_row(stmt)
   if !token_usable(&rec) { fail .PermissionDenied }
   return rec
+}
+
+pub fn lookup_door_token(store: *const DoorStore, raw_token: str) DoorTokenRecord!io.IoErr in region {
+  if raw_token.len == 0 { fail .PermissionDenied }
+  th_buf: [64]u8
+  return try lookup_door_token_by_hash(store, sha256_hex_str_buf(&th_buf, raw_token))
 }
 
 // A token by id that is still usable (not revoked, not expired).
@@ -644,6 +676,7 @@ pub fn list_door_tokens(store: *const DoorStore) []DoorTokenRecord!io.IoErr in r
   stmt := try cached_stmt(store, SqlListTokens)
   defer sq.done(stmt)
   rows: [..]DoorTokenRecord
+  #reserve(&rows, 16)
   for try sq.next(stmt) {
     #push(&rows, read_token_row(stmt))
   }
@@ -667,13 +700,12 @@ pub fn revoke_door_token(store: *const DoorStore, id: str) bool!io.IoErr {
 // Revokes the well-known `--dev` admin token if it is still active. Returns how many
 // tokens were revoked. Called on every non-dev start.
 pub fn revoke_dev_admin_token(store: *const DoorStore) i64!io.IoErr {
-  region {
-    prep := try sq.prepare_str(store.db, "UPDATE tokens SET revoked = 1 WHERE token_hash = ? AND revoked = 0")
-    defer sq.finalize(&prep.statement)
-    try sq.bind_str(&prep.statement, 1, sha256_hex_str(DevAdminToken))
-    _ = try sq.step(&prep.statement)
-    return sq.changes(store.db)
-  }
+  th_buf: [64]u8
+  prep := try sq.prepare_str(store.db, "UPDATE tokens SET revoked = 1 WHERE token_hash = ? AND revoked = 0")
+  defer sq.finalize(&prep.statement)
+  try sq.bind_str(&prep.statement, 1, sha256_hex_str_buf(&th_buf, DevAdminToken))
+  _ = try sq.step(&prep.statement)
+  return sq.changes(store.db)
 }
 
 // --- Connectors ---
@@ -682,8 +714,16 @@ pub fn revoke_dev_admin_token(store: *const DoorStore) i64!io.IoErr {
 // Its token is shown once at creation and only its SHA-256 is stored, like API tokens.
 
 const SqlGetConnector: str = "SELECT name, description, source, token_hash, revoked, created_at, token_issued_at, last_seen, version, remote_addr, roles, max_client_sessions FROM connectors WHERE name = ?"
+const SqlConnectorExists: str = "SELECT 1 FROM connectors WHERE name = ?"
 const SqlListConnectors: str = "SELECT name, description, source, token_hash, revoked, created_at, token_issued_at, last_seen, version, remote_addr, roles, max_client_sessions FROM connectors ORDER BY name"
 const SqlLookupConnectorByToken: str = "SELECT name, description, source, token_hash, revoked, created_at, token_issued_at, last_seen, version, remote_addr, roles, max_client_sessions FROM connectors WHERE token_hash = ? AND token_hash != '' AND revoked = 0"
+
+pub fn connector_exists(store: *const DoorStore, name: str) bool!io.IoErr {
+  stmt := try cached_stmt(store, SqlConnectorExists)
+  defer sq.done(stmt)
+  try sq.bind_str(stmt, 1, name)
+  return try sq.next(stmt)
+}
 
 fn read_connector_row(st: *const sq.Statement) ConnectorRecord in region {
   return .{
@@ -752,6 +792,7 @@ pub fn list_connectors(store: *const DoorStore) []ConnectorRecord!io.IoErr in re
   stmt := try cached_stmt(store, SqlListConnectors)
   defer sq.done(stmt)
   rows: [..]ConnectorRecord
+  #reserve(&rows, 16)
   for try sq.next(stmt) {
     #push(&rows, read_connector_row(stmt))
   }
@@ -769,9 +810,11 @@ pub fn delete_connector(store: *const DoorStore, name: str) bool!io.IoErr {
 // Stores the hash of a freshly minted connector token. A connector that does not exist yet is
 // created (source "api"). Refused (false, nothing changed) while the connector still has an
 // active token: revoke it first, so a token is never replaced silently.
-pub fn issue_connector_token(store: *const DoorStore, name: str, raw_token: str) bool!io.IoErr in region {
+pub fn issue_connector_token(store: *const DoorStore, name: str, raw_token: str) bool!io.IoErr {
   if name.len == 0 || raw_token.len == 0 { fail .InvalidInput }
   now := now_unix_secs()
+  th_buf: [64]u8
+  th := sha256_hex_str_buf(&th_buf, raw_token)
   ins := try sq.prepare_str(store.db, "INSERT INTO connectors (name, source, created_at) VALUES (?, 'api', ?) ON CONFLICT(name) DO NOTHING")
   defer sq.finalize(&ins.statement)
   try sq.bind_str(&ins.statement, 1, name)
@@ -779,7 +822,7 @@ pub fn issue_connector_token(store: *const DoorStore, name: str, raw_token: str)
   _ = try sq.step(&ins.statement)
   prep := try sq.prepare_str(store.db, "UPDATE connectors SET token_hash = ?, revoked = 0, token_issued_at = ? WHERE name = ? AND (token_hash = '' OR revoked = 1)")
   defer sq.finalize(&prep.statement)
-  try sq.bind_str(&prep.statement, 1, sha256_hex_str(raw_token))
+  try sq.bind_str(&prep.statement, 1, th)
   try sq.bind_i64(&prep.statement, 2, now)
   try sq.bind_str(&prep.statement, 3, name)
   _ = try sq.step(&prep.statement)
@@ -795,14 +838,21 @@ pub fn revoke_connector(store: *const DoorStore, name: str) bool!io.IoErr {
   return sq.changes(store.db) > 0
 }
 
+// The connector holding this (unrevoked) token hash.
+pub fn lookup_connector_by_hash(store: *const DoorStore, token_hash: str) ConnectorRecord!io.IoErr in region {
+  if token_hash.len == 0 { fail .PermissionDenied }
+  stmt := try cached_stmt(store, SqlLookupConnectorByToken)
+  defer sq.done(stmt)
+  try sq.bind_str(stmt, 1, token_hash)
+  if !(try sq.next(stmt)) { fail .PermissionDenied }
+  return read_connector_row(stmt)
+}
+
 // The connector holding this (unrevoked) token.
 pub fn lookup_connector_by_token(store: *const DoorStore, raw_token: str) ConnectorRecord!io.IoErr in region {
   if raw_token.len == 0 { fail .PermissionDenied }
-  stmt := try cached_stmt(store, SqlLookupConnectorByToken)
-  defer sq.done(stmt)
-  try sq.bind_str(stmt, 1, sha256_hex_str(raw_token))
-  if !(try sq.next(stmt)) { fail .PermissionDenied }
-  return read_connector_row(stmt)
+  th_buf: [64]u8
+  return try lookup_connector_by_hash(store, sha256_hex_str_buf(&th_buf, raw_token))
 }
 
 // Records a connector's liveness and what it reported about itself.
@@ -839,10 +889,8 @@ fn lp_field(b: *strings.Builder, field: str) in region {
 
 fn lp_i64(b: *strings.Builder, v: i64) in region {
   storage: [24]u8
-  fb := fmt.buffer(storage[..])
-  fmt.write_i64(&fb, v)
-  s := fmt.text(&fb)
-  strings.push_format(b, "{}:{};", s.len, s)
+  s := fmt.i64_decimal_to(storage[..], v)
+  strings.push_format(b, "{}:{};", s.len, #cast(str, s))
 }
 
 pub fn audit_preimage_v2(id: i64, prev_hash: str, ts: i64, subject: str, action: str, target: str, outcome: str, detail: str) str in region {
@@ -859,48 +907,115 @@ pub fn audit_preimage_v2(id: i64, prev_hash: str, ts: i64, subject: str, action:
   return strings.text(&b)
 }
 
+fn sha_lp_field(h: *sha256.State, field: str) {
+  storage: [32]u8
+  prefix := fmt.format_to(storage[..], "{}:", field.len) catch ""
+  sha256.update(h, #cast([]const u8, prefix))
+  sha256.update(h, #cast([]const u8, field))
+  sha256.update(h, ";")
+}
+
+fn sha_lp_i64(h: *sha256.State, v: i64) {
+  storage: [24]u8
+  sha_lp_field(h, #cast(str, fmt.i64_decimal_to(storage[..], v)))
+}
+
+fn audit_hash_v2_buf(out: *[64]u8, id: i64, prev_hash: str, ts: i64, subject: str, action: str, target: str, outcome: str, detail: str) str {
+  h := sha256.make()
+  sha256.update(&h, "door-audit-v2;")
+  sha_lp_i64(&h, id)
+  sha_lp_field(&h, prev_hash)
+  sha_lp_i64(&h, ts)
+  sha_lp_field(&h, subject)
+  sha_lp_field(&h, action)
+  sha_lp_field(&h, target)
+  sha_lp_field(&h, outcome)
+  sha_lp_field(&h, detail)
+  digest: [32]u8
+  _ = sha256.finish(&h, digest[..])
+  return hex_encode_buf(out.*[..], digest[..])
+}
+
+fn audit_hash_v1_buf(out: *[64]u8, prev_hash: str, ts: i64, subject: str, action: str, target: str, outcome: str, detail: str) str {
+  h := sha256.make()
+  sha256.update(&h, #cast([]const u8, prev_hash))
+  sha256.update(&h, "|")
+  ts_buf: [24]u8
+  sha256.update(&h, fmt.i64_decimal_to(ts_buf[..], ts))
+  sha256.update(&h, "|")
+  sha256.update(&h, #cast([]const u8, subject))
+  sha256.update(&h, "|")
+  sha256.update(&h, #cast([]const u8, action))
+  sha256.update(&h, "|")
+  sha256.update(&h, #cast([]const u8, target))
+  sha256.update(&h, "|")
+  sha256.update(&h, #cast([]const u8, outcome))
+  sha256.update(&h, "|")
+  sha256.update(&h, #cast([]const u8, detail))
+  digest: [32]u8
+  _ = sha256.finish(&h, digest[..])
+  return hex_encode_buf(out.*[..], digest[..])
+}
+
+fn format_audit_checkpoint_buf(buf: *[128]u8, ck: *const AuditCheckpoint) str {
+  return fmt.format_to(buf.*[..], "{} {} {}", ck.last_id, ck.count, ck.head_hash) catch ""
+}
+
 pub fn format_audit_checkpoint(ck: *const AuditCheckpoint) str in region {
-  return strings.format("{} {} {}", ck.last_id, ck.count, ck.head_hash)
+  buf: [128]u8
+  return #clone(format_audit_checkpoint_buf(&buf, ck))
 }
 
-pub fn parse_audit_checkpoint(raw: str) AuditCheckpoint in region {
-  parts := strings.split(trim_ascii(raw), " ")
-  if parts.len != 3 { return .{} }
-  lid := parse.value<i64>(parts[0]) catch -1
-  cnt := parse.value<i64>(parts[1]) catch -1
-  if lid <= 0 || cnt <= 0 || parts[2].len == 0 { return .{} }
-  return .{ present: true, last_id: lid, count: cnt, head_hash: parts[2] }
+pub fn parse_audit_checkpoint(raw: str) AuditCheckpoint {
+  s := trim_ascii(raw)
+  sp1 := find_byte(s, ' ')
+  if sp1 == 0 || sp1 >= s.len { return .{} }
+  rest1 := s[sp1 + 1..]
+  sp2 := find_byte(rest1, ' ')
+  if sp2 == 0 || sp2 >= rest1.len { return .{} }
+  h := rest1[sp2 + 1..]
+  if h.len == 0 || find_byte(h, ' ') < h.len { return .{} }
+  lid := parse.value<i64>(s[..sp1]) catch -1
+  cnt := parse.value<i64>(rest1[..sp2]) catch -1
+  if lid <= 0 || cnt <= 0 { return .{} }
+  return .{ present: true, last_id: lid, count: cnt, head_hash: h }
 }
 
-fn read_meta_checkpoint(store: *const DoorStore) AuditCheckpoint!io.IoErr in region {
+fn read_meta_checkpoint_buf(store: *const DoorStore, dst: []u8) AuditCheckpoint!io.IoErr {
   stmt := try cached_stmt(store, "SELECT value FROM meta WHERE key = 'audit_checkpoint'")
   defer sq.done(stmt)
   if !(try sq.next(stmt)) { return .{} }
-  return parse_audit_checkpoint(sq.text_str(stmt, 0))
+  raw := sq.borrowed_str(stmt, 0)
+  if raw.len > dst.len { return .{} }
+  n := copy_into(dst, raw)
+  return parse_audit_checkpoint(fixed_str(dst, n))
 }
 
-fn write_meta_checkpoint(store: *const DoorStore, ck: *const AuditCheckpoint) !io.IoErr in region {
+fn write_meta_checkpoint(store: *const DoorStore, ck: *const AuditCheckpoint) !io.IoErr {
   stmt := try cached_stmt(store, "INSERT INTO meta (key, value) VALUES ('audit_checkpoint', ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value")
   defer sq.done(stmt)
-  try sq.bind_str(stmt, 1, format_audit_checkpoint(ck))
+  buf: [128]u8
+  try sq.bind_str(stmt, 1, format_audit_checkpoint_buf(&buf, ck))
   _ = try sq.step(stmt)
 }
 
 // The current newest audit row as a checkpoint (present=false for an empty log).
-// Used at startup migration / reanchor; audit writes use read_audit_head_fast to stay O(1).
-fn read_audit_head(store: *const DoorStore) AuditCheckpoint!io.IoErr in region {
+// Used at startup migration / reanchor; audit writes use read_audit_tip_buf to stay O(1).
+fn read_audit_head_buf(store: *const DoorStore, dst: []u8) AuditCheckpoint!io.IoErr {
   q := try sq.prepare_str(store.db, "SELECT id, entry_hash, (SELECT COUNT(*) FROM audit_log) FROM audit_log ORDER BY id DESC LIMIT 1")
   defer sq.finalize(&q.statement)
   if !(try sq.next(&q.statement)) { return .{} }
-  return .{ present: true, last_id: sq.integer(&q.statement, 0), head_hash: sq.text_str(&q.statement, 1), count: sq.integer(&q.statement, 2) }
+  n := copy_into(dst, sq.borrowed_str(&q.statement, 1))
+  return .{ present: true, last_id: sq.integer(&q.statement, 0), head_hash: fixed_str(dst, n), count: sq.integer(&q.statement, 2) }
 }
 
 // O(1) lookup of the newest audit row's id and hash (no COUNT(*) scan).
-fn read_audit_tip(store: *const DoorStore) AuditCheckpoint!io.IoErr in region {
+fn read_audit_tip_buf(store: *const DoorStore, dst: []u8) AuditCheckpoint!io.IoErr {
   stmt := try cached_stmt(store, "SELECT id, entry_hash FROM audit_log ORDER BY id DESC LIMIT 1")
   defer sq.done(stmt)
   if !(try sq.next(stmt)) { return .{} }
-  return .{ present: true, last_id: sq.integer(stmt, 0), head_hash: sq.text_str(stmt, 1) }
+  n := copy_into(dst, sq.borrowed_str(stmt, 1))
+  return .{ present: true, last_id: sq.integer(stmt, 0), head_hash: fixed_str(dst, n) }
 }
 
 fn count_audit_rows(store: *const DoorStore) i64!io.IoErr {
@@ -910,20 +1025,49 @@ fn count_audit_rows(store: *const DoorStore) i64!io.IoErr {
   return sq.integer(&q.statement, 0)
 }
 
+fn read_small_file_buf(path: str, dst: []u8) str!io.IoErr {
+  f := try fs.open(path)
+  defer fs.close(&f)
+  total: usize = 0
+  for total < dst.len {
+    n := try fs.read(&f, dst[total..])
+    if n == 0 { break }
+    total += n
+  }
+  return #cast(str, dst[..total])
+}
+
 // Replaces the anchor file atomically: the checkpoint is written to a sibling temporary
 // file, synced, and renamed over the anchor, so a crash never leaves it half-written.
-fn write_anchor_file(path: str, ck: *const AuditCheckpoint) !io.IoErr in region {
-  tmp := strings.format("{}.tmp-{}", path, random_hex(6))
-  tx := try fs.atomic_begin(path, tmp)
-  defer fs.atomic_abort(&tx)
-  try io.println_to(fs.writer(&tx.file), "{}", format_audit_checkpoint(ck))
-  // Keep the mode an operator gave the existing anchor file (e.g. 0600).
-  if fs.exists(path) {
-    _ = fs.preserve_permissions(&tx.file, path) catch {}
+fn write_anchor_file(path: str, ck: *const AuditCheckpoint) !io.IoErr {
+  rnd_buf: [12]u8
+  rnd := random_hex_buf(rnd_buf[..], 6)
+  line_buf: [128]u8
+  line := #cast([]const u8, fmt.format_to(line_buf[..], "{} {} {}\n", ck.last_id, ck.count, ck.head_hash) catch "")
+  if path.len + 5 + rnd.len <= 512 {
+    tmp_buf: [512]u8
+    tmp := fmt.format_to(tmp_buf[..], "{}.tmp-{}", path, rnd) catch ""
+    tx := try fs.atomic_begin(path, tmp)
+    defer fs.atomic_abort(&tx)
+    try fs.write(&tx.file, line)
+    if fs.exists(path) {
+      _ = fs.preserve_permissions(&tx.file, path) catch {}
+    }
+    try fs.atomic_commit(&tx)
+    _ = fs.sync_directory(parent_dir_of(path)) catch {}
+    return
   }
-  try fs.atomic_commit(&tx)
-  // Makes the rename itself durable where the platform supports it.
-  _ = fs.sync_directory(parent_dir_of(path)) catch {}
+  region {
+    tmp := strings.format("{}.tmp-{}", path, rnd)
+    tx := try fs.atomic_begin(path, tmp)
+    defer fs.atomic_abort(&tx)
+    try fs.write(&tx.file, line)
+    if fs.exists(path) {
+      _ = fs.preserve_permissions(&tx.file, path) catch {}
+    }
+    try fs.atomic_commit(&tx)
+    _ = fs.sync_directory(parent_dir_of(path)) catch {}
+  }
 }
 
 // A missing, zero-length or whitespace-only anchor file has never been initialised.
@@ -938,78 +1082,80 @@ fn anchor_uninitialised(raw: str) bool {
 pub fn set_audit_anchor_path(store: *DoorStore, path: str) !io.IoErr in region {
   store.audit_anchor_path = #clone(path)
   if path.len == 0 { return }
-  region scratch {
-    if fs.exists(path) {
-      raw := try fs.read_text_bounded(path, 4096)
-      if !anchor_uninitialised(raw) { return }
-    }
-    ck := try read_meta_checkpoint(store)
-    if !ck.present { ck = try read_audit_head(store) }
-    if ck.present { try write_anchor_file(path, &ck) }
+  if fs.exists(path) {
+    raw_buf: [256]u8
+    raw := try read_small_file_buf(path, raw_buf[..])
+    if !anchor_uninitialised(raw) { return }
   }
+  ck_buf: [128]u8
+  ck := try read_meta_checkpoint_buf(store, ck_buf[..])
+  if !ck.present { ck = try read_audit_head_buf(store, ck_buf[..]) }
+  if ck.present { try write_anchor_file(path, &ck) }
 }
 
 pub fn record_door_audit(store: *const DoorStore, subject: str, action: str, target: str, outcome: str, detail: str) !io.IoErr {
-  region {
-    try sq.begin(store.db, sq.TransactionMode.Immediate)
-    errdefer sq.rollback(store.db) catch {}
+  try sq.begin(store.db, sq.TransactionMode.Immediate)
+  errdefer sq.rollback(store.db) catch {}
 
-    prev := try read_audit_tip(store)
-    old_ck := try read_meta_checkpoint(store)
-    if prev.present {
-      // O(1) fast path: when meta already matches the current tip, reuse its row count
-      // instead of scanning the entire audit_log with COUNT(*). Only fall back to COUNT(*)
-      // on an unanchored or out-of-sync log (tampering/stale checkpoint).
-      if old_ck.present && old_ck.last_id == prev.last_id && old_ck.head_hash == prev.head_hash {
-        prev.count = old_ck.count
-      } else {
-        prev.count = try count_audit_rows(store)
-      }
+  prev_hash_buf: [128]u8
+  prev := try read_audit_tip_buf(store, prev_hash_buf[..])
+  old_ck_buf: [128]u8
+  old_ck := try read_meta_checkpoint_buf(store, old_ck_buf[..])
+  if prev.present {
+    // O(1) fast path: when meta already matches the current tip, reuse its row count
+    // instead of scanning the entire audit_log with COUNT(*). Only fall back to COUNT(*)
+    // on an unanchored or out-of-sync log (tampering/stale checkpoint).
+    if old_ck.present && old_ck.last_id == prev.last_id && old_ck.head_hash == prev.head_hash {
+      prev.count = old_ck.count
+    } else {
+      prev.count = try count_audit_rows(store)
     }
-    prev_hash: str = "genesis"
-    if prev.present && prev.head_hash.len > 0 { prev_hash = prev.head_hash }
+  }
+  prev_hash: str = "genesis"
+  if prev.present && prev.head_hash.len > 0 { prev_hash = prev.head_hash }
 
-    ts := now_unix_secs()
-    ins := try cached_stmt(store, "INSERT INTO audit_log (subject, action, target, outcome, detail, created_at, prev_hash, entry_hash, hash_version) VALUES (?, ?, ?, ?, ?, ?, ?, '', ?)")
-    defer sq.done(ins)
-    try sq.bind_str(ins, 1, subject)
-    try sq.bind_str(ins, 2, action)
-    try sq.bind_str(ins, 3, target)
-    try sq.bind_str(ins, 4, outcome)
-    try sq.bind_str(ins, 5, detail)
-    try sq.bind_i64(ins, 6, ts)
-    try sq.bind_str(ins, 7, prev_hash)
-    try sq.bind_i64(ins, 8, AuditHashVersion)
-    _ = try sq.step(ins)
-    sq.done(ins)
-    id := sq.last_insert_rowid(store.db)
+  ts := now_unix_secs()
+  ins := try cached_stmt(store, "INSERT INTO audit_log (subject, action, target, outcome, detail, created_at, prev_hash, entry_hash, hash_version) VALUES (?, ?, ?, ?, ?, ?, ?, '', ?)")
+  defer sq.done(ins)
+  try sq.bind_str(ins, 1, subject)
+  try sq.bind_str(ins, 2, action)
+  try sq.bind_str(ins, 3, target)
+  try sq.bind_str(ins, 4, outcome)
+  try sq.bind_str(ins, 5, detail)
+  try sq.bind_i64(ins, 6, ts)
+  try sq.bind_str(ins, 7, prev_hash)
+  try sq.bind_i64(ins, 8, AuditHashVersion)
+  _ = try sq.step(ins)
+  sq.done(ins)
+  id := sq.last_insert_rowid(store.db)
 
-    eh := sha256_hex_str(audit_preimage_v2(id, prev_hash, ts, subject, action, target, outcome, detail))
-    upd := try cached_stmt(store, "UPDATE audit_log SET entry_hash = ? WHERE id = ?")
-    defer sq.done(upd)
-    try sq.bind_str(upd, 1, eh)
-    try sq.bind_i64(upd, 2, id)
-    _ = try sq.step(upd)
-    sq.done(upd)
+  eh_buf: [64]u8
+  eh := audit_hash_v2_buf(&eh_buf, id, prev_hash, ts, subject, action, target, outcome, detail)
+  upd := try cached_stmt(store, "UPDATE audit_log SET entry_hash = ? WHERE id = ?")
+  defer sq.done(upd)
+  try sq.bind_str(upd, 1, eh)
+  try sq.bind_i64(upd, 2, id)
+  _ = try sq.step(upd)
+  sq.done(upd)
 
-    // Advance a checkpoint only when it still describes the head we just chained onto.
-    // A checkpoint that no longer matches (rows truncated or rewritten) is left alone, so
-    // later writes cannot silently re-anchor over the tampering and verify keeps failing.
-    ck := AuditCheckpoint{ present: true, last_id: id, count: prev.count + 1, head_hash: eh }
-    if !old_ck.present || checkpoint_is_head(&old_ck, &prev) {
-      try write_meta_checkpoint(store, &ck)
-    }
-    try sq.commit(store.db)
-    if store.audit_anchor_path.len > 0 {
-      raw := fs.read_text_bounded(store.audit_anchor_path, 4096) catch ""
-      file_ck := parse_audit_checkpoint(raw)
-      // A missing or empty file is only (re)created for an empty log; otherwise it was removed
-      // or damaged after being anchored, which verify must keep reporting.
-      if (anchor_uninitialised(raw) && !prev.present) || checkpoint_is_head(&file_ck, &prev) {
-        write_anchor_file(store.audit_anchor_path, &ck) catch {
-          // The row is committed; the file now lags the head and verify reports it stale.
-          console.eprintln("door: warning: failed to update audit anchor file '{}' to audit id {}; `door audit --verify` will report it stale until `door audit reanchor`", store.audit_anchor_path, id)
-        }
+  // Advance a checkpoint only when it still describes the head we just chained onto.
+  // A checkpoint that no longer matches (rows truncated or rewritten) is left alone, so
+  // later writes cannot silently re-anchor over the tampering and verify keeps failing.
+  ck := AuditCheckpoint{ present: true, last_id: id, count: prev.count + 1, head_hash: eh }
+  if !old_ck.present || checkpoint_is_head(&old_ck, &prev) {
+    try write_meta_checkpoint(store, &ck)
+  }
+  try sq.commit(store.db)
+  if store.audit_anchor_path.len > 0 {
+    raw_buf: [256]u8
+    raw := read_small_file_buf(store.audit_anchor_path, raw_buf[..]) catch ""
+    file_ck := parse_audit_checkpoint(raw)
+    // A missing or empty file is only (re)created for an empty log; otherwise it was removed
+    // or damaged after being anchored, which verify must keep reporting.
+    if (anchor_uninitialised(raw) && !prev.present) || checkpoint_is_head(&file_ck, &prev) {
+      write_anchor_file(store.audit_anchor_path, &ck) catch {
+        // The row is committed; the file now lags the head and verify reports it stale.
+        console.eprintln("door: warning: failed to update audit anchor file '{}' to audit id {}; `door audit --verify` will report it stale until `door audit reanchor`", store.audit_anchor_path, id)
       }
     }
   }
@@ -1038,6 +1184,8 @@ pub fn list_door_audit_scoped(store: *const DoorStore, limit: i64, subject: str,
     try sq.bind_i64(stmt, 2, limit)
   }
   rows: [..]AuditRecord
+  cap: usize = if limit > 0 && limit < 128 { #cast(usize, limit) } else { 64 }
+  #reserve(&rows, cap)
   for try sq.next(stmt) {
     #push(&rows, .{
       id: sq.integer(stmt, 0),
@@ -1088,16 +1236,18 @@ fn probe_error(p: *const CheckpointProbe, label: str, name: str, last_id: i64) s
 }
 
 pub fn verify_door_audit_chain(store: *const DoorStore) AuditVerifyResult in region {
-  meta_ck := read_meta_checkpoint(store) catch {
+  meta_buf: [128]u8
+  meta_ck := read_meta_checkpoint_buf(store, meta_buf[..]) catch {
     return .{ ok: false, checkpoint: "none", error: "failed to read audit checkpoint" }
   }
   meta := CheckpointProbe{ ck: meta_ck }
   file := CheckpointProbe{}
   label := if meta_ck.present { "meta" } else { "none" }
+  anchor_buf: [256]u8
   anchor_problem: str = ""
   anchor_uninit := false
   if store.audit_anchor_path.len > 0 {
-    raw := fs.read_text_bounded(store.audit_anchor_path, 4096) catch ""
+    raw := read_small_file_buf(store.audit_anchor_path, anchor_buf[..]) catch ""
     file.ck = parse_audit_checkpoint(raw)
     if file.ck.present {
       label = if meta_ck.present { "meta+file" } else { "file" }
@@ -1118,8 +1268,9 @@ pub fn verify_door_audit_chain(store: *const DoorStore) AuditVerifyResult in reg
 }
 
 // Walks the whole hash chain, comparing it against the `meta` and `file` checkpoints.
-// Uses a per-row region so verifying arbitrarily large logs runs in O(1) memory.
-fn verify_audit_rows(store: *const DoorStore, meta: *CheckpointProbe, file: *CheckpointProbe, label: str) AuditVerifyResult in region out {
+// Uses borrowed SQLite text and streaming SHA-256 so verifying arbitrarily large logs
+// performs zero heap allocations per row.
+fn verify_audit_rows(store: *const DoorStore, meta: *CheckpointProbe, file: *CheckpointProbe, label: str) AuditVerifyResult in region {
   q := sq.prepare_str(store.db, "SELECT id, subject, action, target, outcome, detail, created_at, prev_hash, entry_hash, hash_version FROM audit_log ORDER BY id ASC") catch {
     return .{ ok: false, checkpoint: label, error: "failed to query audit_log" }
   }
@@ -1129,63 +1280,52 @@ fn verify_audit_rows(store: *const DoorStore, meta: *CheckpointProbe, file: *Che
   checked: usize = 0
   last_id: i64 = 0
   seen_v2 := false
+  hash_buf: [64]u8
   for {
     prev_str := fixed_str(prev_buf[..], prev_len)
     has := sq.next(&q.statement) catch {
-      head_so_far := #clone(prev_str)
-      return .{ ok: false, checked: checked, broken_id: last_id, last_id: last_id, head_hash: head_so_far, checkpoint: label, error: strings.format("failed to read audit_log after id {}", last_id) }
+      return .{ ok: false, checked: checked, broken_id: last_id, last_id: last_id, head_hash: #clone(prev_str), checkpoint: label, error: strings.format("failed to read audit_log after id {}", last_id) }
     }
     if !has { break }
-    region row {
-      id := sq.integer(&q.statement, 0)
-      subj := sq.text_str(&q.statement, 1)
-      act := sq.text_str(&q.statement, 2)
-      tgt := sq.text_str(&q.statement, 3)
-      outc := sq.text_str(&q.statement, 4)
-      det := sq.text_str(&q.statement, 5)
-      ts := sq.integer(&q.statement, 6)
-      ph := sq.text_str(&q.statement, 7)
-      eh := sq.text_str(&q.statement, 8)
-      ver := sq.integer(&q.statement, 9)
-      if ph != prev_str {
-        in out {
-          head_so_far := #clone(prev_str)
-          return .{ ok: false, checked: checked, broken_id: id, last_id: last_id, head_hash: head_so_far, checkpoint: label, error: strings.format("chain broken at id {}", id) }
-        }
-      }
-      preimage: str = ""
-      if ver == AuditHashVersion {
-        seen_v2 = true
-        preimage = audit_preimage_v2(id, ph, ts, subj, act, tgt, outc, det)
-      } else if ver == AuditHashVersionLegacy && !seen_v2 {
-        preimage = audit_preimage_v1(ph, ts, subj, act, tgt, outc, det)
-      } else {
-        in out {
-          head_so_far := #clone(prev_str)
-          return .{ ok: false, checked: checked, broken_id: id, last_id: last_id, head_hash: head_so_far, checkpoint: label, error: strings.format("invalid hash_version {} at id {}", ver, id) }
-        }
-      }
-      if sha256_hex_str(preimage) != eh {
-        in out {
-          head_so_far := #clone(prev_str)
-          return .{ ok: false, checked: checked, broken_id: id, last_id: last_id, head_hash: head_so_far, checkpoint: label, error: strings.format("entry tampered at id {}", id) }
-        }
-      }
-      checked += 1
-      last_id = id
-      probe_row(meta, id, eh, #cast(i64, checked))
-      probe_row(file, id, eh, #cast(i64, checked))
-      prev_len = copy_into(prev_buf[..], eh)
+    id := sq.integer(&q.statement, 0)
+    subj := sq.borrowed_str(&q.statement, 1)
+    act := sq.borrowed_str(&q.statement, 2)
+    tgt := sq.borrowed_str(&q.statement, 3)
+    outc := sq.borrowed_str(&q.statement, 4)
+    det := sq.borrowed_str(&q.statement, 5)
+    ts := sq.integer(&q.statement, 6)
+    ph := sq.borrowed_str(&q.statement, 7)
+    eh := sq.borrowed_str(&q.statement, 8)
+    ver := sq.integer(&q.statement, 9)
+    if ph != prev_str {
+      return .{ ok: false, checked: checked, broken_id: id, last_id: last_id, head_hash: #clone(prev_str), checkpoint: label, error: strings.format("chain broken at id {}", id) }
     }
+    computed: str = ""
+    if ver == AuditHashVersion {
+      seen_v2 = true
+      computed = audit_hash_v2_buf(&hash_buf, id, ph, ts, subj, act, tgt, outc, det)
+    } else if ver == AuditHashVersionLegacy && !seen_v2 {
+      computed = audit_hash_v1_buf(&hash_buf, ph, ts, subj, act, tgt, outc, det)
+    } else {
+      return .{ ok: false, checked: checked, broken_id: id, last_id: last_id, head_hash: #clone(prev_str), checkpoint: label, error: strings.format("invalid hash_version {} at id {}", ver, id) }
+    }
+    if computed != eh {
+      return .{ ok: false, checked: checked, broken_id: id, last_id: last_id, head_hash: #clone(prev_str), checkpoint: label, error: strings.format("entry tampered at id {}", id) }
+    }
+    checked += 1
+    last_id = id
+    probe_row(meta, id, eh, #cast(i64, checked))
+    probe_row(file, id, eh, #cast(i64, checked))
+    prev_len = copy_into(prev_buf[..], eh)
   }
-  head: str = ""
-  if checked > 0 { head = #clone(fixed_str(prev_buf[..], prev_len)) }
+  head := if checked > 0 { #clone(fixed_str(prev_buf[..], prev_len)) } else { "" }
   merr := probe_error(meta, "meta", "audit checkpoint (meta)", last_id)
   ferr := probe_error(file, "anchor file", "audit anchor file", last_id)
   if merr.len > 0 && ferr.len > 0 {
-    merr = strings.format("{}; {}", merr, ferr)
-  } else if ferr.len > 0 {
-    merr = ferr
+    return .{ ok: false, checked: checked, broken_id: last_id, last_id: last_id, head_hash: head, checkpoint: label, error: strings.format("{}; {}", merr, ferr) }
+  }
+  if ferr.len > 0 {
+    return .{ ok: false, checked: checked, broken_id: last_id, last_id: last_id, head_hash: head, checkpoint: label, error: ferr }
   }
   if merr.len > 0 {
     return .{ ok: false, checked: checked, broken_id: last_id, last_id: last_id, head_hash: head, checkpoint: label, error: merr }
@@ -1221,12 +1361,13 @@ pub fn reanchor_door_audit(store: *const DoorStore, confirm_head: str, subject: 
   if trim_ascii(confirm_head) != chain.head_hash {
     return .{ ok: false, error: strings.format("confirm hash does not match the current audit head {} (id {}); run `door audit --verify` and pass its head_hash", chain.head_hash, chain.last_id) }
   }
-  old := read_meta_checkpoint(store) catch {
+  old_buf: [128]u8
+  old := read_meta_checkpoint_buf(store, old_buf[..]) catch {
     return .{ ok: false, error: "failed to read the audit checkpoint" }
   }
-  previous: str = "none"
-  if old.present { previous = format_audit_checkpoint(&old) }
-  head := read_audit_head(store) catch {
+  previous := if old.present { format_audit_checkpoint(&old) } else { "none" }
+  head_buf: [128]u8
+  head := read_audit_head_buf(store, head_buf[..]) catch {
     return .{ ok: false, error: "failed to read the audit head" }
   }
   write_meta_checkpoint(store, &head) catch {
@@ -1237,11 +1378,13 @@ pub fn reanchor_door_audit(store: *const DoorStore, confirm_head: str, subject: 
       return .{ ok: false, error: strings.format("failed to write the audit anchor file '{}'", store.audit_anchor_path) }
     }
   }
+  head_fmt_buf: [128]u8
+  detail := strings.format("previous checkpoint: {}; accepted head: {}", previous, format_audit_checkpoint_buf(&head_fmt_buf, &head))
   // Recorded after the move, so this row chains on (and advances) the new checkpoint.
-  record_door_audit(store, subject, "audit_reanchor", "", "ok", strings.format("previous checkpoint: {}; accepted head: {}", previous, format_audit_checkpoint(&head))) catch {
+  record_door_audit(store, subject, "audit_reanchor", "", "ok", detail) catch {
     return .{ ok: false, error: "re-anchored, but failed to record the re-anchor in the audit log" }
   }
-  return .{ ok: true, previous: previous, last_id: head.last_id, count: head.count, head_hash: head.head_hash }
+  return .{ ok: true, previous: previous, last_id: head.last_id, count: head.count, head_hash: #clone(head.head_hash) }
 }
 
 // --- Browser Web App Proxy Sessions (`door_app_session` cookies) & JIT checks ---
@@ -1274,15 +1417,17 @@ pub fn create_ui_session(
   via_cert: bool,
   cert_targets: str,
   ttl_secs: i64,
-) i64!io.IoErr in region {
+) i64!io.IoErr {
   if raw_cookie.len == 0 || ttl_secs <= 0 || ttl_secs > MaxSessionSecs { fail .InvalidInput }
   now := now_unix_secs()
   exp := now + ttl_secs
   prune_expired_ui_sessions(store, now) catch {}
   vc: i64 = if via_cert { 1 } else { 0 }
+  ch_buf: [64]u8
+  ch := sha256_hex_str_buf(&ch_buf, raw_cookie)
   stmt := try cached_stmt(store, "INSERT INTO ui_sessions (session_hash, token_id, subject, roles, via_cert, cert_targets, expires_at, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)")
   defer sq.done(stmt)
-  try sq.bind_str(stmt, 1, sha256_hex_str(raw_cookie))
+  try sq.bind_str(stmt, 1, ch)
   try sq.bind_str(stmt, 2, token_id)
   try sq.bind_str(stmt, 3, subject)
   try sq.bind_str(stmt, 4, roles)
@@ -1294,12 +1439,11 @@ pub fn create_ui_session(
   return exp
 }
 
-// Looks up an unexpired browser app-proxy session by its raw cookie value.
-pub fn lookup_ui_session(store: *const DoorStore, raw_cookie: str) UiSessionRecord!io.IoErr in region {
-  if raw_cookie.len == 0 { fail .PermissionDenied }
+pub fn lookup_ui_session_by_hash(store: *const DoorStore, cookie_hash: str) UiSessionRecord!io.IoErr in region {
+  if cookie_hash.len == 0 { fail .PermissionDenied }
   stmt := try cached_stmt(store, "SELECT session_hash, token_id, subject, roles, via_cert, cert_targets, expires_at, created_at FROM ui_sessions WHERE session_hash = ?")
   defer sq.done(stmt)
-  try sq.bind_str(stmt, 1, sha256_hex_str(raw_cookie))
+  try sq.bind_str(stmt, 1, cookie_hash)
   if !(try sq.next(stmt)) { fail .PermissionDenied }
   rec := UiSessionRecord{
     session_hash: sq.text_str(stmt, 0),
@@ -1313,18 +1457,31 @@ pub fn lookup_ui_session(store: *const DoorStore, raw_cookie: str) UiSessionReco
   }
   sq.done(stmt)
   if rec.expires_at <= now_unix_secs() {
-    delete_ui_session(store, raw_cookie) catch {}
+    delete_ui_session_by_hash(store, cookie_hash) catch {}
     fail .PermissionDenied
   }
   return rec
 }
 
-pub fn delete_ui_session(store: *const DoorStore, raw_cookie: str) !io.IoErr in region {
-  if raw_cookie.len == 0 { return }
+// Looks up an unexpired browser app-proxy session by its raw cookie value.
+pub fn lookup_ui_session(store: *const DoorStore, raw_cookie: str) UiSessionRecord!io.IoErr in region {
+  if raw_cookie.len == 0 { fail .PermissionDenied }
+  ch_buf: [64]u8
+  return try lookup_ui_session_by_hash(store, sha256_hex_str_buf(&ch_buf, raw_cookie))
+}
+
+pub fn delete_ui_session_by_hash(store: *const DoorStore, cookie_hash: str) !io.IoErr {
+  if cookie_hash.len == 0 { return }
   stmt := try cached_stmt(store, "DELETE FROM ui_sessions WHERE session_hash = ?")
   defer sq.done(stmt)
-  try sq.bind_str(stmt, 1, sha256_hex_str(raw_cookie))
+  try sq.bind_str(stmt, 1, cookie_hash)
   _ = try sq.step(stmt)
+}
+
+pub fn delete_ui_session(store: *const DoorStore, raw_cookie: str) !io.IoErr {
+  if raw_cookie.len == 0 { return }
+  ch_buf: [64]u8
+  try delete_ui_session_by_hash(store, sha256_hex_str_buf(&ch_buf, raw_cookie))
 }
 
 pub fn delete_ui_sessions_for_token(store: *const DoorStore, token_id: str) !io.IoErr {

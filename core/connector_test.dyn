@@ -14,6 +14,7 @@ use "std/sync"
 use "std/testing"
 use "std/thread/posix"
 use "std/time"
+use sq "vendor/sqlite"
 
 fn test_connector_token_lifecycle() {
   region {
@@ -104,7 +105,7 @@ fn test_connector_api_and_target_via() {
     defer close_door_store(&store)
     _ = upsert_door_token(&store, "admin", "root", "admin", "raw-admin", 0) catch {}
     _ = upsert_door_token(&store, "dtok_b", "bob", "dba", "raw-bob", 600) catch {}
-    st := DoorServerState{ store: &store, lock: sync.mutex() }
+    st := DoorServerState{ store: &store, lock: sq.gate() }
     adm := tok_auth("raw-admin")
 
     denied := api_named(&st, d_connector_create, "POST", "/v1/connectors", tok_auth("raw-bob"), "", "", "{\"name\":\"edge\"}")
@@ -359,9 +360,7 @@ fn start_agent(r: *AgentRunner, token: str, allow: str, gw_port: u16) *posix.Thr
     use_tls: false,
     max_backoff_secs: 1,
   })
-  sync.lock(&r.lock)
   t := posix.spawn<AgentRunner>(agent_runner_loop, r, .{ stack_size: 256 * 1024 }) catch nil
-  sync.unlock(&r.lock)
   return t
 }
 
@@ -373,19 +372,19 @@ fn wait_link(hub: *ConnectorHub, name: str, want: bool) bool in region {
   return false
 }
 
-fn session_connector(store: *DoorStore, slock: *sync.Mutex, sid: str) str in region {
-  sync.lock(slock)
-  s := get_session(store, sid) catch .{}
-  sync.unlock(slock)
+fn session_connector(store: *DoorStore, slock: *sq.Gate, sid: str) str in region {
+  sq.checkout(slock)
+  s := get_session_summary(store, sid) catch .{}
+  sq.checkin(slock)
   return s.connector
 }
 
-// Sessions are added while gateway threads use the store, so take its lock (as the API does).
-fn add_via_session(store: *DoorStore, slock: *sync.Mutex, sid: str, grant: str, sql: str) in region {
-  sync.lock(slock)
+// Sessions are added while gateway threads use the store, so take its gate (as the API does).
+fn add_via_session(store: *DoorStore, slock: *sq.Gate, sid: str, grant: str, sql: str) {
+  sq.checkout(slock)
   add_session(store, sid, grant, "authorized", 600, "")
   exec_test_sql(store, sql)
-  sync.unlock(slock)
+  sq.checkin(slock)
 }
 
 fn echo_via(port: u16, sid: str, grant: str) str in region {
@@ -413,13 +412,11 @@ fn test_live_connectors_route_failover_refuse_and_revoke() {
     // Nothing listens here: a target outside the connector's allowlist.
     outside_addr := loopback_addr(free_port())
     echo := MultiEcho{ lock: sync.mutex(), listener: el }
-    sync.lock(&echo.lock)
     eth := posix.spawn<MultiEcho>(multi_echo_loop, &echo, .{ stack_size: 256 * 1024 }) catch nil
-    sync.unlock(&echo.lock)
 
     store := open_mem_store()
     defer close_door_store(&store)
-    slock := sync.mutex()
+    slock := sq.gate()
     _ = issue_connector_token(&store, "ca", "tok-a") catch false
     _ = issue_connector_token(&store, "cb", "tok-b") catch false
     _ = upsert_target(&store, &TargetRecord{ name: "priv", protocol: "tcp", address: echo_addr, max_session_secs: 600, allowed_roles: "admin", via: "ca,cb" }) catch {}
@@ -497,9 +494,9 @@ fn test_live_connectors_route_failover_refuse_and_revoke() {
     add_via_session(&store, &slock, "sess_r", "g", strings.format("UPDATE sessions SET target_name = 'priv', target_address = '{}' WHERE id = 'sess_r';", echo_addr))
     cr := handshake(ts.port, "sess_r", "g")
     testing.expect(read_reply(&cr) == "OK", "tunnel before revoke opens")
-    sync.lock(&slock)
+    sq.checkout(&slock)
     _ = revoke_connector(&store, "cb") catch false
-    sync.unlock(&slock)
+    sq.checkin(&slock)
     testing.expect(hub_drop_connector(hub, "cb"), "revoke drops the live link")
     testing.expect(tunnel_kill_connector(ts, "cb") == 1, "revoke cuts the connector's tunnel")
     rtail := net.connection_read(&cr, kb[..]) catch 0

@@ -107,9 +107,7 @@ fn test_live_audited_zero_trust_tunnel_and_audit_chain() {
     defer net.listener_close(&el)
     echo_addr := loopback_addr(listening_port(el.descriptor, 0))
     es := EchoSrv{ lock: sync.mutex(), listener: el }
-    sync.lock(&es.lock)
     eth := posix.spawn<EchoSrv>(echo_srv_once, &es, .{ stack_size: 256 * 1024 }) catch nil
-    sync.unlock(&es.lock)
     testing.expect(eth != nil, "echo thread spawned")
 
     store := open_door_store(":memory:") catch {
@@ -117,7 +115,7 @@ fn test_live_audited_zero_trust_tunnel_and_audit_chain() {
       return
     }
     defer close_door_store(&store)
-    slock := sync.mutex()
+    slock := sq.gate()
 
     _ = upsert_target(&store, &TargetRecord{
       name: "private-echo",
@@ -179,10 +177,13 @@ fn test_live_audited_zero_trust_tunnel_and_audit_chain() {
     // Wait briefly for tunnel handler to flush session close + recording
     closed_s := SessionRecord{}
     for _ in 0..1000 {
-      sync.lock(&slock)
-      closed_s = get_session(&store, "sess_test_1") catch .{}
-      sync.unlock(&slock)
-      if closed_s.status == "closed" { break }
+      sq.checkout(&slock)
+      cur := get_session(&store, "sess_test_1") catch .{}
+      sq.checkin(&slock)
+      if cur.status == "closed" {
+        closed_s = cur
+        break
+      }
       time.sleep(10 * time.Millisecond)
     }
     testing.expect(closed_s.status == "closed" && closed_s.bytes_in > 0 && strings.contains(closed_s.recording, "SELECT 1;"), "session closed with recorded transcript")
@@ -306,9 +307,7 @@ fn test_local_tunnels_run_concurrently_one_session_each() {
     defer net.listener_close(&el)
     echo_addr := loopback_addr(listening_port(el.descriptor, 0))
     es := EchoSrvN{ lock: sync.mutex(), listener: el, count: 2 }
-    sync.lock(&es.lock)
     eth := posix.spawn<EchoSrvN>(echo_srv_n, &es, .{ stack_size: 256 * 1024 }) catch nil
-    sync.unlock(&es.lock)
     testing.expect(eth != nil, "echo thread spawned")
 
     store := open_door_store(":memory:") catch {
@@ -316,7 +315,7 @@ fn test_local_tunnels_run_concurrently_one_session_each() {
       return
     }
     defer close_door_store(&store)
-    slock := sync.mutex()
+    slock := sq.gate()
     _ = upsert_target(&store, &TargetRecord{ name: "multi-echo", protocol: "tcp", address: echo_addr, max_session_secs: 600, allowed_roles: "admin" }) catch {}
     add_test_session(&store, "sess_m1", "gr_m1", echo_addr)
     add_test_session(&store, "sess_m2", "gr_m2", echo_addr)

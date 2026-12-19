@@ -42,6 +42,7 @@
 // opened, and gateway-wide at most MaxConnectorClientSessions (half the pending-open table,
 // an eighth of the tunnel slots), so client sessions cannot starve served traffic.
 
+use "core/fmt"
 use "core/io"
 use "core/slice"
 use "core/sync/atomic"
@@ -52,6 +53,7 @@ use "std/net/socket"
 use "std/sync"
 use "std/thread/posix"
 use "std/time"
+use sq "vendor/sqlite"
 
 pub const MaxConnectorLinks: usize = 64
 pub const MaxPendingOpens: usize = 256
@@ -122,7 +124,7 @@ struct ClientGrant {
 
 pub nocopy struct ConnectorHub {
   store: *DoorStore,
-  store_lock: *sync.Mutex,
+  store_lock: *sq.Gate,
   lock: sync.Mutex,
   cond: sync.Condition,
   rr: usize,
@@ -310,7 +312,7 @@ pub fn connector_client_limit(c: *const ConnectorRecord) i64 {
 }
 
 // Whether connector `c` may open a client session to `tgt` over `transport` ("" for any):
-// "" when it may, else why not. Policy only; the caller holds the store lock.
+// "" when it may, else why not. Policy only; the caller holds the store gate.
 pub fn connector_client_policy(c: *const ConnectorRecord, tgt: *const TargetRecord, transport: str) str in region {
   if c.name.len == 0 { return "connector no longer exists" }
   if !connector_token_active(c) { return strings.format("connector '{}' is revoked", c.name) }
@@ -334,7 +336,7 @@ pub fn connector_client_policy(c: *const ConnectorRecord, tgt: *const TargetReco
 }
 
 // connector_client_policy for the current records of connector `name` and target `target`.
-// The caller holds the store lock.
+// The caller holds the store gate.
 pub fn connector_client_recheck_locked(store: *DoorStore, name: str, target: str) str in region {
   c := get_connector(store, name) catch .{}
   t := get_target(store, target) catch .{}
@@ -434,7 +436,8 @@ fn hub_client_request(hub: *ConnectorHub, s: *DoorStream, name: str, args: str) 
   transport := f3.value
   if !valid_request_id(rid) { return }
   if transport.len == 0 { transport = "tcp" }
-  subject := connector_identity(name)
+  subj_buf: [96]u8
+  subject := fmt.format_to(subj_buf[..], "{}{}", ConnectorIdentityPrefix, name) catch ""
   why: str = ""
   if target.len == 0 || (transport != "tcp" && transport != "udp") {
     why = "malformed client request"
@@ -448,10 +451,10 @@ fn hub_client_request(hub: *ConnectorHub, s: *DoorStream, name: str, args: str) 
   sid: str = ""
   grant: str = ""
   if why.len == 0 {
-    sync.lock(hub.store_lock)
+    sq.checkout(hub.store_lock)
     rec := get_connector(hub.store, name) catch .{}
     tgt := get_target(hub.store, target) catch .{}
-    sync.unlock(hub.store_lock)
+    sq.checkin(hub.store_lock)
     if tgt.name.len == 0 {
       why = strings.format("target '{}' not found", target)
     } else {
@@ -462,9 +465,9 @@ fn hub_client_request(hub: *ConnectorHub, s: *DoorStream, name: str, args: str) 
     }
     if why.len == 0 {
       prep := prepare_session(subject, &tgt, "connector client tunnel", true)
-      sync.lock(hub.store_lock)
+      sq.checkout(hub.store_lock)
       commit_prepared_session_locked(hub.store, &prep)
-      sync.unlock(hub.store_lock)
+      sq.checkin(hub.store_lock)
       if client_grant_set(hub, idx, name, prep.rec.id, prep.rec.grant_hash) {
         sid = prep.rec.id
         grant = prep.grant_token
@@ -473,18 +476,22 @@ fn hub_client_request(hub: *ConnectorHub, s: *DoorStream, name: str, args: str) 
       }
     }
     if why.len > 0 {
-      denied_detail := strings.format("connector client tunnel transport={}: {}", transport, why)
-      sync.lock(hub.store_lock)
+      dd_buf: [512]u8
+      denied_detail := fmt.format_to(dd_buf[..], "connector client tunnel transport={}: {}", transport, why) catch ""
+      sq.checkout(hub.store_lock)
       record_door_audit(hub.store, subject, "session_authorize", target, "denied", denied_detail) catch {}
-      sync.unlock(hub.store_lock)
+      sq.checkin(hub.store_lock)
     }
   }
+  line_buf: [512]u8
   if why.len > 0 {
     console.println("door: connector '{}' client tunnel to '{}' refused: {}", name, target, why)
-    stream_write_str(s, strings.format("CLIENT-ERR {} {}\n", rid, why)) catch {}
+    err_line := fmt.format_to(line_buf[..], "CLIENT-ERR {} {}\n", rid, why) catch ""
+    stream_write_str(s, err_line) catch {}
     return
   }
-  stream_write_str(s, strings.format("CLIENT-OK {} {} {}\n", rid, sid, grant)) catch {
+  ok_line := fmt.format_to(line_buf[..], "CLIENT-OK {} {} {}\n", rid, sid, grant) catch ""
+  stream_write_str(s, ok_line) catch {
     // The connector cannot attach a grant it never received; free the slot now.
     client_grant_release(hub, idx)
   }
@@ -499,7 +506,8 @@ fn hub_client_data(hub: *ConnectorHub, s: *DoorStream, args: str) in region {
   sid := f1.value
   grant := f2.value
   transport := if f3.value.len > 0 { f3.value } else { "tcp" }
-  gh := sha256_hex_str(grant)
+  gh_buf: [64]u8
+  gh := sha256_hex_str_buf(&gh_buf, grant)
   now := time.monotonic_ns()
   sync.lock(&hub.lock)
   idx: isize = -1
@@ -607,45 +615,44 @@ pub fn connector_open(hub: *ConnectorHub, subject: str, target: str, sid: str, v
   }
   last_err: str = ""
   for name in cands {
-    region scratch {
-      nonce := random_hex(16)
-      idx := pending_alloc(hub, sid, nonce, name)
-      if idx < 0 { return .{ pending: -1, error: "gateway at capacity (pending connector opens)" } }
-      p := &hub.pending[#cast(usize, idx)]
-      if !link_send(hub, name, strings.format("OPEN {} {} {}\n", sid, nonce, address)) {
-        sync.lock(&hub.lock)
-        p.in_use = false
-        sync.unlock(&hub.lock)
-        in out {
-          last_err = strings.format("connector '{}' disconnected", name)
-        }
-        continue
-      }
-      start := time.monotonic_ns()
+    nonce_buf: [32]u8
+    nonce := random_hex_buf(nonce_buf[..], 16)
+    idx := pending_alloc(hub, sid, nonce, name)
+    if idx < 0 { return .{ pending: -1, error: "gateway at capacity (pending connector opens)" } }
+    p := &hub.pending[#cast(usize, idx)]
+    open_buf: [512]u8
+    open_line := fmt.format_to(open_buf[..], "OPEN {} {} {}\n", sid, nonce, address) catch ""
+    if !link_send(hub, name, open_line) {
       sync.lock(&hub.lock)
-      for p.state == PendingWaiting {
-        left := ConnectorOpenTimeout - (time.monotonic_ns() - start)
-        if left <= 0 { break }
-        _ = sync.condition_wait_timeout(&hub.cond, &hub.lock, left) catch .TimedOut
-      }
-      if p.state == PendingDelivered {
-        s := p.data
-        sync.unlock(&hub.lock)
-        audit_open(hub, subject, target, "ok", strings.format("sid={} connector={}", sid, name))
-        return .{ ok: true, stream: s, pending: idx, connector: name }
-      }
-      refused := p.state == PendingRefused
-      reason_buf := p.reason
-      reason_len := p.reason_len
-      // Released while waiting: a late data connection for this nonce finds nothing.
       p.in_use = false
       sync.unlock(&hub.lock)
-      why := if refused { fixed_str(reason_buf[..], reason_len) } else { "timed out" }
-      audit_open(hub, subject, target, "failed", strings.format("sid={} connector={} reason={}", sid, name, why))
-      in out {
-        last_err = strings.format("connector '{}' {}", name, why)
-      }
+      last_err = strings.format("connector '{}' disconnected", name)
+      continue
     }
+    start := time.monotonic_ns()
+    sync.lock(&hub.lock)
+    for p.state == PendingWaiting {
+      left := ConnectorOpenTimeout - (time.monotonic_ns() - start)
+      if left <= 0 { break }
+      _ = sync.condition_wait_timeout(&hub.cond, &hub.lock, left) catch .TimedOut
+    }
+    if p.state == PendingDelivered {
+      s := p.data
+      sync.unlock(&hub.lock)
+      ad_buf: [256]u8
+      audit_open(hub, subject, target, "ok", fmt.format_to(ad_buf[..], "sid={} connector={}", sid, name) catch "")
+      return .{ ok: true, stream: s, pending: idx, connector: name }
+    }
+    refused := p.state == PendingRefused
+    reason_buf := p.reason
+    reason_len := p.reason_len
+    // Released while waiting: a late data connection for this nonce finds nothing.
+    p.in_use = false
+    sync.unlock(&hub.lock)
+    why := if refused { fixed_str(reason_buf[..], reason_len) } else { "timed out" }
+    ad_buf: [384]u8
+    audit_open(hub, subject, target, "failed", fmt.format_to(ad_buf[..], "sid={} connector={} reason={}", sid, name, why) catch "")
+    last_err = strings.format("connector '{}' {}", name, why)
   }
   return .{ pending: -1, error: last_err }
 }
@@ -660,9 +667,9 @@ pub fn connector_open_done(hub: *ConnectorHub, idx: isize) {
 }
 
 fn audit_open(hub: *ConnectorHub, subject: str, target: str, outcome: str, detail: str) {
-  sync.lock(hub.store_lock)
+  sq.checkout(hub.store_lock)
   record_door_audit(hub.store, subject, "connector_open", target, outcome, detail) catch {}
-  sync.unlock(hub.store_lock)
+  sq.checkin(hub.store_lock)
 }
 
 // --- Connector port ---
@@ -745,24 +752,27 @@ fn hub_control(hub: *ConnectorHub, s: *DoorStream, args: str, remote: str) in re
   token := f1.value
   version := next_field(f1.rest).value
   if version.len > 32 { version = version[..32] }
-  remote_detail := strings.format("remote={}", remote)
-  connect_detail := strings.format("remote={} version={}", remote, version)
-  sync.lock(hub.store_lock)
-  rec := lookup_connector_by_token(hub.store, token) catch .{}
+  rd_buf: [96]u8
+  remote_detail := fmt.format_to(rd_buf[..], "remote={}", remote) catch ""
+  cd_buf: [160]u8
+  connect_detail := fmt.format_to(cd_buf[..], "remote={} version={}", remote, version) catch ""
+  th_buf: [64]u8
+  th := sha256_hex_str_buf(&th_buf, token)
+  sq.checkout(hub.store_lock)
+  rec := lookup_connector_by_hash(hub.store, th) catch .{}
   if rec.name.len == 0 {
     record_door_audit(hub.store, "connector", "connector_auth", "", "denied", remote_detail) catch {}
-    sync.unlock(hub.store_lock)
+    sq.checkin(hub.store_lock)
     stream_write_str(s, "ERR unauthorized connector\n") catch {}
     console.eprintln("door: refused a connector with an unknown or revoked token from {}", remote)
     return
   }
+  subj_buf: [96]u8
+  conn_subj := fmt.format_to(subj_buf[..], "{}{}", ConnectorIdentityPrefix, rec.name) catch ""
   now := now_unix_secs()
   touch_connector(hub.store, rec.name, now, version, remote) catch {}
-  sync.unlock(hub.store_lock)
-  conn_subj := connector_identity(rec.name)
-  sync.lock(hub.store_lock)
   record_door_audit(hub.store, conn_subj, "connector_connect", rec.name, "ok", connect_detail) catch {}
-  sync.unlock(hub.store_lock)
+  sq.checkin(hub.store_lock)
 
   // Register the link. A connector that connects again replaces its previous link.
   sync.lock(&hub.lock)
@@ -824,9 +834,9 @@ fn hub_control(hub: *ConnectorHub, s: *DoorStream, args: str, remote: str) in re
       l.last_seen = t
       sync.unlock(&hub.lock)
       if line == "PING" {
-        sync.lock(hub.store_lock)
+        sq.checkout(hub.store_lock)
         touch_connector(hub.store, rec.name, t, "", "") catch {}
-        sync.unlock(hub.store_lock)
+        sq.checkin(hub.store_lock)
         stream_write_str(s, "PONG\n") catch {
           why = "write failed"
           break
@@ -854,10 +864,10 @@ fn hub_control(hub: *ConnectorHub, s: *DoorStream, args: str, remote: str) in re
   if revoked_or_replaced { why = "dropped by the gateway" }
   disc_sub := strings.format("connector:{}", rec.name)
   disc_detail := strings.format("remote={} reason={}", remote, why)
-  sync.lock(hub.store_lock)
+  sq.checkout(hub.store_lock)
   touch_connector(hub.store, rec.name, now_unix_secs(), "", "") catch {}
   record_door_audit(hub.store, disc_sub, "connector_disconnect", rec.name, "ok", disc_detail) catch {}
-  sync.unlock(hub.store_lock)
+  sq.checkin(hub.store_lock)
   console.println("door: connector '{}' disconnected ({})", rec.name, why)
 }
 
@@ -914,8 +924,6 @@ fn hub_data(hub: *ConnectorHub, s: *DoorStream, args: str) {
 }
 
 fn hub_accept_loop(hub: *ConnectorHub) {
-  sync.lock(&hub.lock)
-  sync.unlock(&hub.lock)
   for atomic.load_u32(&hub.running, atomic.SeqCst) != 0 {
     conn := net.listener_accept(&hub.listener) catch {
       if atomic.load_u32(&hub.running, atomic.SeqCst) == 0 { break }
@@ -960,7 +968,7 @@ fn hub_accept_loop(hub: *ConnectorHub) {
 // Listens on the connector port. `tls_ctx` nil serves plain TCP (development only).
 pub fn start_connector_hub(
   store: *DoorStore,
-  store_lock: *sync.Mutex,
+  store_lock: *sq.Gate,
   bind_addr: str,
   port: u16,
   tls_ctx: rawptr,
@@ -981,9 +989,7 @@ pub fn start_connector_hub(
   hub.listener = listener
   atomic.store_u32(&hub.running, 1, atomic.SeqCst)
   atomic.store_u32(&hub.active_conns, 0, atomic.SeqCst)
-  sync.lock(&hub.lock)
   hub.thread = posix.spawn<ConnectorHub>(hub_accept_loop, hub, .{ stack_size: 256 * 1024 }) catch nil
-  sync.unlock(&hub.lock)
   if hub.thread == nil {
     net.listener_close(&listener)
     fail .InvalidInput

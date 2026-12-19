@@ -2,8 +2,8 @@
 
 use "std/net"
 use "std/net/socket"
-use "std/sync"
 use "std/testing"
+use sq "vendor/sqlite"
 
 fn bind_host_of(text: str) str in region {
   b := parse_bind_addr(text) catch { return "<invalid>" }
@@ -51,7 +51,7 @@ fn test_bind_listeners_use_the_given_address() {
   region {
     store := open_mem_store()
     defer close_door_store(&store)
-    slock := sync.mutex()
+    slock := sq.gate()
 
     ts := start_tunnel_server(&store, &slock, "localhost", 0) catch {
       testing.expect(false, "tunnel server on localhost")
