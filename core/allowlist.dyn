@@ -37,6 +37,19 @@ pub struct AllowDecision {
   reason: str,
 }
 
+pub struct AllowTargetIp {
+  is_v6: bool,
+  ip: u32,
+  ip6: [16]u8,
+}
+
+pub struct AllowCandidates {
+  ok: bool,
+  addrs: [8]AllowTargetIp,
+  count: usize,
+  reason: str,
+}
+
 // Whether the first `bits` bits of `a` and `b` agree.
 fn prefix6_match(a: [16]u8, b: [16]u8, bits: u8) bool {
   full := #cast(usize, bits / 8)
@@ -250,27 +263,70 @@ pub fn allow_decide_ips(al: *const Allowlist, host: str, port: u16, ips: []const
   return allow_decide_proto(al, host, port, ips, ips6, false)
 }
 
-// Like allow_decide_ips for TCP (`udp` false) or UDP (`udp` true): only rules of that
-// protocol can match, so a TCP rule never lets a UDP session through, nor the reverse.
-pub fn allow_decide_proto(al: *const Allowlist, host: str, port: u16, ips: []const u32, ips6: []const dns.Ipv6, udp: bool) AllowDecision {
+fn allow_cands_push_v4(c: *AllowCandidates, ip: u32) {
+  for i in 0..c.count {
+    if !c.addrs[i].is_v6 && c.addrs[i].ip == ip { return }
+  }
+  if c.count < c.addrs.len {
+    c.addrs[c.count] = .{ is_v6: false, ip: ip }
+    c.count += 1
+  }
+}
+
+fn allow_cands_push_v6(c: *AllowCandidates, ip6: [16]u8) {
+  for i in 0..c.count {
+    if c.addrs[i].is_v6 {
+      same := true
+      for b in 0..16 {
+        if c.addrs[i].ip6[b] != ip6[b] {
+          same = false
+          break
+        }
+      }
+      if same { return }
+    }
+  }
+  if c.count < c.addrs.len {
+    c.addrs[c.count] = .{ is_v6: true, ip6: ip6 }
+    c.count += 1
+  }
+}
+
+// Like allow_decide_proto, collecting up to 8 distinct allowed resolved addresses so the
+// connector can fall back to the next DNS A/AAAA record if the first IP is unreachable.
+pub fn allow_decide_candidates_proto(al: *const Allowlist, host: str, port: u16, ips: []const u32, ips6: []const dns.Ipv6, udp: bool) AllowCandidates {
   if al.rules.len == 0 { return .{ reason: "connector allowlist is empty (refuses everything)" } }
+  out := AllowCandidates{}
   for r in al.rules {
     if r.udp != udp { continue }
     if port < r.port_lo || port > r.port_hi { continue }
     if r.is_v6 {
       for ip6 in ips6 {
-        if prefix6_match(ip6.bytes, r.net6, r.bits6) { return .{ ok: true, is_v6: true, ip6: ip6.bytes } }
+        if prefix6_match(ip6.bytes, r.net6, r.bits6) { allow_cands_push_v6(&out, ip6.bytes) }
       }
     } else if r.is_cidr {
       for ip in ips {
-        if (ip & r.mask) == r.net { return .{ ok: true, ip: ip } }
+        if (ip & r.mask) == r.net { allow_cands_push_v4(&out, ip) }
       }
     } else if strings.equal_ascii_fold(r.host, host) {
-      if ips.len > 0 { return .{ ok: true, ip: ips[0] } }
-      if ips6.len > 0 { return .{ ok: true, is_v6: true, ip6: ips6[0].bytes } }
+      for ip in ips { allow_cands_push_v4(&out, ip) }
+      for ip6 in ips6 { allow_cands_push_v6(&out, ip6.bytes) }
     }
   }
+  if out.count > 0 {
+    out.ok = true
+    return out
+  }
   return .{ reason: if udp { "not in connector allowlist (udp)" } else { "not in connector allowlist" } }
+}
+
+// Like allow_decide_ips for TCP (`udp` false) or UDP (`udp` true): only rules of that
+// protocol can match, so a TCP rule never lets a UDP session through, nor the reverse.
+pub fn allow_decide_proto(al: *const Allowlist, host: str, port: u16, ips: []const u32, ips6: []const dns.Ipv6, udp: bool) AllowDecision {
+  c := allow_decide_candidates_proto(al, host, port, ips, ips6, udp)
+  if !c.ok { return .{ reason: c.reason } }
+  first := c.addrs[0]
+  return .{ ok: true, ip: first.ip, is_v6: first.is_v6, ip6: first.ip6 }
 }
 
 fn allow_has_v6(al: *const Allowlist) bool {

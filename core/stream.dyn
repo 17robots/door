@@ -12,6 +12,7 @@
 
 use "core/io"
 use "core/slice"
+use "core/sync/atomic"
 use "heap/strings"
 use "std/net"
 use "std/net/socket"
@@ -34,6 +35,8 @@ pub nocopy struct DoorStream {
   rx_buf: [512]u8,
   rx_pos: usize,
   rx_len: usize,
+  // Incremented on TLS writes so the reader resets its idle wait slice promptly.
+  tls_wrote: atomic.AtomicU32,
 }
 
 pub struct StreamRead {
@@ -60,6 +63,7 @@ pub fn stream_init_plain(s: *DoorStream, conn: net.Connection) {
   s.write_lock = sync.mutex()
   s.rx_pos = 0
   s.rx_len = 0
+  atomic.store_u32(&s.tls_wrote, 0, atomic.Relaxed)
 }
 
 pub fn stream_fd(s: *const DoorStream) socket.Descriptor {
@@ -104,6 +108,37 @@ pub fn stream_write_all(s: *DoorStream, data: []const u8) !io.IoErr {
   defer sync.unlock(&s.write_lock)
   if s.tls != nil {
     try tls_stream_write_all(s, data)
+    return
+  }
+  try net.connection_write(&s.conn, data)
+}
+
+fn plain_write_all_timeout(conn: *net.Connection, data: []const u8, timeout_ns: i64) !io.IoErr {
+  start := time.monotonic_ns()
+  sent: usize = 0
+  for sent < data.len {
+    left := timeout_ns - (time.monotonic_ns() - start)
+    if left <= 0 { fail .WouldBlock }
+    ev := try socket.wait(conn.descriptor, socket.PollWritable, left)
+    if ev == 0 { fail .WouldBlock }
+    n := try socket.send(conn.descriptor, data[sent..], 0)
+    if n == 0 { fail .System(-32) }
+    sent += n
+  }
+}
+
+// Writes all of `data` within `timeout_ns` (useful on shared loops like UDP peer forwarding
+// so a single stalled peer cannot head-of-line block other peers).
+pub fn stream_write_all_timeout(s: *DoorStream, data: []const u8, timeout_ns: i64) !io.IoErr {
+  if data.len == 0 { return }
+  sync.lock(&s.write_lock)
+  defer sync.unlock(&s.write_lock)
+  if s.tls != nil {
+    try tls_stream_write_all_timeout(s, data, timeout_ns)
+    return
+  }
+  if timeout_ns > 0 {
+    try plain_write_all_timeout(&s.conn, data, timeout_ns)
     return
   }
   try net.connection_write(&s.conn, data)

@@ -15,9 +15,11 @@ use "std/crypto/random"
 use "std/fs"
 use "std/net"
 use "std/net/http"
+use "std/net/http/evented"
 use "std/net/socket"
 use "std/sync"
 use "std/testing"
+use tasks "std/thread/pool"
 use "std/thread/posix"
 use "std/time"
 use sq "vendor/sqlite"
@@ -945,5 +947,310 @@ fn test_audit_anchor_empty_file_and_unreadable() {
     both := verify_door_audit_chain(&store)
     testing.expect(!both.ok && strings.contains(both.error, "tampered at id 1") && strings.contains(both.error, "anchor file"), both.error)
     remove_test_dir(dir)
+  }
+}
+
+fn test_audit_hardening_rbac_tokens_certs_and_peek() {
+  region {
+    store := open_mem_store()
+    defer close_door_store(&store)
+    _ = upsert_door_token(&store, "admin", "root", "admin", "raw-admin", 0) catch {}
+    _ = upsert_door_token(&store, "dtok_bob", "bob", "dba", "raw-bob", 600) catch {}
+    _ = upsert_target(&store, &TargetRecord{ name: "db-1", protocol: "postgres", address: "10.0.0.1:5432", max_session_secs: 600, require_approval: true, allowed_roles: "dba" }) catch {}
+    _ = upsert_target(&store, &TargetRecord{ name: "secret-ssh", protocol: "ssh", address: "10.0.0.99:22", max_session_secs: 600, allowed_roles: "admin", via: "edge-1" }) catch {}
+
+    // Ed25519 CA for cert tests (short 60s cert, empty subject, future nbf).
+    seed: [32]u8
+    _ = random.fill(seed[..]) catch {}
+    pub_k: [32]u8
+    ed25519.public_key(pub_k[..], seed[..]) catch {}
+    ca_b64 := base64_encode_str(pub_k[..])
+    cfg := parse_door_config_source("roles {\n  dba { subjects = [\"alice\"] }\n}\n")
+    st := DoorServerState{ store: &store, tunnel_port: 9202, dial_ca_pubkey: ca_b64, roles: cfg.config.roles, lock: sq.gate() }
+    adm := tok_auth("raw-admin")
+    bob := tok_auth("raw-bob")
+
+    // 1. GET /v1/targets is RBAC-scoped and redacts internal topology for non-admins.
+    tl_bob := api(&st, d_targets_list, "GET", "/v1/targets", bob, "", "")
+    testing.expect(tl_bob.status == 200 && strings.contains(tl_bob.body, "\"db-1\"") && !strings.contains(tl_bob.body, "\"secret-ssh\"") && !strings.contains(tl_bob.body, "10.0.0.1:5432") && !strings.contains(tl_bob.body, "edge-1"), tl_bob.body)
+    tl_adm := api(&st, d_targets_list, "GET", "/v1/targets", adm, "", "")
+    testing.expect(tl_adm.status == 200 && strings.contains(tl_adm.body, "\"secret-ssh\"") && strings.contains(tl_adm.body, "10.0.0.99:22"), tl_adm.body)
+
+    // 2. GET /v1/audit/verify requires admin role.
+    av_bob := api(&st, d_audit_verify, "GET", "/v1/audit/verify", bob, "", "")
+    testing.expect(av_bob.status == 403, av_bob.body)
+    av_adm := api(&st, d_audit_verify, "GET", "/v1/audit/verify", adm, "", "")
+    testing.expect(av_adm.status == 200 && jbool(av_adm.body, "ok"), av_adm.body)
+
+    // 3. Target name/protocol validation and comma-only allowed_roles hardening.
+    bad_name := api(&st, d_targets_upsert, "POST", "/v1/targets", adm, "", "{\"name\":\"../evil\",\"address\":\"127.0.0.1:80\"}")
+    testing.expect(bad_name.status == 400, bad_name.body)
+    bad_proto := api(&st, d_targets_upsert, "POST", "/v1/targets", adm, "", "{\"name\":\"ok-name\",\"protocol\":\"gopher\",\"address\":\"127.0.0.1:80\"}")
+    testing.expect(bad_proto.status == 400, bad_proto.body)
+    testing.expect(!roles_csv_allows("admin", ","), "comma-only allowlist denies admin")
+    testing.expect(!roles_csv_allows("admin", " , , "), "whitespace/comma-only allowlist denies admin")
+
+    // 4. POST /v1/tokens accepts JSON array for roles, and revoking a token terminates its authorized grants.
+    arr_tok := api(&st, d_token_create, "POST", "/v1/tokens", adm, "", "{\"subject\":\"carol\",\"roles\":[\"dba\",\"sre\"],\"ttl_secs\":300}")
+    testing.expect(arr_tok.status == 200 && jstr(arr_tok.body, "roles") == "dba,sre", arr_tok.body)
+    carol_id := jstr(arr_tok.body, "id")
+    carol_raw := jstr(arr_tok.body, "token")
+    _ = upsert_target(&store, &TargetRecord{ name: "open-db", protocol: "tcp", address: "127.0.0.1:1", max_session_secs: 600, allowed_roles: "dba" }) catch {}
+    authz := api(&st, d_session_authorize, "POST", "/v1/sessions/authorize", tok_auth(carol_raw), "", "{\"target\":\"open-db\"}")
+    testing.expect(authz.status == 200, authz.body)
+    csid := jstr(authz.body, "session_id")
+    rev := api(&st, d_token_revoke, "POST", "/v1/tokens/:id/revoke", adm, carol_id, "{}")
+    testing.expect(rev.status == 200, rev.body)
+    csess := get_session_summary(&store, csid) catch .{}
+    testing.expect(csess.status == "terminated", "revoking token terminates its unused authorized sessions")
+
+    // 5. Terminating an already-closed session returns 409 without clobbering status/ended_at.
+    now := now_unix_secs()
+    _ = create_session(&store, &SessionRecord{ id: "sess_closed1", subject: "bob", target_name: "open-db", target_address: "127.0.0.1:1", protocol: "tcp", grant_hash: "h", status: "closed", expires_at: now + 60, created_at: now - 20, ended_at: now - 10 }) catch {}
+    _ = update_session_state(&store, "sess_closed1", "closed", 10, 20, "", now - 10) catch {}
+    term_closed := api(&st, d_session_terminate, "POST", "/v1/sessions/:id/terminate", adm, "sess_closed1", "{}")
+    testing.expect(term_closed.status == 409, term_closed.body)
+    sc := get_session_summary(&store, "sess_closed1") catch .{}
+    testing.expect(sc.status == "closed" && sc.ended_at == now - 10, "closed session preserved")
+
+    // 6. GET /v1/requests/:id?peek=1 does not consume the one-time JIT grant.
+    jr := api(&st, d_session_authorize, "POST", "/v1/sessions/authorize", bob, "", "{\"target\":\"db-1\",\"reason\":\"peek test\"}")
+    testing.expect(jr.status == 202, jr.body)
+    rid := jstr(jr.body, "request_id")
+    _ = api(&st, d_request_approve, "POST", "/v1/requests/:id/approve", adm, rid, "{}")
+    peek_req_raw := strings.format("GET /v1/requests/{}?peek=1 HTTP/1.1\r\nHost: localhost\r\n{}\r\n", rid, bob)
+    peek_req := http.Request{ raw: peek_req_raw, method: "GET", target: strings.format("/v1/requests/{}?peek=1", rid), path: strings.format("/v1/requests/{}", rid), query: "peek=1", header_length: peek_req_raw.len }
+    peek_req.params[0] = .{ name: "id", value: rid }
+    peek_req.param_count = 1
+    pbuf_mem := #alloc([]u8, 4096)
+    pbuf := fmt.buffer(pbuf_mem)
+    pres := http.Response{ output: io.buffer_writer(&pbuf) }
+    d_request_get(&pres, &peek_req, &st) catch { testing.expect(false, "peek failed") }
+    pbody := fmt.text(&pbuf)
+    testing.expect(pres.status == 200 && strings.contains(pbody, "\"grant_available\":true") && !strings.contains(pbody, "grant_token"), pbody)
+    // Subsequent normal pickup still receives the grant_token.
+    real_pick := api(&st, d_request_get, "GET", "/v1/requests/:id", bob, rid, "")
+    testing.expect(real_pick.status == 200 && jstr(real_pick.body, "grant_token").len > 0, real_pick.body)
+
+    // 7. Short-lived Dial cert TTL caps POST /v1/ui/session (never escalated to 12 hours),
+    //    and empty subject / future nbf certs are rejected.
+    short_payload := strings.format("{{\"type\":\"dial-access-cert-v1\",\"subject\":\"alice\",\"principal\":\"alice\",\"targets\":[\"db-1\"],\"iat\":{},\"exp\":{}}}", now, now + 60)
+    ssig: [64]u8
+    ed25519.sign(ssig[..], short_payload, seed[..]) catch {}
+    scert := strings.format("{{\"payload_b64\":{},\"signature\":{},\"algorithm\":\"ed25519\"}}", json.write_string(base64_encode_text(short_payload)), json.write_string(base64_encode_str(ssig[..])))
+    ui_r := api(&st, d_ui_session_create, "POST", "/v1/ui/session", strings.format("X-Door-Cert: {}\r\n", base64_encode_text(scert)), "", "{\"target\":\"db-1\"}")
+    testing.expect(ui_r.status == 200, ui_r.body)
+    p_ui := json.parse_borrowed(ui_r.body) catch &json.Nil
+    ui_exp := json.get<i64>(p_ui, "expires_at") catch 0
+    testing.expect(ui_exp > 0 && ui_exp <= now + 62, ui_r.body)
+
+    empty_sub_payload := strings.format("{{\"type\":\"dial-access-cert-v1\",\"subject\":\"\",\"targets\":[\"*\"],\"exp\":{}}}", now + 60)
+    esig: [64]u8
+    ed25519.sign(esig[..], empty_sub_payload, seed[..]) catch {}
+    ecert := strings.format("{{\"payload_b64\":{},\"signature\":{}}}", json.write_string(base64_encode_text(empty_sub_payload)), json.write_string(base64_encode_str(esig[..])))
+    testing.expect(!verify_dial_access_cert(ecert, ca_b64, now).ok, "empty cert subject rejected")
+
+    nbf_payload := strings.format("{{\"type\":\"dial-access-cert-v1\",\"subject\":\"alice\",\"targets\":[\"*\"],\"nbf\":{},\"exp\":{}}}", now + 300, now + 600)
+    nsig: [64]u8
+    ed25519.sign(nsig[..], nbf_payload, seed[..]) catch {}
+    ncert := strings.format("{{\"payload_b64\":{},\"signature\":{}}}", json.write_string(base64_encode_text(nbf_payload)), json.write_string(base64_encode_str(nsig[..])))
+    testing.expect(!verify_dial_access_cert(ncert, ca_b64, now).ok, "future nbf cert rejected")
+
+    // 8. IPv6 parse_host_port handling.
+    hp6 := parse_host_port("[::1]:9202")
+    testing.expect(hp6.host == "::1" && hp6.port == 9202, "bracketed IPv6 host:port parsed")
+    hp_bad := parse_host_port("::1:9202")
+    testing.expect(hp_bad.port == 0, "unbracketed IPv6 rejected")
+
+    // 9. POST /v1/ui/session rejects malformed JSON / non-string target (never silently downgrades
+    //    to unscoped Path=/app), and POST /v1/ui/logout clears target-scoped cookie paths too.
+    bad_ui_json := api(&st, d_ui_session_create, "POST", "/v1/ui/session", adm, "", "{\"target\":")
+    testing.expect(bad_ui_json.status == 400, bad_ui_json.body)
+    bad_ui_type := api(&st, d_ui_session_create, "POST", "/v1/ui/session", adm, "", "{\"target\":123}")
+    testing.expect(bad_ui_type.status == 400, bad_ui_type.body)
+    ok_ui_a := api(&st, d_ui_session_create, "POST", "/v1/ui/session", adm, "", "{\"target\":\"app-a\"}")
+    ok_ui_b := api(&st, d_ui_session_create, "POST", "/v1/ui/session", adm, "", "{\"target\":\"app-b\"}")
+    testing.expect(ok_ui_a.status == 200 && ok_ui_b.status == 200, "created two target-scoped ui sessions")
+
+    lo_raw := strings.format("POST /v1/ui/logout HTTP/1.1\r\nHost: localhost\r\n{}\r\n", adm)
+    lo_req := http.Request{ raw: lo_raw, method: "POST", target: "/v1/ui/logout", path: "/v1/ui/logout", header_length: lo_raw.len }
+    lo_buf_mem := #alloc([]u8, 4096)
+    lo_buf := fmt.buffer(lo_buf_mem)
+    lo_res := http.Response{ output: io.buffer_writer(&lo_buf) }
+    d_ui_session_logout(&lo_res, &lo_req, &st) catch { testing.expect(false, "logout failed") }
+    lo_out := fmt.text(&lo_buf)
+    testing.expect(
+      lo_res.status == 200 &&
+        strings.contains(lo_out, "Path=/app;") &&
+        strings.contains(lo_out, "Path=/app/app-a;") &&
+        strings.contains(lo_out, "Path=/app/app-b;"),
+      lo_out,
+    )
+
+    // 10. PendingAcking slot protection: hub_drop_connector cancels PendingAcking without
+    //     allowing another pending_alloc to steal the slot while `claiming` is true.
+    hub := #alloc(ConnectorHub)
+    hub.lock = sync.mutex()
+    hub.cond = sync.condition()
+    for i in 0..hub.pending.len { hub.pending[i].cond = sync.condition() }
+    pidx := pending_alloc(hub, "sess_a", "0123456789abcdef0123456789abcdef", "edge-a")
+    testing.expect(pidx == 0, "allocated pending slot 0")
+    hub.pending[0].state = PendingAcking
+    hub.pending[0].claiming = true
+    _ = hub_drop_connector(hub, "edge-a")
+    testing.expect(hub.pending[0].state == PendingRefused && hub.pending[0].in_use, "drop marks PendingAcking refused without freeing claimed slot")
+    pidx2 := pending_alloc(hub, "sess_b", "fedcba9876543210fedcba9876543210", "edge-b")
+    testing.expect(pidx2 == 1, "new open gets slot 1 instead of stealing claimed slot 0")
+  }
+}
+
+fn test_audit_verify_wal_snapshot_and_offload() {
+  region {
+    tag := random_hex(6)
+    db_path := strings.format("/tmp/door-wal-snap-{}.db", tag)
+    anchor_path := strings.format("/tmp/door-wal-snap-{}.anchor", tag)
+    defer {
+      _ = fs.remove(db_path) catch {}
+      _ = fs.remove(strings.format("{}-wal", db_path)) catch {}
+      _ = fs.remove(strings.format("{}-shm", db_path)) catch {}
+      _ = fs.remove(anchor_path) catch {}
+    }
+
+    store := open_door_store(db_path) catch {
+      testing.expect(false, "open file-backed WAL store")
+      return
+    }
+    defer close_door_store(&store)
+    upsert_door_token(&store, "dtok_admin", "root", "admin", "adm-snap-tok", 3600) catch {
+      testing.expect(false, "upsert admin token")
+      return
+    }
+    for i in 0..25 {
+      _ = record_door_audit(&store, "root", "test_event", "t1", "ok", strings.format("row={}", i)) catch {}
+    }
+
+    // 1. Without an anchor file, verify_door_audit_chain_snapshot runs completely outside `lock`
+    //    on a dedicated read-only WAL connection: holding `lock` here proves zero contention.
+    lock := sq.gate()
+    sq.checkout(&lock)
+    snap := verify_door_audit_chain_snapshot(&store, &lock)
+    sq.checkin(&lock)
+    testing.expect(snap.ok && snap.checked == 25 && snap.checkpoint == "meta", snap.error)
+
+    // 2. With an external anchor file configured, snapshot verification matches meta+file.
+    set_audit_anchor_path(&store, anchor_path) catch {
+      testing.expect(false, "set_audit_anchor_path")
+      return
+    }
+    _ = record_door_audit(&store, "root", "test_event", "t1", "ok", "after-anchor") catch {}
+    snap_anc := verify_door_audit_chain_snapshot(&store, &lock)
+    testing.expect(snap_anc.ok && snap_anc.checked == 26 && snap_anc.checkpoint == "meta+file", snap_anc.error)
+
+    // 3. Exercise GET /v1/audit/verify over a live evented HTTP server + thread pool offload.
+    st := DoorServerState{ store: &store, lock: sq.gate() }
+    spawner := posix.spawner()
+    pool := tasks.start_spawned(2, 16, 256 * 1024, &spawner) catch {
+      testing.expect(false, "start pool")
+      return
+    }
+    defer tasks.stop(pool) catch {}
+    router := http.router(door_routes[..], &st)
+    ecfg := door_server_evented_config(nil, &spawner, pool)
+    ecfg.connections_per_worker = 8
+    ecfg.overflow_send_count = 0
+    ecfg.overflow_send_size = 0
+    ecfg.upload_count = 0
+    ecfg.upload_size = 0
+
+    laddr := socket.ipv4(127, 0, 0, 1, 0)
+    listener := net.listen_tcp_ipv4(&laddr, 16) catch {
+      testing.expect(false, "listen evented")
+      return
+    }
+    defer net.listener_close(&listener)
+    port := listening_port(listener.descriptor, 0)
+
+    workers: [1]evented.Worker
+    evented.start(workers[..], &listener, ecfg, door_dispatch, &router) catch {
+      testing.expect(false, "evented.start")
+      return
+    }
+    defer {
+      evented.stop(workers[..])
+      evented.join(workers[..]) catch {}
+    }
+
+    caddr := socket.ipv4(127, 0, 0, 1, port)
+    conn := net.connect_tcp_ipv4(&caddr) catch {
+      testing.expect(false, "connect evented")
+      return
+    }
+    defer net.connection_close(&conn)
+    resp := http.client_do_with(
+      net.connection_reader(&conn),
+      net.connection_writer(&conn),
+      .{
+        method: "GET",
+        target: "/v1/audit/verify",
+        host: loopback_addr(port),
+        headers: [.{ name: "Authorization", value: "Bearer adm-snap-tok" }],
+        keep_alive: false,
+      },
+    ) catch {
+      testing.expect(false, "HTTP GET /v1/audit/verify failed")
+      return
+    }
+    body := http.response_body_str(&resp)
+    testing.expect(resp.status == 200 && jbool(body, "ok") && jstr(body, "checkpoint") == "meta+file", body)
+
+    // 4. Tampering with a row is detected by the read-only WAL snapshot too.
+    exec_test_sql(&store, "UPDATE audit_log SET detail = 'tampered' WHERE id = 10")
+    bad := verify_door_audit_chain_snapshot(&store, &lock)
+    testing.expect(!bad.ok && bad.broken_id == 10, bad.error)
+  }
+}
+
+fn test_tunnel_reaper_idle_and_evented_sizing() {
+  region {
+    // 1. Idle tunnel server reaper performs zero 5 Hz sweeps while no tunnels are active,
+    //    and stops promptly via condition broadcast.
+    store := open_mem_store()
+    defer close_door_store(&store)
+    slock := sq.gate()
+    ts := start_tunnel_server(&store, &slock, "127.0.0.1", 0) catch {
+      testing.expect(false, "start_tunnel_server failed")
+      return
+    }
+    time.sleep(350 * time.Millisecond)
+    sweeps := atomic.load_u32(&ts.reaper_sweeps, atomic.SeqCst)
+    testing.expect(sweeps == 0, strings.format("idle reaper should perform 0 sweeps, got {}", sweeps))
+    t0 := time.monotonic_ns()
+    stop_tunnel_server(ts)
+    stop_ms := (time.monotonic_ns() - t0) / time.Millisecond
+    testing.expect(stop_ms < 150, strings.format("idle tunnel server stop should wake immediately (took {}ms)", stop_ms))
+
+    // 2. Evented server defaults stay compact (< 48 MiB across 4 workers vs ~410 MiB previously)
+    //    and honor explicit DoorServerConfig overrides.
+    def_cfg := door_server_evented_config(nil, nil, nil)
+    total_bytes := evented.storage_size(def_cfg, DoorEventedWorkerCount)
+    testing.expect(total_bytes < 48 * 1024 * 1024, strings.format("default evented buffers too large: {} bytes", total_bytes))
+    testing.expect(DoorDefaultPoolWorkers <= 8, "default pool thread count trimmed")
+
+    custom := DoorServerConfig{
+      connections_per_worker: 32,
+      overflow_send_size: 256 * 1024,
+      overflow_send_count: 2,
+      upload_size: 512 * 1024,
+      upload_count: 1,
+    }
+    ov_cfg := door_server_evented_config(&custom, nil, nil)
+    testing.expect(
+      ov_cfg.connections_per_worker == 32 &&
+        ov_cfg.overflow_send_size == 256 * 1024 &&
+        ov_cfg.overflow_send_count == 2 &&
+        ov_cfg.upload_size == 512 * 1024 &&
+        ov_cfg.upload_count == 1,
+      "DoorServerConfig sizing overrides applied",
+    )
   }
 }

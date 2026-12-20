@@ -206,6 +206,9 @@ pub fn parse_door_config_source(src: str) DoorLoadResult in region {
       if dcf.kind(it) != .Table || it.key.len == 0 {
         return .{ ok: false, error: strings.format("target '{}' must be a table", it.key) }
       }
+      if !valid_target_name(it.key) {
+        return .{ ok: false, error: strings.format("target '{}': {}", it.key, TargetNameRule) }
+      }
       r := FieldReader{ scope: strings.format("target '{}'", it.key) }
       addr := fr_str(&r, it, "address", "")
       if r.error.len == 0 && addr.len == 0 {
@@ -224,6 +227,9 @@ pub fn parse_door_config_source(src: str) DoorLoadResult in region {
         }
       }
       protocol := fr_str(&r, it, "protocol", "tcp")
+      if r.error.len == 0 && !valid_target_protocol(protocol) {
+        return .{ ok: false, error: strings.format("target '{}': {}", it.key, TargetProtocolRule) }
+      }
       description := fr_str(&r, it, "description", "")
       max_session_secs := fr_int_range(&r, it, "max_session_secs", 3600, 1, MaxSessionSecs)
       require_approval := fr_bool(&r, it, "require_approval", false)
@@ -277,6 +283,8 @@ pub fn parse_door_config_source(src: str) DoorLoadResult in region {
 }
 
 pub const ConnectorNameRule: str = "connector names are 1-64 characters of letters, digits, '.', '_' and '-'"
+pub const TargetNameRule: str = "target names are 1-64 characters of letters, digits, '.', '_' and '-' (not '.' or '..')"
+pub const TargetProtocolRule: str = "protocol must be one of: ssh, postgres, redis, http, tcp, udp, tcp+udp"
 
 pub fn valid_connector_name(name: str) bool {
   if name.len == 0 || name.len > 64 { return false }
@@ -285,6 +293,15 @@ pub fn valid_connector_name(name: str) bool {
     if !ok { return false }
   }
   return true
+}
+
+pub fn valid_target_name(name: str) bool {
+  if name == "." || name == ".." { return false }
+  return valid_connector_name(name)
+}
+
+pub fn valid_target_protocol(proto: str) bool {
+  return proto == "ssh" || proto == "postgres" || proto == "redis" || proto == "http" || proto == "tcp" || proto == "udp" || proto == "tcp+udp"
 }
 
 // Why `roles` cannot be given to a connector ("" when they can): a connector's roles only
@@ -487,9 +504,21 @@ pub fn sync_config_connectors(store: *const DoorStore, specs: []const ConnectorS
 }
 
 // True when any of the user's roles is admin/"*", or appears in the target's allow-list.
-// An empty allow-list denies everyone (including admin): a target must name who may use it.
+// An empty allow-list (including comma/whitespace-only) denies everyone (including admin):
+// a target must name who may use it.
 pub fn roles_csv_allows(user_roles_csv: str, target_allowed_csv: str) bool {
-  if trim_ascii(target_allowed_csv).len == 0 { return false }
+  has_allowed := false
+  chk_pos: usize = 0
+  for chk_pos < target_allowed_csv.len {
+    cc := chk_pos
+    for cc < target_allowed_csv.len && target_allowed_csv[cc] != ',' { cc += 1 }
+    if trim_ascii(target_allowed_csv[chk_pos..cc]).len > 0 {
+      has_allowed = true
+      break
+    }
+    chk_pos = cc + 1
+  }
+  if !has_allowed { return false }
   upos: usize = 0
   for upos < user_roles_csv.len {
     uc := upos
@@ -504,6 +533,7 @@ pub fn roles_csv_allows(user_roles_csv: str, target_allowed_csv: str) bool {
       for tc < target_allowed_csv.len && target_allowed_csv[tc] != ',' { tc += 1 }
       tr := trim_ascii(target_allowed_csv[tpos..tc])
       tpos = tc + 1
+      if tr.len == 0 { continue }
       if tr == "*" || ur == tr { return true }
     }
   }

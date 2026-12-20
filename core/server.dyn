@@ -10,10 +10,25 @@ use "std/net"
 use "std/net/http"
 use "std/net/http/evented"
 use "std/process/signal"
+use threading "std/thread"
 use tasks "std/thread/pool"
 use "std/thread/posix"
 use sq "vendor/sqlite"
 use kit "../deps/kit"
+
+// Sane default sizing for the evented HTTP server and blocking-job thread pool.
+// Keeps upfront evented buffer memory around ~30 MiB (vs ~410 MiB) while still
+// handling concurrent browser app proxying, uploads up to 1 MiB, and offloaded audit scans.
+pub const DoorDefaultPoolWorkers: usize = 8
+pub const DoorDefaultPoolQueue: usize = 256
+pub const DoorDefaultConnsPerWorker: usize = 64
+pub const DoorDefaultSendSize: usize = 24 * 1024
+pub const DoorDefaultOverflowSendSize: usize = 512 * 1024
+pub const DoorDefaultOverflowSendCount: usize = 4
+pub const DoorDefaultUploadSize: usize = 1024 * 1024
+pub const DoorDefaultUploadCount: usize = 2
+pub const DoorDefaultRequestArenaSize: usize = 256 * 1024
+pub const DoorEventedWorkerCount: usize = 4
 
 pub struct DoorServerConfig {
   bind_addr: str,
@@ -29,6 +44,30 @@ pub struct DoorServerConfig {
   // Connector port (0 disables connectors).
   connector_port: u16,
   connector_heartbeat_secs: i64,
+  // Optional server sizing overrides (0 = default above).
+  pool_workers: usize,
+  connections_per_worker: usize,
+  overflow_send_size: usize,
+  overflow_send_count: usize,
+  upload_size: usize,
+  upload_count: usize,
+}
+
+pub fn door_server_evented_config(cfg: *const DoorServerConfig, spawner: *const threading.Spawner, pool: *tasks.Pool) evented.Config {
+  ecfg := evented.default_config()
+  ecfg.spawner = spawner
+  ecfg.pool = pool
+  ecfg.job_size = 1024
+  ecfg.connections_per_worker = if cfg != nil && cfg.connections_per_worker > 0 { cfg.connections_per_worker } else { DoorDefaultConnsPerWorker }
+  ecfg.send_size = DoorDefaultSendSize
+  ecfg.overflow_send_size = if cfg != nil && cfg.overflow_send_size > 0 { cfg.overflow_send_size } else { DoorDefaultOverflowSendSize }
+  ecfg.overflow_send_count = if cfg != nil && cfg.overflow_send_count > 0 { cfg.overflow_send_count } else { DoorDefaultOverflowSendCount }
+  ecfg.upload_size = if cfg != nil && cfg.upload_size > 0 { cfg.upload_size } else { DoorDefaultUploadSize }
+  ecfg.upload_count = if cfg != nil && cfg.upload_count > 0 { cfg.upload_count } else { DoorDefaultUploadCount }
+  ecfg.inbox_messages = 64
+  ecfg.inbox_bytes = 8 * 1024
+  ecfg.request_arena_size = DoorDefaultRequestArenaSize
+  return ecfg
 }
 
 // Identity prefix for callers authenticated by a dial certificate. Every ownership check and
@@ -45,9 +84,12 @@ struct DoorAuthSubject {
   via_cert: bool,
   token_id: str,
   token_expires_at: i64,
+  cert_expires_at: i64,
+  // When authenticated via a target-scoped `door_app_session` cookie, the only target it may reach.
+  ui_target: str,
 }
 
-struct DoorServerState {
+nocopy struct DoorServerState {
   store: *DoorStore,
   tunnel: *TunnelServer,
   hub: *ConnectorHub,
@@ -58,6 +100,7 @@ struct DoorServerState {
   dial_ca_pubkey: str,
   roles: []RoleSpec,
   lock: sq.Gate,
+  proxy_pool: AppProxyPool,
 }
 
 door_routes: [31]http.Route<DoorServerState> = [
@@ -95,7 +138,14 @@ door_routes: [31]http.Route<DoorServerState> = [
 ]
 
 fn send_json(res: *http.Response, status: u16, body: str) !io.IoErr {
-  try http.json(res, status, body)
+  try http.respond_str(res, body, .{
+    status: status,
+    content_type: "application/json",
+    headers: [
+      .{ name: "Cache-Control", value: "no-store" },
+      .{ name: "X-Content-Type-Options", value: "nosniff" },
+    ],
+  })
 }
 
 fn json_err(msg: str) str in region {
@@ -122,6 +172,7 @@ fn door_authenticate(req: *const http.Request, st: *DoorServerState) DoorAuthSub
           roles: roles_for_subject(st.roles, vc.subject),
           cert_targets: vc.targets,
           via_cert: true,
+          cert_expires_at: vc.expires_at,
         }
       }
     }
@@ -278,32 +329,72 @@ fn d_web_ui(res: *http.Response, req: *const http.Request, st: *DoorServerState)
     try http.respond_str(res, "Door Web UI disabled (pass --ui)\n", .{ status: 404, content_type: "text/plain" })
     return
   }
+  csp := door_web_ui_csp()
   if http.accepts_encoding(req, "gzip") {
+    if st.tls_on {
+      try http.respond(res, DoorWebUiHtmlGz, .{
+        status: 200,
+        content_type: "text/html; charset=utf-8",
+        headers: [
+          .{ name: "Content-Encoding", value: "gzip" },
+          .{ name: "Vary", value: "Accept-Encoding" },
+          .{ name: "Cache-Control", value: "no-store" },
+          .{ name: "X-Content-Type-Options", value: "nosniff" },
+          .{ name: "X-Frame-Options", value: "DENY" },
+          .{ name: "Referrer-Policy", value: "no-referrer" },
+          .{ name: "Cross-Origin-Opener-Policy", value: "same-origin" },
+          .{ name: "Strict-Transport-Security", value: "max-age=31536000; includeSubDomains" },
+          .{ name: "Content-Security-Policy", value: csp },
+        ],
+      })
+      return
+    }
     try http.respond(res, DoorWebUiHtmlGz, .{
       status: 200,
       content_type: "text/html; charset=utf-8",
       headers: [
         .{ name: "Content-Encoding", value: "gzip" },
         .{ name: "Vary", value: "Accept-Encoding" },
+        .{ name: "Cache-Control", value: "no-store" },
         .{ name: "X-Content-Type-Options", value: "nosniff" },
         .{ name: "X-Frame-Options", value: "DENY" },
         .{ name: "Referrer-Policy", value: "no-referrer" },
-        .{ name: "Content-Security-Policy", value: "default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; connect-src 'self'; frame-ancestors 'none'" },
+        .{ name: "Cross-Origin-Opener-Policy", value: "same-origin" },
+        .{ name: "Content-Security-Policy", value: csp },
       ],
     })
     return
   }
   region {
     html := door_web_ui_html()
+    if st.tls_on {
+      try http.respond_str(res, html, .{
+        status: 200,
+        content_type: "text/html; charset=utf-8",
+        headers: [
+          .{ name: "Vary", value: "Accept-Encoding" },
+          .{ name: "Cache-Control", value: "no-store" },
+          .{ name: "X-Content-Type-Options", value: "nosniff" },
+          .{ name: "X-Frame-Options", value: "DENY" },
+          .{ name: "Referrer-Policy", value: "no-referrer" },
+          .{ name: "Cross-Origin-Opener-Policy", value: "same-origin" },
+          .{ name: "Strict-Transport-Security", value: "max-age=31536000; includeSubDomains" },
+          .{ name: "Content-Security-Policy", value: csp },
+        ],
+      })
+      return
+    }
     try http.respond_str(res, html, .{
       status: 200,
       content_type: "text/html; charset=utf-8",
       headers: [
         .{ name: "Vary", value: "Accept-Encoding" },
+        .{ name: "Cache-Control", value: "no-store" },
         .{ name: "X-Content-Type-Options", value: "nosniff" },
         .{ name: "X-Frame-Options", value: "DENY" },
         .{ name: "Referrer-Policy", value: "no-referrer" },
-        .{ name: "Content-Security-Policy", value: "default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; connect-src 'self'; frame-ancestors 'none'" },
+        .{ name: "Cross-Origin-Opener-Policy", value: "same-origin" },
+        .{ name: "Content-Security-Policy", value: csp },
       ],
     })
   }
@@ -481,9 +572,12 @@ pub fn serve_door(store: *DoorStore, cfg: *const DoorServerConfig) !io.IoErr {
     // Connector client sessions are served by the tunnel server; detach it before it stops.
     hub_set_tunnel(st.hub, ts)
     defer hub_set_tunnel(st.hub, nil)
+    // Close pooled upstream HTTP connections & connector tunnels before stopping the connector hub.
+    defer app_proxy_pool_close(&st.proxy_pool, st.hub)
 
     spawner := posix.spawner()
-    pool := tasks.start_spawned(16, 256, 256 * 1024, &spawner) catch {
+    pool_workers := if cfg.pool_workers > 0 { cfg.pool_workers } else { DoorDefaultPoolWorkers }
+    pool := tasks.start_spawned(pool_workers, DoorDefaultPoolQueue, 256 * 1024, &spawner) catch {
       console.eprintln("error: cannot start the app-proxy thread pool")
       fail .Unsupported
     }
@@ -492,19 +586,7 @@ pub fn serve_door(store: *DoorStore, cfg: *const DoorServerConfig) !io.IoErr {
     router := http.router(door_routes[..], &st)
     router.fallback = d_fallback
 
-    ecfg := evented.default_config()
-    ecfg.spawner = &spawner
-    ecfg.pool = pool
-    ecfg.job_size = 1024
-    ecfg.connections_per_worker = 128
-    ecfg.send_size = 16 * 1024
-    ecfg.overflow_send_size = 512 * 1024
-    ecfg.overflow_send_count = 4
-    ecfg.upload_size = 512 * 1024
-    ecfg.upload_count = 2
-    ecfg.inbox_messages = 128
-    ecfg.inbox_bytes = 16 * 1024
-    ecfg.request_arena_size = 512 * 1024
+    ecfg := door_server_evented_config(cfg, &spawner, pool)
 
     api_tls := ApiTls{}
     scheme: str = "http"

@@ -93,9 +93,10 @@ pub fn generate_key32() [32]u8!io.IoErr {
   return k
 }
 
-pub fn mint_door_token(key: *const [32]u8, token_id: str, subject: str) str in region {
+pub fn mint_door_token(key: *const [32]u8, token_id: str, subject: str) str!io.IoErr in region {
   nonce_buf: [24]u8
   nonce := random_hex_buf(nonce_buf[..], 12)
+  if nonce.len == 0 { fail .Unsupported }
   mac: [32]u8
   mac_hex_buf: [32]u8
   if 5 + token_id.len + 1 + subject.len + 1 + nonce.len + 1 + 32 <= 256 {
@@ -188,7 +189,10 @@ pub fn verify_dial_access_cert(cert_json: []const u8, ca_pub_b64: str, now_secs:
   if ctype != "dial-access-cert-v1" { return .{ ok: false, error: "unexpected certificate type" } }
   exp := json.get<i64>(pp, "exp") catch 0
   if exp <= 0 || now_secs > exp { return .{ ok: false, error: "access certificate expired" } }
-  subj := json.get<str>(pp, "subject") catch ""
+  nbf := json.get<i64>(pp, "nbf") catch 0
+  if nbf > 0 && now_secs < nbf { return .{ ok: false, error: "access certificate not yet valid" } }
+  subj := trim_ascii(json.get<str>(pp, "subject") catch "")
+  if subj.len == 0 { return .{ ok: false, error: "access certificate missing subject" } }
   princ := json.get<str>(pp, "principal") catch subj
   tarr := json.object_get(pp, "targets")
   tcount: usize = 0
@@ -292,8 +296,8 @@ pub fn native_http_do_tls(
     }
 
     in out {
-      resp := try http.client_fetch(&pool, url, method, headers, body, 5)
-      return .{ status: resp.status, raw: resp.raw, body: resp.body, ok: resp.status >= 200 && resp.status < 300 }
+      resp := try kit.http_do_with_pool(&pool, method, url, headers, body)
+      return .{ status: resp.status, raw: resp.raw, body: resp.body, ok: resp.ok }
     }
   }
 }

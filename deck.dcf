@@ -53,7 +53,7 @@ recipes {
     sh = "{{dyn}} fmt ."
   }
 
-  web-ui {
+  "web-ui" {
     doc = "Re-compress core/web_ui.html into core/web_ui.html.gz"
     sh = "gzip -9 -n -c core/web_ui.html > core/web_ui.html.gz"
   }

@@ -5,6 +5,7 @@ use "core/io"
 use json "heap/encoding/json"
 use "heap/strings"
 use "std/net/http"
+use "std/net/http/evented"
 use sq "vendor/sqlite"
 
 fn d_targets_list(res: *http.Response, req: *const http.Request, st: *DoorServerState) !io.IoErr {
@@ -17,23 +18,27 @@ fn d_targets_list(res: *http.Response, req: *const http.Request, st: *DoorServer
     sq.checkout(&st.lock)
     tgts := list_targets(st.store) catch []
     sq.checkin(&st.lock)
+    is_admin := subject_is_admin(&sub)
     w := json.region_writer(tgts.len * 256 + 32)
     json.object_begin(&w)
     json.key(&w, "targets")
     json.array_begin(&w)
     for i in 0..tgts.len {
       t := &tgts[i]
+      if !is_admin && !access_allowed(sub.roles, sub.via_cert, sub.cert_targets, t) {
+        continue
+      }
       json.object_begin(&w)
       json.field(&w, "name", t.name)
       json.field(&w, "protocol", t.protocol)
-      json.field(&w, "address", t.address)
+      json.field(&w, "address", if is_admin { t.address } else { "" })
       json.field(&w, "description", t.description)
       json.field(&w, "max_session_secs", t.max_session_secs)
       json.field(&w, "require_approval", t.require_approval)
       json.field(&w, "record_session", t.record_session)
-      json.field(&w, "allowed_roles", t.allowed_roles)
+      json.field(&w, "allowed_roles", if is_admin { t.allowed_roles } else { "" })
       json.field(&w, "source", t.source)
-      json.field(&w, "via", t.via)
+      json.field(&w, "via", if is_admin { t.via } else { "" })
       json.object_end(&w)
     }
     json.array_end(&w)
@@ -69,6 +74,14 @@ fn d_targets_upsert(res: *http.Response, req: *const http.Request, st: *DoorServ
     }
     if rec.name.len == 0 || rec.address.len == 0 {
       try send_json(res, 400, json_err("missing target name or address"))
+      return
+    }
+    if !valid_target_name(rec.name) {
+      try send_json(res, 400, json_err(TargetNameRule))
+      return
+    }
+    if !valid_target_protocol(rec.protocol) {
+      try send_json(res, 400, json_err(TargetProtocolRule))
       return
     }
     if rec.via.len > 0 && !valid_dial_address(rec.address) {
@@ -107,8 +120,9 @@ fn d_targets_upsert(res: *http.Response, req: *const http.Request, st: *DoorServ
       try send_json(res, 500, json_err("failed to store target"))
       return
     }
-    // A connector client session the target no longer allows is cut.
+    // Cut any connector client or user session the updated target no longer allows.
     _ = tunnel_recheck_connector_sessions(st.tunnel)
+    _ = tunnel_recheck_target_sessions(st.tunnel, rec.name)
     try send_json(res, 200, "{\"ok\":true}")
   }
 }
@@ -141,6 +155,7 @@ fn d_targets_delete(res: *http.Response, req: *const http.Request, st: *DoorServ
       return
     }
     _ = tunnel_recheck_connector_sessions(st.tunnel)
+    _ = tunnel_recheck_target_sessions(st.tunnel, name)
     try send_json(res, 200, "{\"ok\":true}")
   }
 }
@@ -186,7 +201,7 @@ fn d_token_create(res: *http.Response, req: *const http.Request, st: *DoorServer
     if parsed == nil { return }
     c := BodyCheck{}
     subject := bc_str(&c, parsed, "subject", "user")
-    roles := bc_str(&c, parsed, "roles", "viewer")
+    roles := bc_roles(&c, parsed, "roles", "viewer")
     ttl := bc_i64(&c, parsed, "ttl_secs", 86400)
     no_expiry := bc_bool(&c, parsed, "no_expiry", false)
     if c.error.len > 0 {
@@ -215,8 +230,16 @@ fn d_token_create(res: *http.Response, req: *const http.Request, st: *DoorServer
       try send_json(res, 400, json_err(strings.format("ttl_secs must be between 1 and {} (send \"no_expiry\":true for a token that never expires)", MaxTokenTtlSecs)))
       return
     }
-    tid := strings.format("dtok_{}", random_hex(6))
-    raw := mint_door_token(&st.store.signing_key, tid, subject)
+    tid_rnd := random_hex(6)
+    if tid_rnd.len == 0 {
+      try send_json(res, 500, json_err("no secure random source available"))
+      return
+    }
+    tid := strings.format("dtok_{}", tid_rnd)
+    raw := mint_door_token(&st.store.signing_key, tid, subject) catch {
+      try send_json(res, 500, json_err("no secure random source available"))
+      return
+    }
     audit_detail := strings.format("id={} roles={} ttl={}", tid, roles, ttl)
     sq.checkout(&st.lock)
     ok := true
@@ -253,6 +276,7 @@ fn d_token_revoke(res: *http.Response, req: *const http.Request, st: *DoorServer
     sq.checkout(&st.lock)
     found := revoke_door_token(st.store, tid) catch false
     if found {
+      _ = terminate_sessions_for_token(st.store, tid, now_unix_secs()) catch 0
       _ = record_door_audit(st.store, sub.subject, "token_revoke", tid, "ok", "revoked") catch {}
     }
     sq.checkin(&st.lock)
@@ -260,10 +284,12 @@ fn d_token_revoke(res: *http.Response, req: *const http.Request, st: *DoorServer
       try send_json(res, 404, json_err("token not found"))
       return
     }
-    w := json.region_writer(64)
+    cut := tunnel_kill_token(st.tunnel, tid)
+    w := json.region_writer(96)
     json.object_begin(&w)
     json.field(&w, "revoked", true)
     json.field(&w, "id", tid)
+    json.field(&w, "tunnels_cut", cut)
     json.object_end(&w)
     try send_json(res, 200, json.finish(&w) catch "{}")
   }
@@ -303,6 +329,64 @@ fn d_audit_list(res: *http.Response, req: *const http.Request, st: *DoorServerSt
   }
 }
 
+nocopy struct AuditVerifyJob {
+  st: *DoorServerState,
+  ok: bool,
+  checked: usize,
+  broken_id: i64,
+  last_id: i64,
+  head_hash: [128]u8,
+  head_hash_len: usize,
+  checkpoint: [16]u8,
+  checkpoint_len: usize,
+  error: [384]u8,
+  error_len: usize,
+}
+
+fn send_audit_verify_response(res: *http.Response, vr: *const AuditVerifyResult) !io.IoErr in region {
+  w := json.region_writer(256)
+  json.object_begin(&w)
+  json.field(&w, "ok", vr.ok)
+  json.field(&w, "checked", vr.checked)
+  json.field(&w, "count", vr.checked)
+  if !vr.ok { json.field(&w, "broken_id", vr.broken_id) }
+  json.field(&w, "last_id", vr.last_id)
+  json.field(&w, "head_hash", vr.head_hash)
+  json.field(&w, "checkpoint", vr.checkpoint)
+  if !vr.ok { json.field(&w, "error", vr.error) }
+  json.object_end(&w)
+  status: u16 = if vr.ok { 200 } else { 409 }
+  try send_json(res, status, json.finish(&w) catch "{}")
+}
+
+fn audit_verify_work(job: *AuditVerifyJob) {
+  region {
+    vr := verify_door_audit_chain_snapshot(job.st.store, &job.st.lock)
+    job.ok = vr.ok
+    job.checked = vr.checked
+    job.broken_id = vr.broken_id
+    job.last_id = vr.last_id
+    job.head_hash_len = copy_into(job.head_hash[..], vr.head_hash)
+    job.checkpoint_len = copy_into(job.checkpoint[..], vr.checkpoint)
+    job.error_len = copy_into(job.error[..], vr.error)
+  }
+}
+
+fn audit_verify_finish(res: *http.Response, _req: *const http.Request, job: *AuditVerifyJob) !io.IoErr {
+  region {
+    vr := AuditVerifyResult{
+      ok: job.ok,
+      checked: job.checked,
+      broken_id: job.broken_id,
+      last_id: job.last_id,
+      head_hash: fixed_str(job.head_hash[..], job.head_hash_len),
+      checkpoint: fixed_str(job.checkpoint[..], job.checkpoint_len),
+      error: fixed_str(job.error[..], job.error_len),
+    }
+    try send_audit_verify_response(res, &vr)
+  }
+}
+
 fn d_audit_verify(res: *http.Response, req: *const http.Request, st: *DoorServerState) !io.IoErr {
   region {
     sub := door_authenticate(req, st)
@@ -310,22 +394,22 @@ fn d_audit_verify(res: *http.Response, req: *const http.Request, st: *DoorServer
       try send_json(res, 401, json_err("unauthorized"))
       return
     }
-    sq.checkout(&st.lock)
-    vr := verify_door_audit_chain(st.store)
-    sq.checkin(&st.lock)
-    w := json.region_writer(256)
-    json.object_begin(&w)
-    json.field(&w, "ok", vr.ok)
-    json.field(&w, "checked", vr.checked)
-    json.field(&w, "count", vr.checked)
-    if !vr.ok { json.field(&w, "broken_id", vr.broken_id) }
-    json.field(&w, "last_id", vr.last_id)
-    json.field(&w, "head_hash", vr.head_hash)
-    json.field(&w, "checkpoint", vr.checkpoint)
-    if !vr.ok { json.field(&w, "error", vr.error) }
-    json.object_end(&w)
-    status: u16 = if vr.ok { 200 } else { 409 }
-    try send_json(res, status, json.finish(&w) catch "{}")
+    if !subject_is_admin(&sub) {
+      try send_json(res, 403, json_err("admin role required"))
+      return
+    }
+    // Offload the O(N) SHA-256 chain scan onto the worker pool using a dedicated read-only
+    // WAL snapshot so live HTTP workers and st.lock are never stalled.
+    job := evented.job<AuditVerifyJob>(res)
+    if job != nil {
+      job.st = st
+      evented.run<AuditVerifyJob>(res, job, audit_verify_work, audit_verify_finish) catch {
+        try send_json(res, 503, json_err("audit verify busy; try again"))
+      }
+      return
+    }
+    vr := verify_door_audit_chain_snapshot(st.store, &st.lock)
+    try send_audit_verify_response(res, &vr)
   }
 }
 

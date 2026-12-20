@@ -14,22 +14,51 @@
 use "core/fmt"
 use "core/io"
 use "core/slice"
+use json "heap/encoding/json"
 use "heap/strings"
 use "std/net"
 use "std/net/http"
 use "std/net/http/evented"
 use "std/net/socket"
+use "std/sync"
 use "std/time"
 use sq "vendor/sqlite"
 
 pub const AppSessionCookieName: str = "door_app_session"
 pub const AppSessionTtlSecs: i64 = 43200
 const AppProxyTimeoutNs: i64 = 30 * time.Second
+const AppProxyPoolSlots: usize = 32
+const AppProxyPoolMaxPerKey: usize = 8
+const AppProxyPoolMaxConnectors: usize = 16
+const AppProxyPoolIdleNs: i64 = 30 * time.Second
+
+struct AppProxyPoolEntry {
+  in_use: bool,
+  is_connector: bool,
+  via: [128]u8,
+  via_len: usize,
+  addr: [128]u8,
+  addr_len: usize,
+  connector: [64]u8,
+  connector_len: usize,
+  link_id: u64,
+  last_used_ns: i64,
+  conn: net.Connection,
+  pending: isize,
+}
+
+// Thread-safe pool of idle upstream HTTP/1.1 connections (direct TCP and connector tunnels).
+pub nocopy struct AppProxyPool {
+  lock: sync.Mutex,
+  entries: [AppProxyPoolSlots]AppProxyPoolEntry,
+}
 
 pub struct AppProxyPath {
   ok: bool,
   target: str,
   upstream_path: str,
+  // True when the request was bare `/app/<target>` without a trailing slash.
+  bare: bool,
 }
 
 // Parses `/app/<target>` or `/app/<target>/<rest>` into target name and upstream path.
@@ -44,7 +73,7 @@ pub fn parse_app_proxy_path(path: str) AppProxyPath {
   for c in target {
     if c <= 0x20 || c >= 0x7f || c == '\\' || c == '?' || c == '#' { return .{} }
   }
-  return .{ ok: true, target: target, upstream_path: up_path }
+  return .{ ok: true, target: target, upstream_path: up_path, bare: slash >= rest.len }
 }
 
 // Normalizes an HTTP target address (`host:port` or `http://host:port[/...]`) to `host:port`.
@@ -193,6 +222,101 @@ fn collect_connection_tokens_into(head: []const u8, out: []str) usize {
   return n
 }
 
+// Sanitizes an upstream `Set-Cookie` header so a proxied web app can never overwrite
+// `door_app_session`, set `__Host-` cookies, or toss cookies onto `/`, `/ui`, or sibling apps.
+// Returns `""` when the cookie must be dropped completely.
+pub fn sanitize_proxy_set_cookie(val: str, target_name: str) str in region {
+  s := trim_ascii(val)
+  if s.len == 0 { return "" }
+  semi := find_byte(s, ';')
+  first := trim_ascii(s[..semi])
+  eq := find_byte(first, '=')
+  if eq == 0 || eq >= first.len { return "" }
+  cname := trim_ascii(first[..eq])
+  if strings.equal_ascii_fold(cname, AppSessionCookieName) { return "" }
+  if cname.len >= 7 && strings.equal_ascii_fold(cname[..7], "__Host-") { return "" }
+
+  b := strings.make_builder(s.len + target_name.len + 24)
+  strings.push(&b, first)
+  rest := if semi < s.len { s[semi + 1..] } else { "" }
+  for rest.len > 0 {
+    nxt := find_byte(rest, ';')
+    attr := trim_ascii(rest[..nxt])
+    rest = if nxt < rest.len { rest[nxt + 1..] } else { rest[rest.len..] }
+    if attr.len == 0 { continue }
+    aeq := find_byte(attr, '=')
+    aname := trim_ascii(if aeq < attr.len { attr[..aeq] } else { attr })
+    // Strip upstream Domain and Path attributes; we enforce Path=/app/<target> below.
+    if strings.equal_ascii_fold(aname, "Domain") || strings.equal_ascii_fold(aname, "Path") {
+      continue
+    }
+    strings.push(&b, "; ")
+    strings.push(&b, attr)
+  }
+  strings.push(&b, "; Path=/app/")
+  strings.push(&b, target_name)
+  return strings.text(&b)
+}
+
+// True when `referer` points to another `/app/<other>` target on the gateway (blocks
+// cross-target same-origin `fetch('/app/app-b/...')` from `/app/app-a/`).
+pub fn referer_cross_target(referer: str, target_name: str) bool {
+  r := trim_ascii(referer)
+  if r.len == 0 { return false }
+  path := r
+  sep := strings.find(r, "://") catch r.len
+  if sep < r.len {
+    after := r[sep + 3..]
+    sl := find_byte(after, '/')
+    if sl >= after.len { return false }
+    path = after[sl..]
+  }
+  if !strings.starts_with(path, "/app/") { return false }
+  rest := path[5..]
+  if rest.len == 0 { return false }
+  sl := find_byte(rest, '/')
+  q := find_byte(rest, '?')
+  end := if sl < q { sl } else { q }
+  ref_target := rest[..end]
+  return ref_target.len > 0 && ref_target != target_name
+}
+
+// Finds the byte offset of the `\r\n\r\n` header terminator in a raw HTTP response.
+fn find_header_end(raw: []const u8) usize {
+  if raw.len < 4 { return raw.len }
+  i: usize = 0
+  for i + 3 < raw.len {
+    if raw[i] == '\r' && raw[i + 1] == '\n' && raw[i + 2] == '\r' && raw[i + 3] == '\n' {
+      return i + 2
+    }
+    i += 1
+  }
+  return raw.len
+}
+
+fn is_static_asset_path(target: str) bool {
+  q := find_byte(target, '?')
+  p := target[..q]
+  dot := strings.find_last_byte(p, '.') catch p.len
+  if dot >= p.len || dot + 1 >= p.len { return false }
+  ext := p[dot + 1..]
+  return strings.equal_ascii_fold(ext, "css") ||
+    strings.equal_ascii_fold(ext, "js") ||
+    strings.equal_ascii_fold(ext, "mjs") ||
+    strings.equal_ascii_fold(ext, "map") ||
+    strings.equal_ascii_fold(ext, "png") ||
+    strings.equal_ascii_fold(ext, "jpg") ||
+    strings.equal_ascii_fold(ext, "jpeg") ||
+    strings.equal_ascii_fold(ext, "gif") ||
+    strings.equal_ascii_fold(ext, "svg") ||
+    strings.equal_ascii_fold(ext, "ico") ||
+    strings.equal_ascii_fold(ext, "webp") ||
+    strings.equal_ascii_fold(ext, "woff") ||
+    strings.equal_ascii_fold(ext, "woff2") ||
+    strings.equal_ascii_fold(ext, "ttf") ||
+    strings.equal_ascii_fold(ext, "eot")
+}
+
 fn find_crlf(buf: []const u8, from: usize) usize {
   i := from
   for i + 1 < buf.len {
@@ -233,6 +357,7 @@ fn door_authenticate_app_proxy(req: *const http.Request, st: *DoorServerState) D
       via_cert: false,
       token_id: tok.id,
       token_expires_at: tok.expires_at,
+      ui_target: sess.target_name,
     }
   }
   return .{
@@ -241,10 +366,14 @@ fn door_authenticate_app_proxy(req: *const http.Request, st: *DoorServerState) D
     roles: roles_for_subject(st.roles, cert_subject_of(sess.subject)),
     cert_targets: strings.split(sess.cert_targets, ","),
     via_cert: true,
+    cert_expires_at: sess.expires_at,
+    ui_target: sess.target_name,
   }
 }
 
 // POST /v1/ui/session — exchanges a valid bearer token / cert for a `door_app_session` cookie.
+// Optional body `{"target": "<name>"}` scopes both the cookie Path and server-side session
+// strictly to that single target.
 fn d_ui_session_create(res: *http.Response, req: *const http.Request, st: *DoorServerState) !io.IoErr {
   region {
     sub := door_authenticate(req, st)
@@ -252,20 +381,67 @@ fn d_ui_session_create(res: *http.Response, req: *const http.Request, st: *DoorS
       try send_json(res, 401, json_err("unauthorized"))
       return
     }
+    scope_target: str = ""
+    if trim_ascii(#cast(str, req.body)).len > 0 {
+      parsed := json.parse_borrowed_bytes(req.body) catch {
+        try send_json(res, 400, json_err("invalid JSON body"))
+        return
+      }
+      if json.kind(parsed) != .Object {
+        try send_json(res, 400, json_err("JSON body must be an object"))
+        return
+      }
+      tv := json.object_get(parsed, "target")
+      if tv != nil && json.kind(tv) != .Null {
+        if json.kind(tv) != .String {
+          try send_json(res, 400, json_err("field 'target' must be a string"))
+          return
+        }
+        t := trim_ascii(json.get<str>(parsed, "target") catch "")
+        if t.len > 0 {
+          if !valid_target_name(t) {
+            try send_json(res, 400, json_err(TargetNameRule))
+            return
+          }
+          scope_target = t
+        }
+      }
+    }
+    now := now_unix_secs()
     ttl := AppSessionTtlSecs
     if !sub.via_cert && sub.token_expires_at > 0 {
-      rem := sub.token_expires_at - now_unix_secs()
+      rem := sub.token_expires_at - now
       if rem <= 0 {
         try send_json(res, 401, json_err("token expired"))
         return
       }
       if rem < ttl { ttl = rem }
+    } else if sub.via_cert {
+      if sub.cert_expires_at <= 0 {
+        try send_json(res, 401, json_err("certificate expired"))
+        return
+      }
+      rem := sub.cert_expires_at - now
+      if rem <= 0 {
+        try send_json(res, 401, json_err("certificate expired"))
+        return
+      }
+      if rem < ttl { ttl = rem }
     }
-    raw_cookie := strings.format("das_{}", random_hex(24))
+    rnd := random_hex(24)
+    if rnd.len == 0 {
+      try send_json(res, 500, json_err("no secure random source available"))
+      return
+    }
+    raw_cookie := strings.format("das_{}", rnd)
     cert_csv := join_csv(sub.cert_targets)
-    audit_detail := strings.format("ttl={}", ttl)
+    audit_detail := if scope_target.len > 0 {
+      strings.format("ttl={} target={}", ttl, scope_target)
+    } else {
+      strings.format("ttl={}", ttl)
+    }
     sq.checkout(&st.lock)
-    exp := create_ui_session(
+    exp := create_ui_session_scoped(
       st.store,
       raw_cookie,
       sub.token_id,
@@ -273,16 +449,18 @@ fn d_ui_session_create(res: *http.Response, req: *const http.Request, st: *DoorS
       sub.roles,
       sub.via_cert,
       cert_csv,
+      scope_target,
       ttl,
     ) catch 0
     if exp > 0 {
-      _ = record_door_audit(st.store, sub.subject, "ui_session_create", "app_proxy", "ok", audit_detail) catch {}
+      _ = record_door_audit(st.store, sub.subject, "ui_session_create", if scope_target.len > 0 { scope_target } else { "app_proxy" }, "ok", audit_detail) catch {}
     }
     sq.checkin(&st.lock)
     if exp == 0 {
       try send_json(res, 500, json_err("failed to create browser app session"))
       return
     }
+    cookie_path := if scope_target.len > 0 { strings.format("/app/{}", scope_target) } else { "/app" }
     body := strings.format("{{\"ok\":true,\"expires_at\":{}}}", exp)
     try http.respond_str(res, body, .{
       status: 200,
@@ -291,7 +469,7 @@ fn d_ui_session_create(res: *http.Response, req: *const http.Request, st: *DoorS
       cookies: [.{
         name: AppSessionCookieName,
         value: raw_cookie,
-        path: "/app",
+        path: cookie_path,
         max_age: ttl,
         secure: st.tls_on,
         http_only: true,
@@ -301,16 +479,42 @@ fn d_ui_session_create(res: *http.Response, req: *const http.Request, st: *DoorS
   }
 }
 
-// POST /v1/ui/logout — clears the `door_app_session` cookie and invalidates server-side sessions.
+// POST /v1/ui/logout — clears the `door_app_session` cookie (both `/app` and any
+// target-scoped `/app/<target>` cookies) and invalidates server-side sessions.
 fn d_ui_session_logout(res: *http.Response, req: *const http.Request, st: *DoorServerState) !io.IoErr {
   region {
     cookie_val := http.cookie(req, AppSessionCookieName) catch ""
     sub := door_authenticate(req, st)
+    targets: [32]str
+    target_n: usize = 0
     sq.checkout(&st.lock)
     if cookie_val.len > 0 {
+      sess := lookup_ui_session(st.store, cookie_val) catch .{}
+      if sess.target_name.len > 0 && target_n < targets.len {
+        targets[target_n] = sess.target_name
+        target_n += 1
+      }
       delete_ui_session(st.store, cookie_val) catch {}
     }
     if sub.ok {
+      scoped: []str = if !sub.via_cert && sub.token_id.len > 0 {
+        list_ui_session_targets_for_token(st.store, sub.token_id) catch []
+      } else {
+        list_ui_session_targets_for_subject(st.store, sub.subject) catch []
+      }
+      for t in scoped {
+        dup := false
+        for i in 0..target_n {
+          if targets[i] == t {
+            dup = true
+            break
+          }
+        }
+        if !dup && target_n < targets.len {
+          targets[target_n] = t
+          target_n += 1
+        }
+      }
       if !sub.via_cert && sub.token_id.len > 0 {
         delete_ui_sessions_for_token(st.store, sub.token_id) catch {}
       } else {
@@ -319,19 +523,36 @@ fn d_ui_session_logout(res: *http.Response, req: *const http.Request, st: *DoorS
       _ = record_door_audit(st.store, sub.subject, "ui_session_logout", "app_proxy", "ok", "cleared") catch {}
     }
     sq.checkin(&st.lock)
-    try http.respond_str(res, "{\"ok\":true}", .{
-      status: 200,
-      content_type: "application/json",
-      headers: [.{ name: "Cache-Control", value: "no-store" }],
-      cookies: [.{
+    clear_cookies: [33]http.Cookie
+    clear_n: usize = 0
+    clear_cookies[clear_n] = .{
+      name: AppSessionCookieName,
+      value: "",
+      path: "/app",
+      max_age: -1,
+      secure: st.tls_on,
+      http_only: true,
+      same_site: .Lax,
+    }
+    clear_n += 1
+    for i in 0..target_n {
+      if clear_n >= clear_cookies.len { break }
+      clear_cookies[clear_n] = .{
         name: AppSessionCookieName,
         value: "",
-        path: "/app",
+        path: strings.format("/app/{}", targets[i]),
         max_age: -1,
         secure: st.tls_on,
         http_only: true,
         same_site: .Lax,
-      }],
+      }
+      clear_n += 1
+    }
+    try http.respond_str(res, "{\"ok\":true}", .{
+      status: 200,
+      content_type: "application/json",
+      headers: [.{ name: "Cache-Control", value: "no-store" }],
+      cookies: clear_cookies[..clear_n],
     })
   }
 }
@@ -354,6 +575,232 @@ fn proxy_http_exchange(input: io.Reader, output: io.Writer, req: http.ClientRequ
   r := http.client_do_with(input, output, req) catch { return false }
   out.* = r
   return true
+}
+
+fn is_retryable_proxy_method(method: str) bool {
+  return method == "GET" || method == "HEAD" || method == "OPTIONS"
+}
+
+// True when the upstream HTTP response leaves the connection at a clean keep-alive message
+// boundary (HTTP/1.1 without Connection: close, or HTTP/1.0 with Connection: keep-alive,
+// non-101, and not EOF/close-delimited).
+fn proxy_response_keep_alive(req_method: str, up: *const http.ClientResponse) bool {
+  head := http.parse_response(up.raw) catch { return false }
+  if !head.keep_alive || head.code == 101 { return false }
+  framing := head.framing
+  if req_method == "HEAD" { framing = .None }
+  return framing != .Close
+}
+
+fn app_proxy_entry_close(hub: *ConnectorHub, e: *AppProxyPoolEntry) {
+  if e.is_connector {
+    s := connector_open_stream(hub, e.pending)
+    if s != nil { stream_shutdown(s) }
+    connector_open_done(hub, e.pending)
+    e.pending = -1
+  } else {
+    net.connection_close(&e.conn)
+  }
+}
+
+// Non-blocking liveness & framing-cleanliness check for an idle pooled connection.
+// An idle HTTP/1.1 connection should have neither unsolicited bytes nor FIN/RST pending.
+fn app_proxy_entry_alive(hub: *ConnectorHub, e: *const AppProxyPoolEntry) bool {
+  if e.is_connector {
+    if e.pending < 0 || e.link_id == 0 { return false }
+    cname := fixed_str(e.connector[..], e.connector_len)
+    if hub_current_link_id(hub, cname) != e.link_id { return false }
+    s := connector_open_stream(hub, e.pending)
+    if s == nil { return false }
+    if s.rx_pos < s.rx_len { return false }
+    ev := socket.wait(s.conn.descriptor, socket.PollReadable, 0) catch -1
+    return ev == 0
+  }
+  ev := socket.wait(e.conn.descriptor, socket.PollReadable, 0) catch -1
+  return ev == 0
+}
+
+fn app_proxy_pool_take(pool: *AppProxyPool, hub: *ConnectorHub, is_connector: bool, via: str, addr: str, out: *AppProxyPoolEntry) bool {
+  if via.len > 128 || addr.len > 128 { return false }
+  for {
+    now := time.monotonic_ns()
+    stale: [AppProxyPoolSlots]AppProxyPoolEntry
+    stale_n: usize = 0
+    found := false
+    cand := AppProxyPoolEntry{ pending: -1 }
+    best_idx: isize = -1
+    best_ts: i64 = 0
+
+    sync.lock(&pool.lock)
+    for i in 0..pool.entries.len {
+      e := &pool.entries[i]
+      if !e.in_use { continue }
+      if now - e.last_used_ns > AppProxyPoolIdleNs {
+        stale[stale_n] = e.*
+        stale_n += 1
+        e.in_use = false
+        continue
+      }
+      if e.is_connector != is_connector { continue }
+      if fixed_str(e.addr[..], e.addr_len) != addr { continue }
+      if is_connector && fixed_str(e.via[..], e.via_len) != via { continue }
+      if best_idx < 0 || e.last_used_ns > best_ts {
+        best_idx = #cast(isize, i)
+        best_ts = e.last_used_ns
+      }
+    }
+    if best_idx >= 0 {
+      idx := #cast(usize, best_idx)
+      cand = pool.entries[idx]
+      pool.entries[idx].in_use = false
+      found = true
+    }
+    sync.unlock(&pool.lock)
+
+    for i in 0..stale_n {
+      app_proxy_entry_close(hub, &stale[i])
+    }
+    if !found { return false }
+    if app_proxy_entry_alive(hub, &cand) {
+      out.* = cand
+      return true
+    }
+    app_proxy_entry_close(hub, &cand)
+  }
+  return false
+}
+
+fn app_proxy_pool_put(pool: *AppProxyPool, hub: *ConnectorHub, entry: *AppProxyPoolEntry) {
+  if !app_proxy_entry_alive(hub, entry) {
+    app_proxy_entry_close(hub, entry)
+    return
+  }
+  now := time.monotonic_ns()
+  evict: [AppProxyPoolSlots]AppProxyPoolEntry
+  evict_n: usize = 0
+  key_addr := fixed_str(entry.addr[..], entry.addr_len)
+  key_via := fixed_str(entry.via[..], entry.via_len)
+
+  sync.lock(&pool.lock)
+  free_idx: isize = -1
+  any_oldest: isize = -1
+  any_oldest_ts: i64 = 0
+  same_n: usize = 0
+  same_oldest: isize = -1
+  same_oldest_ts: i64 = 0
+  conn_n: usize = 0
+  conn_oldest: isize = -1
+  conn_oldest_ts: i64 = 0
+
+  for i in 0..pool.entries.len {
+    e := &pool.entries[i]
+    if e.in_use && now - e.last_used_ns > AppProxyPoolIdleNs {
+      evict[evict_n] = e.*
+      evict_n += 1
+      e.in_use = false
+    }
+    if !e.in_use {
+      if free_idx < 0 { free_idx = #cast(isize, i) }
+      continue
+    }
+    if any_oldest < 0 || e.last_used_ns < any_oldest_ts {
+      any_oldest = #cast(isize, i)
+      any_oldest_ts = e.last_used_ns
+    }
+    if e.is_connector {
+      conn_n += 1
+      if conn_oldest < 0 || e.last_used_ns < conn_oldest_ts {
+        conn_oldest = #cast(isize, i)
+        conn_oldest_ts = e.last_used_ns
+      }
+    }
+    if e.is_connector == entry.is_connector &&
+      fixed_str(e.addr[..], e.addr_len) == key_addr &&
+      (!entry.is_connector || fixed_str(e.via[..], e.via_len) == key_via) {
+      same_n += 1
+      if same_oldest < 0 || e.last_used_ns < same_oldest_ts {
+        same_oldest = #cast(isize, i)
+        same_oldest_ts = e.last_used_ns
+      }
+    }
+  }
+
+  target_idx: isize = free_idx
+  if same_n >= AppProxyPoolMaxPerKey && same_oldest >= 0 {
+    target_idx = same_oldest
+  } else if entry.is_connector && conn_n >= AppProxyPoolMaxConnectors && conn_oldest >= 0 {
+    target_idx = conn_oldest
+  } else if target_idx < 0 {
+    target_idx = any_oldest
+  }
+
+  if target_idx >= 0 {
+    u := #cast(usize, target_idx)
+    if pool.entries[u].in_use {
+      evict[evict_n] = pool.entries[u]
+      evict_n += 1
+    }
+    entry.in_use = true
+    entry.last_used_ns = now
+    pool.entries[u] = entry.*
+  } else {
+    evict[evict_n] = entry.*
+    evict_n += 1
+  }
+  sync.unlock(&pool.lock)
+
+  for i in 0..evict_n {
+    app_proxy_entry_close(hub, &evict[i])
+  }
+}
+
+pub fn app_proxy_pool_evict_connector(pool: *AppProxyPool, hub: *ConnectorHub, connector_name: str) {
+  if pool == nil || connector_name.len == 0 { return }
+  drop: [AppProxyPoolSlots]AppProxyPoolEntry
+  drop_n: usize = 0
+  sync.lock(&pool.lock)
+  for i in 0..pool.entries.len {
+    e := &pool.entries[i]
+    if !e.in_use || !e.is_connector { continue }
+    if fixed_str(e.connector[..], e.connector_len) == connector_name {
+      drop[drop_n] = e.*
+      drop_n += 1
+      e.in_use = false
+    }
+  }
+  sync.unlock(&pool.lock)
+  for i in 0..drop_n {
+    app_proxy_entry_close(hub, &drop[i])
+  }
+}
+
+pub fn app_proxy_pool_close(pool: *AppProxyPool, hub: *ConnectorHub) {
+  if pool == nil { return }
+  drop: [AppProxyPoolSlots]AppProxyPoolEntry
+  drop_n: usize = 0
+  sync.lock(&pool.lock)
+  for i in 0..pool.entries.len {
+    e := &pool.entries[i]
+    if !e.in_use { continue }
+    drop[drop_n] = e.*
+    drop_n += 1
+    e.in_use = false
+  }
+  sync.unlock(&pool.lock)
+  for i in 0..drop_n {
+    app_proxy_entry_close(hub, &drop[i])
+  }
+}
+
+pub fn app_proxy_pool_idle_count(pool: *AppProxyPool) usize {
+  if pool == nil { return 0 }
+  n: usize = 0
+  sync.lock(&pool.lock)
+  for i in 0..pool.entries.len {
+    if pool.entries[i].in_use { n += 1 }
+  }
+  sync.unlock(&pool.lock)
+  return n
 }
 
 nocopy struct AppProxyJob {
@@ -446,51 +893,99 @@ fn app_proxy_do_upstream(req: *const http.Request, st: *DoorServerState, subject
     host: upstream_addr,
     headers: fwd_hdrs[..fwd_n],
     body: req.body,
-    keep_alive: false,
+    keep_alive: true,
   }
 
-  up_ok := true
   dial_failed_out.* = false
   err_out.* = "upstream unreachable"
+  can_pool := upstream_addr.len <= 128 && tgt_via.len <= 128
 
   if tgt_via.len > 0 {
-    sid_buf: [20]u8
-    _ = slice.copy(sid_buf[0..4], "app_")
-    _ = random_hex_buf(sid_buf[4..20], 8)
-    proxy_sid := #cast(str, sid_buf[..])
-    cu := connector_open(st.hub, subject, tgt_name, proxy_sid, tgt_via, upstream_addr)
-    if !cu.ok {
-      up_ok = false
-      err_out.* = cu.error
-    } else {
-      if !proxy_http_exchange(.{ data: cu.stream, read: door_stream_reader_read }, .{ data: cu.stream, write: door_stream_writer_write }, client_req, up_out) {
-        up_ok = false
-        err_out.* = "upstream HTTP exchange failed"
+    for attempt in 0..2 {
+      reused := false
+      entry := AppProxyPoolEntry{ pending: -1 }
+      if attempt == 0 && can_pool {
+        reused = app_proxy_pool_take(&st.proxy_pool, st.hub, true, tgt_via, upstream_addr, &entry)
       }
-      stream_close(cu.stream)
-      connector_open_done(st.hub, cu.pending)
+      if !reused {
+        sid_buf: [20]u8
+        _ = slice.copy(sid_buf[0..4], "app_")
+        if random_hex_buf(sid_buf[4..20], 8).len != 16 {
+          err_out.* = "no secure random source available"
+          return false
+        }
+        proxy_sid := #cast(str, sid_buf[..])
+        cu := connector_open(st.hub, subject, tgt_name, proxy_sid, tgt_via, upstream_addr)
+        if !cu.ok {
+          err_out.* = cu.error
+          return false
+        }
+        entry.is_connector = true
+        entry.via_len = copy_into(entry.via[..], tgt_via)
+        entry.addr_len = copy_into(entry.addr[..], upstream_addr)
+        entry.connector_len = copy_into(entry.connector[..], cu.connector)
+        entry.link_id = hub_current_link_id(st.hub, cu.connector)
+        entry.pending = cu.pending
+      }
+      cstream := connector_open_stream(st.hub, entry.pending)
+      if cstream == nil || !proxy_http_exchange(.{ data: cstream, read: door_stream_reader_read }, .{ data: cstream, write: door_stream_writer_write }, client_req, up_out) {
+        // Evict broken/stale tunnel; retry once on a fresh tunnel for idempotent methods.
+        app_proxy_entry_close(st.hub, &entry)
+        if reused && attempt == 0 && is_retryable_proxy_method(req.method) { continue }
+        err_out.* = "upstream HTTP exchange failed"
+        return false
+      }
+      if can_pool && proxy_response_keep_alive(req.method, up_out) {
+        app_proxy_pool_put(&st.proxy_pool, st.hub, &entry)
+      } else {
+        // `cstream` is owned and closed by `hub_handle_conn` once `connector_open_done` wakes it.
+        app_proxy_entry_close(st.hub, &entry)
+      }
+      return true
     }
-  } else {
-    dial_ok := true
-    conn := dial_host_port(upstream_addr) catch {
-      dial_ok = false
-      break .{}
+    return false
+  }
+
+  for attempt in 0..2 {
+    reused := false
+    entry := AppProxyPoolEntry{ pending: -1 }
+    if attempt == 0 && can_pool {
+      reused = app_proxy_pool_take(&st.proxy_pool, st.hub, false, "", upstream_addr, &entry)
     }
-    if !dial_ok {
-      dial_failed_out.* = true
-      up_ok = false
-      err_out.* = strings.format("dial {} failed", upstream_addr)
+    if !reused {
+      dial_ok := true
+      conn := net.Connection{}
+      region dial_scratch {
+        conn = dial_host_port_timeout(upstream_addr, 10 * time.Second) catch {
+          dial_ok = false
+          break .{}
+        }
+      }
+      if !dial_ok {
+        dial_failed_out.* = true
+        err_out.* = strings.format("dial {} failed", upstream_addr)
+        return false
+      }
+      _ = socket.receive_timeout(conn.descriptor, AppProxyTimeoutNs) catch {}
+      _ = socket.send_timeout(conn.descriptor, AppProxyTimeoutNs) catch {}
+      entry.is_connector = false
+      entry.addr_len = copy_into(entry.addr[..], upstream_addr)
+      entry.conn = conn
+    }
+    if !proxy_http_exchange(net.connection_reader(&entry.conn), net.connection_writer(&entry.conn), client_req, up_out) {
+      app_proxy_entry_close(st.hub, &entry)
+      if reused && attempt == 0 && is_retryable_proxy_method(req.method) { continue }
+      err_out.* = "upstream HTTP exchange failed"
       return false
     }
-    _ = socket.receive_timeout(conn.descriptor, AppProxyTimeoutNs) catch {}
-    _ = socket.send_timeout(conn.descriptor, AppProxyTimeoutNs) catch {}
-    if !proxy_http_exchange(net.connection_reader(&conn), net.connection_writer(&conn), client_req, up_out) {
-      up_ok = false
-      err_out.* = "upstream HTTP exchange failed"
+    if can_pool && proxy_response_keep_alive(req.method, up_out) {
+      app_proxy_pool_put(&st.proxy_pool, st.hub, &entry)
+    } else {
+      app_proxy_entry_close(st.hub, &entry)
     }
-    net.connection_close(&conn)
+    return true
   }
-  return up_ok
+  return false
 }
 
 fn app_proxy_send_result(res: *http.Response, req: *const http.Request, st: *DoorServerState, subject: str, tgt_name: str, upstream_addr: str, upstream_target: str, up: *const http.ClientResponse, up_ok: bool, dial_failed: bool, up_err: str) !io.IoErr in region {
@@ -510,17 +1005,21 @@ fn app_proxy_send_result(res: *http.Response, req: *const http.Request, st: *Doo
     return
   }
 
-  // Record successful proxied access in the tamper-evident audit chain.
-  detail_target := upstream_target
-  if detail_target.len > 200 { detail_target = detail_target[..200] }
-  ad_buf: [256]u8
-  audit_detail := fmt.format_to(ad_buf[..], "{} {} -> {}", req.method, detail_target, up.status) catch ""
-  sq.checkout(&st.lock)
-  _ = record_door_audit(st.store, subject, "app_proxy", tgt_name, "ok", audit_detail) catch {}
-  sq.checkin(&st.lock)
+  // Record successful proxied access in the tamper-evident audit chain (skip static subresource
+  // fetches on GET/HEAD so loading a single page does not serialize 50 audit fsyncs).
+  skip_audit := (req.method == "GET" || req.method == "HEAD") && is_static_asset_path(upstream_target)
+  if !skip_audit {
+    detail_target := upstream_target
+    if detail_target.len > 200 { detail_target = detail_target[..200] }
+    ad_buf: [256]u8
+    audit_detail := fmt.format_to(ad_buf[..], "{} {} -> {}", req.method, detail_target, up.status) catch ""
+    sq.checkout(&st.lock)
+    _ = record_door_audit(st.store, subject, "app_proxy", tgt_name, "ok", audit_detail) catch {}
+    sq.checkin(&st.lock)
+  }
 
-  // Parse upstream response headers, stripping hop-by-hop headers and rewriting redirects.
-  up_head_len := up.raw.len - up.body.len
+  // Parse upstream response headers, stripping hop-by-hop headers, sanitizing Set-Cookie, and rewriting redirects.
+  up_head_len := find_header_end(up.raw)
   up_head := up.raw[..up_head_len]
   up_conn_buf: [16]str
   up_conn_n := collect_connection_tokens_into(up_head, up_conn_buf[..])
@@ -555,6 +1054,11 @@ fn app_proxy_send_result(res: *http.Response, req: *const http.Request, st: *Doo
     }
     if strings.equal_ascii_fold(name, "Location") {
       val = rewrite_proxy_location(val, tgt_name, upstream_addr)
+    } else if strings.equal_ascii_fold(name, "Set-Cookie") {
+      val = sanitize_proxy_set_cookie(val, tgt_name)
+      if val.len == 0 { continue }
+    } else if strings.equal_ascii_fold(name, "Service-Worker-Allowed") {
+      continue
     }
     if resp_n < resp_hdrs.len {
       resp_hdrs[resp_n] = .{ name: name, value: val }
@@ -621,6 +1125,20 @@ fn d_app_proxy(res: *http.Response, req: *const http.Request, st: *DoorServerSta
       return
     }
 
+    // Never allow proxied apps to install Service Workers on the gateway origin.
+    sw_hdr := http.header(req.raw, "Service-Worker") catch ""
+    if sw_hdr.len > 0 {
+      try send_json(res, 403, json_err("service workers are not permitted on proxied apps"))
+      return
+    }
+
+    // Block cross-target same-origin requests (e.g. JS in /app/a fetching /app/b).
+    ref_hdr := http.header(req.raw, "Referer") catch ""
+    if referer_cross_target(ref_hdr, parsed.target) {
+      try send_json(res, 403, json_err("cross-target request blocked"))
+      return
+    }
+
     sub := door_authenticate_app_proxy(req, st)
     if !sub.ok {
       if req.method == "GET" && st.enable_ui {
@@ -634,6 +1152,29 @@ fn d_app_proxy(res: *http.Response, req: *const http.Request, st: *DoorServerSta
         return
       }
       try send_json(res, 401, json_err("unauthorized"))
+      return
+    }
+
+    // Enforce target-scoped browser session cookies.
+    if sub.ui_target.len > 0 && sub.ui_target != parsed.target {
+      try send_json(res, 403, json_err("browser session cookie is scoped to another target"))
+      return
+    }
+
+    // Redirect bare `/app/<target>` to `/app/<target>/` so relative asset URLs resolve cleanly.
+    if parsed.bare && (req.method == "GET" || req.method == "HEAD") {
+      redir := if req.query.len > 0 {
+        strings.format("/app/{}/?{}", parsed.target, req.query)
+      } else {
+        strings.format("/app/{}/", parsed.target)
+      }
+      try http.respond_str(res, "", .{
+        status: http.StatusMovedPermanently,
+        headers: [
+          .{ name: "Location", value: redir },
+          .{ name: "Cache-Control", value: "no-store" },
+        ],
+      })
       return
     }
 

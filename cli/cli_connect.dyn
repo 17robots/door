@@ -7,19 +7,35 @@ use "heap/strings"
 use "std/console"
 use "std/net"
 use "std/net/socket"
+use "std/process/signal"
 use "std/time"
 use core "../core"
 
+// Extracts the host part of a gateway URL, preserving brackets for IPv6 literals
+// (e.g. "https://[::1]:9200/ui" -> "[::1]").
 fn extract_host_from_url(url: str) str {
-  s := if strings.starts_with(url, "https://") {
-    url[8..]
-  } else if strings.starts_with(url, "http://") {
-    url[7..]
-  } else {
-    url
+  s := strings.trim(url)
+  if strings.starts_with(s, "https://") {
+    s = s[8..]
+  } else if strings.starts_with(s, "http://") {
+    s = s[7..]
   }
   s = strings.cut(s, "/").before
+  if s.len > 0 && s[0] == '[' {
+    rb := core.find_byte(s, ']')
+    if rb < s.len { return s[..rb + 1] }
+    return s
+  }
   return strings.cut(s, ":").before
+}
+
+struct DialMintOpts {
+  enabled: bool,
+  dial_addr: str,
+  dial_tok: str,
+  subject: str,
+  target: str,
+  ttl: i64,
 }
 
 fn cmd_connect(args: []const str) i32 in region {
@@ -46,12 +62,21 @@ fn cmd_connect(args: []const str) i32 in region {
 
   explicit_dial := find_flag(args, "--dial-addr", "")
   via_dial := has_flag(args, "--via-dial") || explicit_dial.len > 0 || env_or("DOOR_VIA_DIAL", "") == "1"
+  dial_opts := DialMintOpts{}
   if via_dial && cert.len == 0 {
     dial_addr := explicit_dial
     if dial_addr.len == 0 { dial_addr = env_or("DIAL_ADDR", "http://127.0.0.1:8200") }
     dial_tok := find_flag(args, "--dial-token", env_or("DIAL_TOKEN", ""))
     subj := find_flag(args, "--subject", env_or("USER", "operator"))
     ttl := parse.value<i64>(find_flag(args, "--cert-ttl", "300")) catch 300
+    dial_opts = .{
+      enabled: true,
+      dial_addr: dial_addr,
+      dial_tok: dial_tok,
+      subject: subj,
+      target: target,
+      ttl: ttl,
+    }
     minted := core.mint_dial_access_cert(dial_addr, dial_tok, subj, target, ttl)
     if !minted.ok {
       console.eprintln("error: {}", minted.error)
@@ -127,7 +152,7 @@ fn cmd_connect(args: []const str) i32 in region {
     return 2
   }
   if want_udp || !core.protocol_allows_tcp(protocol) {
-    return serve_connect_udp(srv, tok, cert, target, reason, lport, host, sid, grant, tport, tunnel_tls, once, udp_idle)
+    return serve_connect_udp(srv, tok, cert, &dial_opts, target, reason, lport, host, sid, grant, tport, tunnel_tls, once, udp_idle)
   }
 
   if once {
@@ -137,21 +162,35 @@ fn cmd_connect(args: []const str) i32 in region {
     }
     return 0
   }
-  return serve_connect(srv, tok, cert, target, reason, lport, host, sid, grant, tport, tunnel_tls)
+  return serve_connect(srv, tok, cert, &dial_opts, target, reason, lport, host, sid, grant, tport, tunnel_tls)
 }
 
 // A grant authorized up front is used for the first connection only while it is this fresh;
 // later, a new session is authorized so the connection gets the target's full session time.
 const UpfrontGrantMaxAgeSecs: i64 = 60
 
+fn authorize_with_remint(srv: str, tok: str, cur_cert: *str, dial_opts: *const DialMintOpts, target: str, reason: str) SessionAuth in region {
+  a := authorize_session(srv, tok, cur_cert.*, target, reason)
+  if a.kind == AuthFailed && a.status == 401 && dial_opts.enabled {
+    minted := core.mint_dial_access_cert(dial_opts.dial_addr, dial_opts.dial_tok, dial_opts.subject, dial_opts.target, dial_opts.ttl)
+    if minted.ok {
+      cur_cert.* = minted.cert_b64
+      console.println("door: re-minted {}s Ed25519 access cert from dial for '{}'", dial_opts.ttl, target)
+      return authorize_session(srv, tok, cur_cert.*, target, reason)
+    }
+  }
+  return a
+}
+
 // Persistent `door connect`: every accepted local connection runs over its own new session
 // (a session grant is single-use, so one tunnel per session), each still subject to the
-// gateway's kill switch and deadline. Runs until Ctrl-C, or until the gateway stops
+// gateway's kill switch and deadline. Runs until Ctrl-C/SIGTERM, or until the gateway stops
 // authorizing this caller for the target.
 fn serve_connect(
   srv: str,
   tok: str,
   cert: str,
+  dial_opts: *const DialMintOpts,
   target: str,
   reason: str,
   lport: u16,
@@ -160,7 +199,9 @@ fn serve_connect(
   first_grant: str,
   first_tport: i64,
   tunnel_tls: *const core.ClientTlsOpts,
-) i32 in region {
+) i32 in region out {
+  sig_watch := signal.watch(.{ interrupt: true, terminate: true }) catch signal.Watch{}
+  defer signal.close(&sig_watch)
   listener := core.local_tunnel_listen(lport) catch {
     console.eprintln("error: cannot listen on 127.0.0.1:{}", lport)
     return 1
@@ -174,7 +215,21 @@ fn serve_connect(
   spare_grant := first_grant
   spare_tport := first_tport
   spare_at := core.now_unix_secs()
+  cur_cert := cert
   for {
+    if sig_watch.active {
+      sk := signal.poll(&sig_watch) catch signal.Kind.None
+      if sk == .Interrupt || sk == .Terminate {
+        console.println("door: shutting down local tunnel listener...")
+        return 0
+      }
+    }
+    ev: i16 = socket.wait(listener.descriptor, socket.PollReadable, 200 * time.Millisecond) catch -1
+    if ev < 0 {
+      console.eprintln("error: waiting on 127.0.0.1:{} failed", lport)
+      return 1
+    }
+    if ev == 0 { continue }
     conn := net.listener_accept(&listener) catch {
       console.eprintln("error: accepting on 127.0.0.1:{} failed", lport)
       return 1
@@ -192,7 +247,14 @@ fn serve_connect(
       spare_sid = ""
       spare_grant = ""
       if sid.len == 0 {
-        a := authorize_session(srv, tok, cert, target, reason)
+        next_cert := cur_cert
+        a := authorize_with_remint(srv, tok, &next_cert, dial_opts, target, reason)
+        if next_cert != cur_cert {
+          // Clone refreshed cert into outer region so it survives subsequent iterations.
+          in out {
+            cur_cert = #clone(next_cert)
+          }
+        }
         if a.kind == AuthUnreachable {
           console.eprintln("door: cannot reach door gateway at {}; dropped this connection", srv)
           net.connection_close(&conn)
@@ -229,6 +291,7 @@ fn serve_connect_udp(
   srv: str,
   tok: str,
   cert: str,
+  dial_opts: *const DialMintOpts,
   target: str,
   reason: str,
   lport: u16,
@@ -239,7 +302,9 @@ fn serve_connect_udp(
   tunnel_tls: *const core.ClientTlsOpts,
   once: bool,
   idle_secs: i64,
-) i32 in region {
+) i32 in region out {
+  sig_watch := signal.watch(.{ interrupt: true, terminate: true }) catch signal.Watch{}
+  defer signal.close(&sig_watch)
   fd := core.udp_local_bind(lport) catch {
     console.eprintln("error: cannot listen on udp 127.0.0.1:{}", lport)
     return 1
@@ -257,9 +322,17 @@ fn serve_connect_udp(
   spare_grant := first_grant
   spare_tport := first_tport
   spare_at := core.now_unix_secs()
+  cur_cert := cert
   served := false
   buf := #alloc([]u8, core.MaxUdpDatagram + 1)
   for {
+    if sig_watch.active {
+      sk := signal.poll(&sig_watch) catch signal.Kind.None
+      if sk == .Interrupt || sk == .Terminate {
+        console.println("door: shutting down local UDP tunnel...")
+        return 0
+      }
+    }
     if once && served && core.udp_peers_live(t) == 0 { return 0 }
     from := socket.Address{}
     r := core.udp_local_recv(fd, buf, &from, 200 * time.Millisecond)
@@ -270,6 +343,7 @@ fn serve_connect_udp(
       console.eprintln("error: receiving on udp 127.0.0.1:{} failed", lport)
       return 1
     }
+    if r.count == 0 { continue }
     if r.count > core.MaxUdpDatagram {
       region scratch {
         console.eprintln("door: dropped an oversized datagram from {} (more than {} bytes)", core.udp_addr_text(&from), core.MaxUdpDatagram)
@@ -296,7 +370,13 @@ fn serve_connect_udp(
       spare_sid = ""
       spare_grant = ""
       if sid.len == 0 {
-        a := authorize_session(srv, tok, cert, target, reason)
+        next_cert := cur_cert
+        a := authorize_with_remint(srv, tok, &next_cert, dial_opts, target, reason)
+        if next_cert != cur_cert {
+          in out {
+            cur_cert = #clone(next_cert)
+          }
+        }
         if a.kind == AuthUnreachable {
           console.eprintln("door: cannot reach door gateway at {}; dropped a datagram from {}", srv, core.udp_addr_text(&from))
           core.udp_peer_abandon(t, idx)
@@ -383,36 +463,45 @@ struct JitGrant {
 
 // Polls GET /v1/requests/<id> until the request is approved (and picks up the single-use
 // grant, which the gateway hands out exactly once to the requester), denied, or `wait_secs` pass.
-fn await_jit_grant(srv: str, tok: str, cert: str, rid: str, wait_secs: i64) JitGrant in region {
-  path := strings.format("/v1/requests/{}", rid)
+fn await_jit_grant(srv: str, tok: str, cert: str, rid: str, wait_secs: i64) JitGrant in region out {
+  path := strings.format("/v1/requests/{}", url_encode_segment(rid))
   waited: i64 = 0
   announced := false
   for {
-    resp := core.door_api_request(srv, tok, cert, "GET", path, "") catch {
-      return .{ error: strings.format("cannot reach door gateway at {}", srv) }
-    }
-    if !resp.ok {
-      return .{ error: strings.format("request {} lookup failed (HTTP {}): {}", rid, resp.status, resp.body) }
-    }
-    p := json.parse_borrowed_bytes(resp.body) catch {
-      return .{ error: "invalid gateway response" }
-    }
-    status := json.get<str>(p, "status") catch ""
-    if status == "approved" {
-      grant := json.get<str>(p, "grant_token") catch ""
-      if grant.len == 0 {
-        return .{ error: strings.format("request {} was approved but its grant was already picked up or has expired", rid) }
+    region poll_mem {
+      resp := core.door_api_request(srv, tok, cert, "GET", path, "") catch {
+        in out { return .{ error: strings.format("cannot reach door gateway at {}", srv) } }
       }
-      console.println("door: request {} approved", rid)
-      return .{
-        ok: true,
-        session_id: json.get<str>(p, "session_id") catch "",
-        grant_token: grant,
-        tunnel_port: json.get<i64>(p, "tunnel_port") catch 9202,
-        protocol: json.get<str>(p, "protocol") catch "tcp",
+      if !resp.ok {
+        in out { return .{ error: strings.format("request {} lookup failed (HTTP {}): {}", rid, resp.status, resp.body) } }
+      }
+      p := json.parse_borrowed_bytes(resp.body) catch {
+        in out { return .{ error: "invalid gateway response" } }
+      }
+      status := json.get<str>(p, "status") catch ""
+      if status == "approved" {
+        grant := json.get<str>(p, "grant_token") catch ""
+        if grant.len == 0 {
+          in out { return .{ error: strings.format("request {} was approved but its grant was already picked up or has expired", rid) } }
+        }
+        console.println("door: request {} approved", rid)
+        sid := json.get<str>(p, "session_id") catch ""
+        tport := json.get<i64>(p, "tunnel_port") catch 9202
+        proto := json.get<str>(p, "protocol") catch "tcp"
+        in out {
+          return .{
+            ok: true,
+            session_id: #clone(sid),
+            grant_token: #clone(grant),
+            tunnel_port: tport,
+            protocol: #clone(proto),
+          }
+        }
+      }
+      if status != "pending" {
+        in out { return .{ error: strings.format("request {} is {}", rid, status) } }
       }
     }
-    if status != "pending" { return .{ error: strings.format("request {} is {}", rid, status) } }
     if waited >= wait_secs {
       return .{ error: strings.format("request {} is still pending; re-run with --request {} once approved", rid, rid) }
     }

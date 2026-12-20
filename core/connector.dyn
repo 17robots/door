@@ -70,11 +70,16 @@ pub const DefaultConnectorHeartbeatSecs: i64 = 10
 // refuse) before it tries the next connector.
 pub const ConnectorOpenTimeout: i64 = 10 * time.Second
 // First-line and TLS handshake budget for a new connection on the connector port.
-const ConnectorHandshakeTimeout: i64 = 10 * time.Second
+const ConnectorHandshakeTimeout: i64 = 5 * time.Second
+// Cap concurrent unauthenticated handshakes so slowloris sockets cannot starve connector traffic.
+const MaxConnectorHandshakes: u32 = 64
+// Minimum seconds between SQLite last_seen flushes on PING heartbeats (live status uses RAM).
+const ConnectorDbTouchIntervalSecs: i64 = 60
 
 const PendingWaiting: u8 = 0
 const PendingDelivered: u8 = 1
 const PendingRefused: u8 = 2
+const PendingAcking: u8 = 3
 
 struct ConnectorLink {
   in_use: bool,
@@ -104,8 +109,12 @@ struct PendingOpen {
   reason: [128]u8,
   reason_len: usize,
   data: *DoorStream,
+  // True while `hub_data` holds a live reference to this slot (writing ACK or serving);
+  // `connector_open` must never clear `in_use` while `claiming` is true.
+  claiming: bool,
   // Set by the tunnel handler when it no longer uses `data`; the data handler then closes it.
   done: bool,
+  cond: sync.Condition,
 }
 
 // A client session authorized for a connector: reserved when the request arrives, attached
@@ -136,6 +145,7 @@ pub nocopy struct ConnectorHub {
   listener: net.Listener,
   running: atomic.AtomicU32,
   active_conns: atomic.AtomicU32,
+  handshakes_in_flight: atomic.AtomicU32,
   thread: *posix.Thread,
   // Serves connector client sessions (nil until the tunnel server runs, and while it stops).
   tunnel: *TunnelServer,
@@ -143,7 +153,7 @@ pub nocopy struct ConnectorHub {
   pending: [MaxPendingOpens]PendingOpen,
   clients: [128]ClientGrant,
   conn_lock: sync.Mutex,
-  conn_slots: [256]HubConnSlot,
+  conn_slots: [1536]HubConnSlot,
 }
 
 pub struct ConnectorLinkStatus {
@@ -266,8 +276,20 @@ pub fn hub_link_status(hub: *ConnectorHub, name: str) ConnectorLinkStatus in reg
   return st
 }
 
+// Current active link generation for connector `name`, or 0 when disconnected/closing.
+pub fn hub_current_link_id(hub: *ConnectorHub, name: str) u64 {
+  if hub == nil || name.len == 0 { return 0 }
+  sync.lock(&hub.lock)
+  defer sync.unlock(&hub.lock)
+  for i in 0..hub.links.len {
+    l := &hub.links[i]
+    if l.in_use && !l.closing && link_name(l) == name { return l.link_id }
+  }
+  return 0
+}
+
 // Cuts a connector's live link (revocation, removal from door.dcf). Returns whether one was live.
-// Client-session grants it holds but has not attached yet are dropped with it.
+// Client-session grants and in-flight OPENs for it are cancelled with it.
 pub fn hub_drop_connector(hub: *ConnectorHub, name: str) bool {
   if hub == nil { return false }
   dropped := false
@@ -278,6 +300,15 @@ pub fn hub_drop_connector(hub: *ConnectorHub, name: str) bool {
       l.closing = true
       if l.stream != nil { stream_shutdown(l.stream) }
       dropped = true
+    }
+  }
+  for i in 0..hub.pending.len {
+    p := &hub.pending[i]
+    if p.in_use && (p.state == PendingWaiting || p.state == PendingAcking) && fixed_str(p.connector[..], p.connector_len) == name {
+      p.state = PendingRefused
+      p.reason_len = copy_into(p.reason[..], "connector dropped")
+      if p.data != nil { stream_shutdown(p.data) }
+      sync.condition_broadcast(&p.cond)
     }
   }
   for i in 0..hub.clients.len {
@@ -465,14 +496,22 @@ fn hub_client_request(hub: *ConnectorHub, s: *DoorStream, name: str, args: str) 
     }
     if why.len == 0 {
       prep := prepare_session(subject, &tgt, "connector client tunnel", true)
-      sq.checkout(hub.store_lock)
-      commit_prepared_session_locked(hub.store, &prep)
-      sq.checkin(hub.store_lock)
-      if client_grant_set(hub, idx, name, prep.rec.id, prep.rec.grant_hash) {
-        sid = prep.rec.id
-        grant = prep.grant_token
+      if !prep.ok {
+        why = "no secure random source available"
+        client_grant_release(hub, idx)
       } else {
-        why = "connector link dropped"
+        sq.checkout(hub.store_lock)
+        committed := commit_prepared_session_locked(hub.store, &prep)
+        sq.checkin(hub.store_lock)
+        if !committed {
+          why = "failed to store session"
+          client_grant_release(hub, idx)
+        } else if client_grant_set(hub, idx, name, prep.rec.id, prep.rec.grant_hash) {
+          sid = prep.rec.id
+          grant = prep.grant_token
+        } else {
+          why = "connector link dropped"
+        }
       }
     }
     if why.len > 0 {
@@ -589,12 +628,15 @@ fn pending_alloc(hub: *ConnectorHub, sid: str, nonce: str, connector: str) isize
   for i in 0..hub.pending.len {
     p := &hub.pending[i]
     if !p.in_use {
-      p.* = .{}
       p.in_use = true
       p.sid_len = copy_into(p.sid[..], sid)
       _ = copy_into(p.nonce[..], nonce)
       p.connector_len = copy_into(p.connector[..], connector)
       p.state = PendingWaiting
+      p.reason_len = 0
+      p.data = nil
+      p.claiming = false
+      p.done = false
       return #cast(isize, i)
     }
   }
@@ -617,6 +659,7 @@ pub fn connector_open(hub: *ConnectorHub, subject: str, target: str, sid: str, v
   for name in cands {
     nonce_buf: [32]u8
     nonce := random_hex_buf(nonce_buf[..], 16)
+    if nonce.len != 32 { return .{ pending: -1, error: "no secure random source available" } }
     idx := pending_alloc(hub, sid, nonce, name)
     if idx < 0 { return .{ pending: -1, error: "gateway at capacity (pending connector opens)" } }
     p := &hub.pending[#cast(usize, idx)]
@@ -631,10 +674,10 @@ pub fn connector_open(hub: *ConnectorHub, subject: str, target: str, sid: str, v
     }
     start := time.monotonic_ns()
     sync.lock(&hub.lock)
-    for p.state == PendingWaiting {
+    for p.state == PendingWaiting || p.state == PendingAcking {
       left := ConnectorOpenTimeout - (time.monotonic_ns() - start)
       if left <= 0 { break }
-      _ = sync.condition_wait_timeout(&hub.cond, &hub.lock, left) catch .TimedOut
+      _ = sync.condition_wait_timeout(&p.cond, &hub.lock, left) catch .TimedOut
     }
     if p.state == PendingDelivered {
       s := p.data
@@ -646,8 +689,14 @@ pub fn connector_open(hub: *ConnectorHub, subject: str, target: str, sid: str, v
     refused := p.state == PendingRefused
     reason_buf := p.reason
     reason_len := p.reason_len
-    // Released while waiting: a late data connection for this nonce finds nothing.
-    p.in_use = false
+    // If `hub_data` is mid-ACK (`p.claiming`), mark `done` and shut down its stream so it
+    // releases `p.in_use = false` itself; never free the slot out from under `hub_data`.
+    p.done = true
+    if p.claiming {
+      if p.data != nil { stream_shutdown(p.data) }
+    } else {
+      p.in_use = false
+    }
     sync.unlock(&hub.lock)
     why := if refused { fixed_str(reason_buf[..], reason_len) } else { "timed out" }
     ad_buf: [384]u8
@@ -661,9 +710,22 @@ pub fn connector_open(hub: *ConnectorHub, subject: str, target: str, sid: str, v
 pub fn connector_open_done(hub: *ConnectorHub, idx: isize) {
   if hub == nil || idx < 0 { return }
   sync.lock(&hub.lock)
-  hub.pending[#cast(usize, idx)].done = true
-  sync.condition_broadcast(&hub.cond)
+  p := &hub.pending[#cast(usize, idx)]
+  p.done = true
+  sync.condition_broadcast(&p.cond)
   sync.unlock(&hub.lock)
+}
+
+// Returns the live data stream owned by `hub_data` for pending open `idx`, or nil.
+pub fn connector_open_stream(hub: *ConnectorHub, idx: isize) *DoorStream {
+  if hub == nil || idx < 0 { return nil }
+  u := #cast(usize, idx)
+  if u >= hub.pending.len { return nil }
+  sync.lock(&hub.lock)
+  defer sync.unlock(&hub.lock)
+  p := &hub.pending[u]
+  if !p.in_use || p.done || p.state != PendingDelivered { return nil }
+  return p.data
 }
 
 fn audit_open(hub: *ConnectorHub, subject: str, target: str, outcome: str, detail: str) {
@@ -707,6 +769,10 @@ fn hub_handle_conn(ctx: *HubConnSlot) {
   s := &stream
   defer stream_close(s)
   region {
+    hs_held := true
+    defer {
+      if hs_held { _ = atomic.fetch_sub_u32(&hub.handshakes_in_flight, 1, atomic.SeqCst) }
+    }
     remote := peer_text(s.conn.descriptor)
     if hub.tls_ctx != nil {
       terr := tls_stream_accept(s, hub.tls_ctx, ConnectorHandshakeTimeout)
@@ -719,6 +785,8 @@ fn hub_handle_conn(ctx: *HubConnSlot) {
     lr := stream_read_line(s, lbuf[..], ConnectorHandshakeTimeout)
     if !lr.ok { return }
     line := trim_ascii(lr.line)
+    _ = atomic.fetch_sub_u32(&hub.handshakes_in_flight, 1, atomic.SeqCst)
+    hs_held = false
     if strings.starts_with(line, "DOOR-CONN-V1 ") {
       hub_control(hub, s, line[13..], remote)
       return
@@ -817,6 +885,7 @@ fn hub_control(hub: *ConnectorHub, s: *DoorStream, args: str, remote: str) in re
     why = "write failed"
   } else {
     hb_ns := hub.heartbeat_secs * 3 * time.Second
+    last_db_touch := now
     lb := #alloc(LineBuf)
     for atomic.load_u32(&hub.running, atomic.SeqCst) != 0 {
       lr := line_buf_read(s, lb, hb_ns)
@@ -834,9 +903,14 @@ fn hub_control(hub: *ConnectorHub, s: *DoorStream, args: str, remote: str) in re
       l.last_seen = t
       sync.unlock(&hub.lock)
       if line == "PING" {
-        sq.checkout(hub.store_lock)
-        touch_connector(hub.store, rec.name, t, "", "") catch {}
-        sq.checkin(hub.store_lock)
+        // Keep l.last_seen fresh in memory on every heartbeat; flush SQLite periodically
+        // instead of contending on st.lock every 10s per connector.
+        if t - last_db_touch >= ConnectorDbTouchIntervalSecs {
+          sq.checkout(hub.store_lock)
+          touch_connector(hub.store, rec.name, t, "", "") catch {}
+          sq.checkin(hub.store_lock)
+          last_db_touch = t
+        }
         stream_write_str(s, "PONG\n") catch {
           why = "write failed"
           break
@@ -885,7 +959,7 @@ fn hub_refused(hub: *ConnectorHub, connector: str, args: str) {
     if !equal_constant_time_str(fixed_str(p.nonce[..], p.nonce.len), nonce) { continue }
     p.state = PendingRefused
     p.reason_len = copy_into(p.reason[..], reason)
-    sync.condition_broadcast(&hub.cond)
+    sync.condition_broadcast(&p.cond)
     break
   }
   sync.unlock(&hub.lock)
@@ -911,13 +985,64 @@ fn hub_data(hub: *ConnectorHub, s: *DoorStream, args: str) {
     return
   }
   p := &hub.pending[#cast(usize, idx)]
+  cname := fixed_str(p.connector[..], p.connector_len)
+  live := false
+  for i in 0..hub.links.len {
+    l := &hub.links[i]
+    if l.in_use && !l.closing && link_name(l) == cname {
+      live = true
+      break
+    }
+  }
+  if !live {
+    p.state = PendingRefused
+    p.reason_len = copy_into(p.reason[..], "connector disconnected or revoked")
+    sync.condition_broadcast(&p.cond)
+    sync.unlock(&hub.lock)
+    stream_write_str(s, "ERR connector disconnected or revoked\n") catch {}
+    return
+  }
+  // Claim the slot before unlocking so neither a timeout nor another session can free or
+  // reallocate `p` while we write the ACK line.
+  p.state = PendingAcking
+  p.claiming = true
   p.data = s
+  sync.unlock(&hub.lock)
+  // Acknowledge the data connection before splicing so a late/rejected connection never
+  // splices gateway error text into the backend service.
+  stream_write_all_timeout(s, "OK\n", ConnectorHandshakeTimeout) catch {
+    sync.lock(&hub.lock)
+    p.claiming = false
+    p.data = nil
+    if p.done {
+      p.in_use = false
+    } else if p.state == PendingAcking {
+      p.state = PendingRefused
+      p.reason_len = copy_into(p.reason[..], "data connection failed")
+      sync.condition_broadcast(&p.cond)
+    }
+    sync.unlock(&hub.lock)
+    return
+  }
+  sync.lock(&hub.lock)
+  if p.done || p.state != PendingAcking {
+    p.claiming = false
+    p.data = nil
+    if p.done {
+      p.in_use = false
+    } else {
+      sync.condition_broadcast(&p.cond)
+    }
+    sync.unlock(&hub.lock)
+    return
+  }
   p.state = PendingDelivered
-  sync.condition_broadcast(&hub.cond)
+  sync.condition_broadcast(&p.cond)
   // The tunnel handler splices this stream; keep it open until it is done with it.
   for !p.done {
-    _ = sync.condition_wait_timeout(&hub.cond, &hub.lock, time.Second) catch .TimedOut
+    _ = sync.condition_wait_timeout(&p.cond, &hub.lock, 5 * time.Second) catch .TimedOut
   }
+  p.claiming = false
   p.in_use = false
   p.data = nil
   sync.unlock(&hub.lock)
@@ -933,6 +1058,12 @@ fn hub_accept_loop(hub: *ConnectorHub) {
       net.connection_close(&conn)
       break
     }
+    in_flight := atomic.fetch_add_u32(&hub.handshakes_in_flight, 1, atomic.SeqCst)
+    if in_flight >= MaxConnectorHandshakes {
+      _ = atomic.fetch_sub_u32(&hub.handshakes_in_flight, 1, atomic.SeqCst)
+      net.connection_close(&conn)
+      continue
+    }
     slot_idx: isize = -1
     sync.lock(&hub.conn_lock)
     for i in 0..hub.conn_slots.len {
@@ -944,6 +1075,7 @@ fn hub_accept_loop(hub: *ConnectorHub) {
     }
     sync.unlock(&hub.conn_lock)
     if slot_idx < 0 {
+      _ = atomic.fetch_sub_u32(&hub.handshakes_in_flight, 1, atomic.SeqCst)
       net.connection_close(&conn)
       continue
     }
@@ -956,6 +1088,7 @@ fn hub_accept_loop(hub: *ConnectorHub) {
       s.alloc.thread = posix.spawn<HubConnSlot>(hub_handle_conn, s, .{ stack_size: 256 * 1024 }) catch nil
     }
     if s.alloc.thread == nil {
+      _ = atomic.fetch_sub_u32(&hub.handshakes_in_flight, 1, atomic.SeqCst)
       _ = atomic.fetch_sub_u32(&hub.active_conns, 1, atomic.SeqCst)
       sync.lock(&hub.conn_lock)
       s.in_use = false
@@ -982,6 +1115,9 @@ pub fn start_connector_hub(
   hub.lock = sync.mutex()
   hub.conn_lock = sync.mutex()
   hub.cond = sync.condition()
+  for i in 0..hub.pending.len {
+    hub.pending[i].cond = sync.condition()
+  }
   hub.heartbeat_secs = if heartbeat_secs > 0 { heartbeat_secs } else { DefaultConnectorHeartbeatSecs }
   hub.tls_ctx = tls_ctx
   hub.bind = bind
@@ -989,6 +1125,7 @@ pub fn start_connector_hub(
   hub.listener = listener
   atomic.store_u32(&hub.running, 1, atomic.SeqCst)
   atomic.store_u32(&hub.active_conns, 0, atomic.SeqCst)
+  atomic.store_u32(&hub.handshakes_in_flight, 0, atomic.SeqCst)
   hub.thread = posix.spawn<ConnectorHub>(hub_accept_loop, hub, .{ stack_size: 256 * 1024 }) catch nil
   if hub.thread == nil {
     net.listener_close(&listener)
@@ -1005,7 +1142,18 @@ pub fn stop_connector_hub(hub: *ConnectorHub) {
     if hub.links[i].in_use && hub.links[i].stream != nil { stream_shutdown(hub.links[i].stream) }
   }
   for i in 0..hub.pending.len {
-    if hub.pending[i].in_use { hub.pending[i].done = true }
+    p := &hub.pending[i]
+    if !p.in_use { continue }
+    if p.state == PendingWaiting || p.state == PendingAcking {
+      p.state = PendingRefused
+      p.reason_len = copy_into(p.reason[..], "gateway shutting down")
+      if p.data != nil { stream_shutdown(p.data) }
+      sync.condition_broadcast(&p.cond)
+    } else if p.data != nil {
+      // Shut down the socket so any tunnel/app_proxy handler finishes cleanly and calls
+      // connector_open_done (setting p.done = true) without freeing `p.data` under it.
+      stream_shutdown(p.data)
+    }
   }
   sync.condition_broadcast(&hub.cond)
   sync.unlock(&hub.lock)

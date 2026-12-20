@@ -104,12 +104,23 @@ pub fn tls_stream_read(s: *DoorStream, dst: []u8, timeout_ns: i64) StreamRead!io
   if sess.read_pos >= sess.read_len && timeout_ns >= 0 {
     ev := try socket.wait(s.conn.descriptor, socket.PollReadable, timeout_ns)
     if ev == 0 { return .{ timed_out: true } }
+    _ = socket.receive_timeout(s.conn.descriptor, if timeout_ns > 0 { timeout_ns } else { time.Millisecond }) catch {}
+  } else if timeout_ns < 0 {
+    _ = socket.receive_timeout(s.conn.descriptor, 0) catch {}
   }
-  n := try tls13.read(sess, dst)
+  n := tls13.read(sess, dst) catch err {
+    if timeout_ns >= 0 && socket.would_block(err) { return .{ timed_out: true } }
+    fail err
+  }
   return .{ count: n }
 }
 
-pub fn tls_stream_write_all(s: *DoorStream, data: []const u8) !io.IoErr {
+pub fn tls_stream_write_all_timeout(s: *DoorStream, data: []const u8, timeout_ns: i64) !io.IoErr {
+  limit := if timeout_ns > 0 { timeout_ns } else { 30 * time.Second }
+  _ = socket.send_timeout(s.conn.descriptor, limit) catch {}
+  defer {
+    _ = socket.send_timeout(s.conn.descriptor, 0) catch {}
+  }
   sess := #cast(*tls13.Session, s.tls)
   sent: usize = 0
   for sent < data.len {
@@ -117,6 +128,10 @@ pub fn tls_stream_write_all(s: *DoorStream, data: []const u8) !io.IoErr {
     if n == 0 { fail .System(0) }
     sent += n
   }
+}
+
+pub fn tls_stream_write_all(s: *DoorStream, data: []const u8) !io.IoErr {
+  try tls_stream_write_all_timeout(s, data, 30 * time.Second)
 }
 
 pub fn tls_stream_close_notify(s: *DoorStream) {

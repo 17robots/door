@@ -344,37 +344,59 @@ fn agent_open_thread(ctx: *OpenSlot) {
     if is_v6_literal || allow_has_v6(&agent.cfg.allow) || ips.len == 0 {
       ips6 = dns.lookup_ipv6(host, 5 * time.Second) catch []
     }
-    d := allow_decide_proto(&agent.cfg.allow, host, port, ips, ips6, want_udp)
-    if !d.ok {
+    cands := allow_decide_candidates_proto(&agent.cfg.allow, host, port, ips, ips6, want_udp)
+    if !cands.ok {
       if ips.len == 0 && ips6.len == 0 && agent.cfg.allow.rules.len > 0 {
         open_refuse(ctx, "cannot resolve target host")
       } else {
-        open_refuse(ctx, d.reason)
+        open_refuse(ctx, cands.reason)
       }
       return
     }
     if want_udp {
-      agent_open_udp(ctx, &d, port, &link_held)
+      d0 := AllowDecision{ ok: true, is_v6: cands.addrs[0].is_v6, ip: cands.addrs[0].ip, ip6: cands.addrs[0].ip6 }
+      agent_open_udp(ctx, &d0, port, &link_held)
       return
     }
     empty_c := net.Connection{}
     tconn := empty_c
-    dial_ok := true
+    dial_ok := false
     dialed: str = ""
-    if d.is_v6 {
-      sa6 := socket.ipv6(d.ip6, port, 0)
-      tconn = net.connect_tcp_ipv6(&sa6) catch {
-        dial_ok = false
-        break empty_c
+    // Cap total dial time across all resolved IPs to 10s so unreachable multi-A/AAAA hosts
+    // never stall reconnect/shutdown for 80s while holding `link.users`.
+    dial_start := time.monotonic_ns()
+    dial_budget := 10 * time.Second
+    for ci in 0..cands.count {
+      if agent_stopped(agent) { break }
+      left := dial_budget - (time.monotonic_ns() - dial_start)
+      if left <= 0 { break }
+      rem_cands := cands.count - ci
+      per_try := if rem_cands > 1 && left > 5 * time.Second { 5 * time.Second } else { left }
+      cand := cands.addrs[ci]
+      ok_one := true
+      if cand.is_v6 {
+        sa6 := socket.ipv6(cand.ip6, port, 0)
+        tconn = connect_tcp_ipv6_timeout(&sa6, per_try) catch {
+          ok_one = false
+          break empty_c
+        }
+        if ok_one {
+          dial_ok = true
+          dialed = ipv6_text(cand.ip6)
+          break
+        }
+      } else {
+        sa := socket.ipv4((cand.ip >> 24) & 255, (cand.ip >> 16) & 255, (cand.ip >> 8) & 255, cand.ip & 255, port)
+        tconn = connect_tcp_ipv4_timeout(&sa, per_try) catch {
+          ok_one = false
+          break empty_c
+        }
+        if ok_one {
+          dial_ok = true
+          dialed = ipv4_text(cand.ip)
+          break
+        }
       }
-      dialed = ipv6_text(d.ip6)
-    } else {
-      sa := socket.ipv4((d.ip >> 24) & 255, (d.ip >> 16) & 255, (d.ip >> 8) & 255, d.ip & 255, port)
-      tconn = net.connect_tcp_ipv4(&sa) catch {
-        dial_ok = false
-        break empty_c
-      }
-      dialed = ipv4_text(d.ip)
     }
     if !dial_ok {
       open_refuse(ctx, "target unreachable from the connector")
@@ -395,6 +417,12 @@ fn agent_open_thread(ctx: *OpenSlot) {
     dline := fmt.format_to(dbuf[..], "DOOR-CONN-DATA {} {}\n", ctx.sid, ctx.nonce) catch ""
     stream_write_str(&data, dline) catch {
       open_refuse(ctx, "data connection failed")
+      return
+    }
+    // Wait for gateway ACK so a late/rejected connection never splices error text into the target.
+    ack_buf: [256]u8
+    ack := stream_read_line(&data, ack_buf[..], 10 * time.Second)
+    if !ack.ok || trim_ascii(ack.line) != "OK" {
       return
     }
     // Done with the control link; the session runs on its own data connection.
@@ -438,12 +466,25 @@ fn agent_open_udp(ctx: *OpenSlot, d: *const AllowDecision, port: u16, link_held:
     open_refuse(ctx, "data connection failed")
     return
   }
+  ack_buf: [256]u8
+  ack := stream_read_line(&data, ack_buf[..], 10 * time.Second)
+  if !ack.ok || trim_ascii(ack.line) != "OK" {
+    return
+  }
   _ = atomic.fetch_sub_u32(&ctx.link.users, 1, atomic.SeqCst)
   link_held.* = false
   _ = atomic.fetch_add_u32(&agent.opened, 1, atomic.SeqCst)
   console.println("door connector[{}]: open sid={} target={} ({} udp)", fixed_str(agent.name[..], agent.name_len), ctx.sid, ctx.target, dialed)
   rr := udp_relay(&data, nil, ufd, false)
   console.println("door connector[{}]: closed sid={} datagrams_in={} datagrams_out={} dropped={}", fixed_str(agent.name[..], agent.name_len), ctx.sid, rr.datagrams_in, rr.datagrams_out, rr.dropped)
+}
+
+fn agent_refuse_inline(agent: *ConnectorAgent, link: *AgentLink, sid: str, nonce: str, target: str, reason: str) {
+  _ = atomic.fetch_add_u32(&agent.refused, 1, atomic.SeqCst)
+  console.println("door connector[{}]: refused sid={} target={}: {}", fixed_str(agent.name[..], agent.name_len), sid, target, reason)
+  line_buf: [512]u8
+  line := fmt.format_to(line_buf[..], "REFUSED {} {} {}\n", sid, nonce, reason) catch ""
+  stream_write_str(&link.stream, line) catch {}
 }
 
 fn agent_spawn_open(agent: *ConnectorAgent, link: *AgentLink, sid: str, nonce: str, target: str) {
@@ -457,7 +498,11 @@ fn agent_spawn_open(agent: *ConnectorAgent, link: *AgentLink, sid: str, nonce: s
     }
   }
   sync.unlock(&agent.open_lock)
-  if slot_idx < 0 { return }
+  if slot_idx < 0 {
+    // Reply REFUSED immediately so the gateway fails over without waiting 10s.
+    agent_refuse_inline(agent, link, sid, nonce, target, "connector at capacity")
+    return
+  }
   s := &agent.open_slots[#cast(usize, slot_idx)]
   slot_thread_reset(&s.alloc)
   s.agent = agent
@@ -474,6 +519,7 @@ fn agent_spawn_open(agent: *ConnectorAgent, link: *AgentLink, sid: str, nonce: s
     sync.lock(&agent.open_lock)
     s.in_use = false
     sync.unlock(&agent.open_lock)
+    agent_refuse_inline(agent, link, sid, nonce, target, "connector failed to spawn worker")
   }
 }
 
@@ -676,6 +722,7 @@ fn agent_client_release(agent: *ConnectorAgent) {
 fn agent_client_open(agent: *ConnectorAgent, target: str, transport: str, gw: *DoorStream) str in region {
   id_buf: [16]u8
   id := random_hex_buf(id_buf[..], 8)
+  if id.len != 16 { return "no secure random source available" }
   sync.lock(&agent.lock)
   link := agent.cur
   if link == nil {
@@ -891,7 +938,7 @@ fn agent_ct_udp_loop(ctx: *CtListenCtx) {
         if r.timed_out { continue }
         break
       }
-      if r.count > MaxUdpDatagram { continue }
+      if r.count == 0 || r.count > MaxUdpDatagram { continue }
       if udp_peer_find_and_offer(t, &from, buf[..r.count], now) >= 0 { continue }
       idx := udp_peer_claim(t, &from, now)
       if idx < 0 { continue }

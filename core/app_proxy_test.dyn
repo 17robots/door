@@ -1,6 +1,14 @@
 // Unit tests for the Browser Web App Launcher & HTTP Reverse Proxy (`/app/:target[/*]`).
 
+use "core/sync/atomic"
+use "heap/strings"
+use "std/net"
+use "std/net/http"
+use "std/net/socket"
 use "std/testing"
+use "std/thread/posix"
+use "std/time"
+use sq "vendor/sqlite"
 
 fn test_app_proxy_path_parsing() {
   p1 := parse_app_proxy_path("/app/grafana")
@@ -119,5 +127,225 @@ fn test_ui_sessions_and_jit_approval_store() {
     // Terminating the session cuts access immediately.
     update_session_state(&store, g.session_id, "terminated", 0, 0, "", now) catch {}
     testing.expect(!(has_active_jit_approval(&store, "alice", "prod-web", false, "tok_alice", now) catch false), "terminated JIT session revokes browser access")
+  }
+}
+
+fn test_app_proxy_cookie_isolation_referer_and_csp() {
+  region {
+    // Set-Cookie sanitization blocks door_app_session, __Host-*, Domain, and forces Path=/app/<target>.
+    testing.expect(sanitize_proxy_set_cookie("door_app_session=evil; Path=/", "app-a").len == 0, "door_app_session dropped")
+    testing.expect(sanitize_proxy_set_cookie("__Host-sid=abc; Secure; Path=/", "app-a").len == 0, "__Host- dropped")
+    c := sanitize_proxy_set_cookie("sid=123; Domain=example.com; Path=/; HttpOnly", "app-a")
+    testing.expect(strings.contains(c, "sid=123") && !strings.contains(c, "Domain=") && strings.contains(c, "Path=/app/app-a") && strings.contains(c, "HttpOnly"), c)
+
+    // Cross-target Referer guard blocks /app/app-a -> /app/app-b, allows same-target and /ui.
+    testing.expect(referer_cross_target("https://gw.example/app/app-a/page", "app-b"), "cross-app referer blocked")
+    testing.expect(!referer_cross_target("https://gw.example/app/app-a/page", "app-a"), "same-app referer allowed")
+    testing.expect(!referer_cross_target("https://gw.example/ui", "app-b"), "/ui referer allowed")
+    testing.expect(!referer_cross_target("", "app-b"), "empty referer allowed")
+
+    // Bare /app/<target> detection for trailing-slash redirect.
+    testing.expect(parse_app_proxy_path("/app/grafana").bare, "bare /app/grafana flagged")
+    testing.expect(!parse_app_proxy_path("/app/grafana/").bare, "/app/grafana/ not bare")
+
+    // Web UI CSP uses SHA-256 script hashes (no 'unsafe-inline' in script-src) and no sessionStorage.setItem.
+    csp := door_web_ui_csp()
+    testing.expect(strings.contains(csp, "script-src 'self' 'sha256-"), csp)
+    ss_idx := strings.find(csp, "script-src") catch 0
+    semi := strings.find(csp[ss_idx..], ";") catch csp.len - ss_idx
+    testing.expect(!strings.contains(csp[ss_idx..ss_idx + semi], "unsafe-inline"), csp)
+    ui := door_web_ui_html()
+    testing.expect(!strings.contains(ui, "sessionStorage.setItem"), "no sessionStorage token persistence")
+    testing.expect(strings.contains(ui, "?peek=1"), "UI inspect uses peek=1")
+    testing.expect(!strings.contains(ui, "10.0.0.0/8:1-65535"), "no wide-open allowlist example")
+    testing.expect(!strings.contains(ui, "8444"), "connector fallback port is 9203, not 8444")
+  }
+}
+
+fn test_app_proxy_keep_alive_framing_decisions() {
+  region {
+    r_cl := http.ClientResponse{ raw: #clone(#cast([]const u8, "HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok")), status: 200 }
+    testing.expect(proxy_response_keep_alive("GET", &r_cl), "HTTP/1.1 Content-Length is keep-alive")
+
+    r_chunked := http.ClientResponse{ raw: #clone(#cast([]const u8, "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\nok")), status: 200 }
+    testing.expect(proxy_response_keep_alive("GET", &r_chunked), "HTTP/1.1 chunked is keep-alive")
+
+    r_close := http.ClientResponse{ raw: #clone(#cast([]const u8, "HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: 2\r\n\r\nok")), status: 200 }
+    testing.expect(!proxy_response_keep_alive("GET", &r_close), "Connection: close is not keep-alive")
+
+    r_eof := http.ClientResponse{ raw: #clone(#cast([]const u8, "HTTP/1.1 200 OK\r\n\r\nok")), status: 200 }
+    testing.expect(!proxy_response_keep_alive("GET", &r_eof), "close-delimited response is not keep-alive")
+
+    r_204 := http.ClientResponse{ raw: #clone(#cast([]const u8, "HTTP/1.1 204 No Content\r\n\r\n")), status: 204 }
+    testing.expect(proxy_response_keep_alive("GET", &r_204), "204 No Content is keep-alive")
+
+    r_head := http.ClientResponse{ raw: #clone(#cast([]const u8, "HTTP/1.1 200 OK\r\nContent-Length: 500\r\n\r\n")), status: 200 }
+    testing.expect(proxy_response_keep_alive("HEAD", &r_head), "HEAD with Content-Length is keep-alive")
+
+    r_10_close := http.ClientResponse{ raw: #clone(#cast([]const u8, "HTTP/1.0 200 OK\r\nContent-Length: 2\r\n\r\nok")), status: 200 }
+    testing.expect(!proxy_response_keep_alive("GET", &r_10_close), "HTTP/1.0 defaults to close")
+
+    r_10_ka := http.ClientResponse{ raw: #clone(#cast([]const u8, "HTTP/1.0 200 OK\r\nConnection: keep-alive\r\nContent-Length: 2\r\n\r\nok")), status: 200 }
+    testing.expect(proxy_response_keep_alive("GET", &r_10_ka), "HTTP/1.0 with Connection: keep-alive + CL is keep-alive")
+  }
+}
+
+struct KeepAliveHttpSrv {
+  listener: net.Listener,
+  stop: atomic.AtomicU32,
+  accepts: atomic.AtomicU32,
+  requests: atomic.AtomicU32,
+  close_idle_now: atomic.AtomicU32,
+}
+
+fn keep_alive_http_srv_loop(srv: *KeepAliveHttpSrv) {
+  for atomic.load_u32(&srv.stop, atomic.SeqCst) == 0 {
+    c := net.listener_accept(&srv.listener) catch { break }
+    if atomic.load_u32(&srv.stop, atomic.SeqCst) != 0 {
+      net.connection_close(&c)
+      break
+    }
+    _ = atomic.fetch_add_u32(&srv.accepts, 1, atomic.SeqCst)
+    buf: [4096]u8
+    for atomic.load_u32(&srv.stop, atomic.SeqCst) == 0 {
+      ev := socket.wait(c.descriptor, socket.PollReadable, 20 * time.Millisecond) catch -1
+      if ev < 0 { break }
+      if ev == 0 {
+        if atomic.exchange_u32(&srv.close_idle_now, 0, atomic.SeqCst) != 0 { break }
+        continue
+      }
+      n := net.connection_read(&c, buf[..]) catch 0
+      if n == 0 { break }
+      _ = atomic.fetch_add_u32(&srv.requests, 1, atomic.SeqCst)
+      req_s := #cast(str, buf[..n])
+      if strings.starts_with(req_s, "GET /close ") {
+        _ = net.connection_write(&c, "HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: 6\r\n\r\nclosed") catch {}
+        break
+      } else if strings.starts_with(req_s, "GET /chunked ") {
+        _ = net.connection_write(&c, "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhello\r\n6\r\n-chunk\r\n0\r\n\r\n") catch { break }
+      } else if strings.starts_with(req_s, "HEAD /head ") {
+        _ = net.connection_write(&c, "HTTP/1.1 200 OK\r\nContent-Length: 99\r\n\r\n") catch { break }
+      } else {
+        _ = net.connection_write(&c, "HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok") catch { break }
+      }
+    }
+    net.connection_close(&c)
+  }
+}
+
+fn make_proxy_req(method: str, target: str) http.Request in region {
+  raw := strings.format("{} {} HTTP/1.1\r\nHost: gw.local\r\n\r\n", method, target)
+  return .{ raw: raw, method: method, target: target, path: target, header_length: raw.len }
+}
+
+fn test_app_proxy_upstream_keep_alive_and_connector_reuse() {
+  region {
+    laddr := socket.ipv4(127, 0, 0, 1, 0)
+    listener := net.listen_tcp_ipv4(&laddr, 16) catch {
+      testing.expect(false, "listen failed")
+      return
+    }
+    defer net.listener_close(&listener)
+    uport := listening_port(listener.descriptor, 0)
+    laddr = socket.ipv4(127, 0, 0, 1, uport)
+    up_addr := loopback_addr(uport)
+
+    srv := KeepAliveHttpSrv{ listener: listener }
+    sth := posix.spawn<KeepAliveHttpSrv>(keep_alive_http_srv_loop, &srv, .{ stack_size: 256 * 1024 }) catch nil
+    testing.expect(sth != nil, "upstream HTTP server thread spawned")
+
+    store := open_mem_store()
+    defer close_door_store(&store)
+    st := DoorServerState{ store: &store, lock: sq.gate() }
+    defer app_proxy_pool_close(&st.proxy_pool, st.hub)
+
+    // 1. Direct TCP keep-alive pooling: 8 mixed requests (CL, chunked, HEAD) reuse 1 TCP connection.
+    for i in 0..8 {
+      region scratch {
+        method := if i == 5 { "HEAD" } else { "GET" }
+        path := if i == 2 { "/chunked" } else if i == 5 { "/head" } else { "/ok" }
+        req := make_proxy_req(method, path)
+        up := http.ClientResponse{}
+        dial_failed := false
+        up_err: str = ""
+        ok := app_proxy_do_upstream(&req, &st, "alice", "admin", "webapp", "", up_addr, path, &up, &dial_failed, &up_err)
+        testing.expect(ok && !dial_failed && up.status == 200, up_err)
+        if i == 2 {
+          testing.expect(http.response_body_str(&up) == "hello-chunk", http.response_body_str(&up))
+        } else if i == 5 {
+          testing.expect(up.body.len == 0, "HEAD has empty body")
+        } else {
+          testing.expect(http.response_body_str(&up) == "ok", http.response_body_str(&up))
+        }
+      }
+    }
+    testing.expect(atomic.load_u32(&srv.accepts, atomic.SeqCst) == 1, strings.format("expected 1 pooled TCP dial, got {}", atomic.load_u32(&srv.accepts, atomic.SeqCst)))
+    testing.expect(app_proxy_pool_idle_count(&st.proxy_pool) == 1, "1 idle direct connection pooled")
+
+    // 2. Stale idle socket closed by upstream is detected, evicted, and transparently redialed.
+    atomic.store_u32(&srv.close_idle_now, 1, atomic.SeqCst)
+    time.sleep(60 * time.Millisecond)
+    region retry_mem {
+      req := make_proxy_req("GET", "/after-close")
+      up := http.ClientResponse{}
+      dial_failed := false
+      up_err: str = ""
+      ok := app_proxy_do_upstream(&req, &st, "alice", "admin", "webapp", "", up_addr, "/after-close", &up, &dial_failed, &up_err)
+      testing.expect(ok && up.status == 200 && http.response_body_str(&up) == "ok", up_err)
+    }
+    testing.expect(atomic.load_u32(&srv.accepts, atomic.SeqCst) == 2, "stale socket evicted and redialed")
+
+    // 3. Upstream `Connection: close` response evicts the socket instead of returning it to the pool.
+    region close_mem {
+      req := make_proxy_req("GET", "/close")
+      up := http.ClientResponse{}
+      dial_failed := false
+      up_err: str = ""
+      ok := app_proxy_do_upstream(&req, &st, "alice", "admin", "webapp", "", up_addr, "/close", &up, &dial_failed, &up_err)
+      testing.expect(ok && up.status == 200 && http.response_body_str(&up) == "closed", up_err)
+    }
+    testing.expect(app_proxy_pool_idle_count(&st.proxy_pool) == 0, "Connection: close is not pooled")
+
+    // 4. Connector tunnel reuse: 5 requests over a `via` connector open only 1 connector tunnel.
+    _ = issue_connector_token(&store, "web-conn", "tok-web-conn") catch false
+    hub := start_connector_hub(&store, &st.lock, "127.0.0.1", 0, nil, 1) catch {
+      testing.expect(false, "start_connector_hub failed")
+      return
+    }
+    st.hub = hub
+    runner := #alloc(AgentRunner)
+    ath := start_agent(runner, "tok-web-conn", up_addr, hub.port)
+    testing.expect(wait_link(hub, "web-conn", true), "connector linked up")
+
+    before_accepts := atomic.load_u32(&srv.accepts, atomic.SeqCst)
+    for i in 0..5 {
+      region scratch {
+        path := if i == 3 { "/chunked" } else { "/via-ok" }
+        req := make_proxy_req("GET", path)
+        up := http.ClientResponse{}
+        dial_failed := false
+        up_err: str = ""
+        ok := app_proxy_do_upstream(&req, &st, "alice", "admin", "webapp", "web-conn", up_addr, path, &up, &dial_failed, &up_err)
+        testing.expect(ok && up.status == 200, up_err)
+      }
+    }
+    after_accepts := atomic.load_u32(&srv.accepts, atomic.SeqCst)
+    testing.expect(after_accepts - before_accepts == 1, strings.format("5 via requests reused 1 connector tunnel (got {} accepts)", after_accepts - before_accepts))
+    testing.expect(app_proxy_pool_idle_count(&st.proxy_pool) == 1, "1 idle connector tunnel pooled")
+
+    // Evicting the connector clears its pooled tunnels cleanly before hub shutdown.
+    app_proxy_pool_evict_connector(&st.proxy_pool, hub, "web-conn")
+    testing.expect(app_proxy_pool_idle_count(&st.proxy_pool) == 0, "evict_connector clears idle tunnels")
+
+    connector_agent_stop(&runner.agent)
+    if ath != nil { _ = posix.join(ath) catch {} }
+    app_proxy_pool_close(&st.proxy_pool, hub)
+    stop_connector_hub(hub)
+    st.hub = nil
+
+    atomic.store_u32(&srv.stop, 1, atomic.SeqCst)
+    wake := net.connect_tcp_ipv4(&laddr) catch .{}
+    if wake.descriptor > 0 { net.connection_close(&wake) }
+    if sth != nil { _ = posix.join(sth) catch {} }
   }
 }

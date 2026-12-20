@@ -155,8 +155,8 @@ fn print_command_usage(cmd: str) bool {
     return true
   }
   if cmd == "targets" {
-    console.println("usage: door targets list")
-    console.println("       door targets add <name> <host:port> [--protocol tcp|ssh|postgres|http|udp|tcp+udp] [--roles admin,dba] [--require-approval] [--via c1,c2]")
+    console.println("usage: door targets list [--table]")
+    console.println("       door targets add <name> <host:port> [--protocol tcp|ssh|postgres|redis|http|udp|tcp+udp] [--roles admin,dba] [--description TEXT] [--max-session-secs 3600] [--require-approval] [--no-record] [--via c1,c2]")
     console.println("       door targets rm <name>")
     return true
   }
@@ -175,19 +175,19 @@ fn print_command_usage(cmd: str) bool {
     return true
   }
   if cmd == "sessions" {
-    console.println("usage: door sessions list | kill <id> | recording <id>")
+    console.println("usage: door sessions list [--table] | kill <id> | recording <id>")
     return true
   }
   if cmd == "requests" {
-    console.println("usage: door requests list | show <id> | approve <id> | deny <id>")
+    console.println("usage: door requests list [--table] | show <id> [--peek] | approve <id> | deny <id>")
     return true
   }
   if cmd == "token" {
-    console.println("usage: door token create [--subject S] [--roles R] [--ttl SECS|--no-expiry] | list | revoke <id>")
+    console.println("usage: door token create [--subject S] [--roles R] [--ttl SECS|--no-expiry] | list [--table] | revoke <id>")
     return true
   }
   if cmd == "connector" {
-    console.println("usage: door connector create <name> [--roles R1,R2] | list | revoke <name>")
+    console.println("usage: door connector create <name> [--description TEXT] [--roles R1,R2] | list [--table] | revoke <name>")
     console.println("       door connector roles <name> [R1,R2]     (no roles: remove them all)")
     console.println("       door connector run --gateway HOST:PORT --allow [udp:]CIDR|IP|[IPv6]|HOST:PORTS,... [--token-file F]")
     console.println("                          [--client-tunnels [udp:]TARGET=127.0.0.1:PORT,...] [--ca F | --pin sha256:HEX]")
@@ -310,8 +310,13 @@ fn cmd_completions(args: []const str) i32 {
       "--pin",
       "--protocol",
       "--roles",
+      "--description",
+      "--max-session-secs",
       "--require-approval",
+      "--no-record",
       "--via",
+      "--peek",
+      "--table",
       "--listen-port",
       "--once",
       "--udp",

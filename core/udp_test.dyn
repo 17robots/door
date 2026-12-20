@@ -102,8 +102,12 @@ fn peer_addr(port: u16) socket.Address {
 
 fn test_udp_peer_table_and_limits() {
   region {
+    // UdpPeerTable must not allocate 2 MiB upfront for 64 idle 32 KiB peer buffers.
+    testing.expect(#sizeof(UdpPeerTable) < 64 * 1024, strings.format("UdpPeerTable should stay compact (got {} bytes)", #sizeof(UdpPeerTable)))
+
     t := #alloc(UdpPeerTable)
     udp_peer_table_init(t, -1, 2, 0)
+    defer udp_peer_table_close(t)
     testing.expect(t.idle_ns == DefaultUdpIdleSecs * time.Second, "idle timeout defaults")
     testing.expect(t.max_peers == 2, "a lower peer cap is kept")
 
@@ -115,6 +119,7 @@ fn test_udp_peer_table_and_limits() {
     ia := udp_peer_claim(t, &a, now)
     ib := udp_peer_claim(t, &b, now)
     testing.expect(ia >= 0 && ib >= 0 && ia != ib, "two peers get two slots")
+    testing.expect(t.peers[#cast(usize, ia)].pending_buf.data.len == 0, "pending buffer is not allocated before first datagram")
     testing.expect(udp_peer_find(t, &a) == ia && udp_peer_find(t, &b) == ib, "peers are found by source address and port")
     testing.expect(udp_peer_claim(t, &c, now) < 0, "a third peer is refused at the cap")
     testing.expect(udp_peers_live(t) == 2, "two live peers")
@@ -125,12 +130,13 @@ fn test_udp_peer_table_and_limits() {
     for _ in 0..100 {
       if udp_peer_offer(t, ia, d, now) == UdpOfferQueued { queued += 1 }
     }
+    testing.expect(t.peers[#cast(usize, ia)].pending_buf.data.len == UdpPendingBytes, "pending buffer allocated lazily on first datagram")
     testing.expect(queued == UdpPendingBytes / 1002, strings.format("held {} datagrams while opening", queued))
     testing.expect(udp_peer_offer(t, ia, d, now) == UdpOfferDropped, "past the pending limit datagrams are dropped")
     over := #alloc([]u8, MaxUdpDatagram + 1)
     testing.expect(udp_peer_offer(t, ib, over, now) == UdpOfferDropped, "an oversized datagram is dropped")
     testing.expect(udp_peer_offer(t, ib, "", now) == UdpOfferDropped, "an empty datagram is dropped")
-    testing.expect(t.peers[#cast(usize, ib)].pending_len == 0, "dropped datagrams are not held")
+    testing.expect(t.peers[#cast(usize, ib)].pending_len == 0 && t.peers[#cast(usize, ib)].pending_buf.data.len == 0, "dropped datagrams do not allocate pending buffer")
 
     // A failed authorization frees the slot for the next peer.
     udp_peer_abandon(t, ib)
@@ -149,10 +155,12 @@ fn test_udp_peer_table_and_limits() {
     testing.expect(t.peers[#cast(usize, ia)].state == UdpPeerClosing && t.peers[#cast(usize, ic)].state == UdpPeerReady, "only the quiet peer is closing")
     testing.expect(udp_peer_offer(t, ia, "late", now) == UdpOfferDropped, "a closing peer drops datagrams")
     udp_peer_release(t, #cast(usize, ia))
+    testing.expect(t.peers[#cast(usize, ia)].pending_buf.data.len == 0, "released peer frees its lazy pending buffer")
     testing.expect(udp_peers_finished(t) == 1 && udp_peers_live(t) == 1, "a released peer counts as finished")
 
     t2 := #alloc(UdpPeerTable)
     udp_peer_table_init(t2, -1, 1000, 1000000)
+    defer udp_peer_table_close(t2)
     testing.expect(t2.max_peers == MaxUdpPeers && t2.idle_ns == MaxUdpIdleSecs * time.Second, "peer cap and idle timeout are clamped")
   }
 }

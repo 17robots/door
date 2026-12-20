@@ -175,6 +175,7 @@ fn d_connector_revoke(res: *http.Response, req: *const http.Request, st: *DoorSe
       return
     }
     dropped := hub_drop_connector(st.hub, name)
+    app_proxy_pool_evict_connector(&st.proxy_pool, st.hub, name)
     // Its client sessions end as terminated (and audited); then every tunnel it carries or opened is cut.
     _ = tunnel_recheck_connector_sessions(st.tunnel)
     cut := tunnel_kill_connector(st.tunnel, name)

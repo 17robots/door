@@ -2,11 +2,186 @@
 // `server`, `targets`, `sessions`, `requests`, `token`, `connector`, and `audit`.
 
 use "core/parse"
+use "core/sync/atomic"
 use json "heap/encoding/json"
 use "heap/strings"
 use "std/console"
 use "std/fs"
+use "std/process/signal"
+use "std/thread/posix"
+use "std/time"
 use core "../core"
+
+const UrlHex: str = "0123456789ABCDEF"
+
+// Percent-encodes a single URL path segment so arbitrary CLI args cannot inject `/` or `?`.
+fn url_encode_segment(s: str) str in region {
+  b := strings.make_builder(s.len + 16)
+  for c in s {
+    unreserved := (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') ||
+      c == '-' || c == '_' || c == '.' || c == '~'
+    if unreserved {
+      strings.push_byte(&b, c)
+    } else {
+      strings.push_byte(&b, '%')
+      strings.push_byte(&b, UrlHex[(c >> 4) & 15])
+      strings.push_byte(&b, UrlHex[c & 15])
+    }
+  }
+  return strings.text(&b)
+}
+
+struct CliApiCall {
+  ok: bool,
+  resp: core.NativeHttpResp,
+}
+
+fn cli_api_call(srv: str, tok: str, cert: str, method: str, path: str, body: str) CliApiCall in region {
+  resp := core.door_api_request(srv, tok, cert, method, path, body) catch {
+    console.eprintln("error: cannot reach door gateway at {} ({} {})", srv, method, path)
+    return .{ ok: false }
+  }
+  return .{ ok: true, resp: resp }
+}
+
+fn print_targets_table(body: []const u8) in region {
+  p := json.parse_borrowed_bytes(body) catch {
+    console.println("{}", body)
+    return
+  }
+  arr := json.object_get(p, "targets")
+  if !json.is_array(arr) {
+    console.println("{}", body)
+    return
+  }
+  console.println("NAME\tPROTOCOL\tADDRESS\tROLES\tJIT\tVIA")
+  n := json.count(arr)
+  for i in 0..n {
+    it := json.at(arr, i)
+    name := json.get<str>(it, "name") catch ""
+    proto := json.get<str>(it, "protocol") catch ""
+    addr := json.get<str>(it, "address") catch ""
+    roles := json.get<str>(it, "allowed_roles") catch ""
+    jit := json.get<bool>(it, "require_approval") catch false
+    via := json.get<str>(it, "via") catch ""
+    console.println("{}\t{}\t{}\t{}\t{}\t{}", name, proto, if addr.len > 0 { addr } else { "-" }, if roles.len > 0 { roles } else { "-" }, if jit { "yes" } else { "no" }, if via.len > 0 { via } else { "direct" })
+  }
+}
+
+fn print_sessions_table(body: []const u8) in region {
+  p := json.parse_borrowed_bytes(body) catch {
+    console.println("{}", body)
+    return
+  }
+  arr := json.object_get(p, "sessions")
+  if !json.is_array(arr) {
+    console.println("{}", body)
+    return
+  }
+  console.println("ID\tSUBJECT\tTARGET\tPROTOCOL\tSTATUS\tIN\tOUT\tCONNECTOR")
+  n := json.count(arr)
+  for i in 0..n {
+    it := json.at(arr, i)
+    id := json.get<str>(it, "id") catch ""
+    subj := json.get<str>(it, "subject") catch ""
+    tgt := json.get<str>(it, "target_name") catch ""
+    proto := json.get<str>(it, "protocol") catch ""
+    st := json.get<str>(it, "status") catch ""
+    bin := json.get<i64>(it, "bytes_in") catch 0
+    bout := json.get<i64>(it, "bytes_out") catch 0
+    conn := json.get<str>(it, "connector") catch ""
+    console.println("{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}", id, subj, tgt, proto, st, bin, bout, if conn.len > 0 { conn } else { "direct" })
+  }
+}
+
+fn print_requests_table(body: []const u8) in region {
+  p := json.parse_borrowed_bytes(body) catch {
+    console.println("{}", body)
+    return
+  }
+  arr := json.object_get(p, "requests")
+  if !json.is_array(arr) {
+    console.println("{}", body)
+    return
+  }
+  console.println("ID\tSUBJECT\tTARGET\tSTATUS\tREVIEWER\tREASON")
+  n := json.count(arr)
+  for i in 0..n {
+    it := json.at(arr, i)
+    id := json.get<str>(it, "id") catch ""
+    subj := json.get<str>(it, "subject") catch ""
+    tgt := json.get<str>(it, "target_name") catch ""
+    st := json.get<str>(it, "status") catch ""
+    rev := json.get<str>(it, "reviewer") catch ""
+    reason := json.get<str>(it, "reason") catch ""
+    console.println("{}\t{}\t{}\t{}\t{}\t{}", id, subj, tgt, st, if rev.len > 0 { rev } else { "-" }, reason)
+  }
+}
+
+fn print_tokens_table(body: []const u8) in region {
+  p := json.parse_borrowed_bytes(body) catch {
+    console.println("{}", body)
+    return
+  }
+  arr := json.object_get(p, "tokens")
+  if !json.is_array(arr) {
+    console.println("{}", body)
+    return
+  }
+  console.println("ID\tSUBJECT\tROLES\tSTATUS\tEXPIRES_AT")
+  n := json.count(arr)
+  for i in 0..n {
+    it := json.at(arr, i)
+    id := json.get<str>(it, "id") catch ""
+    subj := json.get<str>(it, "subject") catch ""
+    roles := json.get<str>(it, "roles") catch ""
+    rev := json.get<bool>(it, "revoked") catch false
+    exp := json.get<i64>(it, "expires_at") catch 0
+    console.println("{}\t{}\t{}\t{}\t{}", id, subj, roles, if rev { "revoked" } else { "active" }, exp)
+  }
+}
+
+fn print_connectors_table(body: []const u8) in region {
+  p := json.parse_borrowed_bytes(body) catch {
+    console.println("{}", body)
+    return
+  }
+  arr := json.object_get(p, "connectors")
+  if !json.is_array(arr) {
+    console.println("{}", body)
+    return
+  }
+  console.println("NAME\tSTATUS\tROLES\tCLIENT_SESS\tVERSION\tREMOTE")
+  n := json.count(arr)
+  for i in 0..n {
+    it := json.at(arr, i)
+    name := json.get<str>(it, "name") catch ""
+    st := json.get<str>(it, "status") catch ""
+    roles := json.get<str>(it, "roles") catch ""
+    cs := json.get<i64>(it, "client_sessions") catch 0
+    ver := json.get<str>(it, "version") catch ""
+    rem := json.get<str>(it, "remote_addr") catch ""
+    console.println("{}\t{}\t{}\t{}\t{}\t{}", name, st, if roles.len > 0 { roles } else { "-" }, cs, if ver.len > 0 { ver } else { "-" }, if rem.len > 0 { rem } else { "-" })
+  }
+}
+
+struct ConnectorSignalCtx {
+  agent: *core.ConnectorAgent,
+  sig: *signal.Watch,
+  done: atomic.AtomicU32,
+}
+
+fn connector_signal_loop(ctx: *ConnectorSignalCtx) {
+  for atomic.load_u32(&ctx.done, atomic.SeqCst) == 0 {
+    k := signal.poll(ctx.sig) catch signal.Kind.None
+    if k == .Interrupt || k == .Terminate {
+      console.println("door connector: received signal, shutting down...")
+      core.connector_agent_stop(ctx.agent)
+      return
+    }
+    time.sleep(100 * time.Millisecond)
+  }
+}
 
 fn cmd_server(args: []const str) i32 in region {
   port := port_flag(args, "--port", "9200")
@@ -34,6 +209,10 @@ fn cmd_server(args: []const str) i32 in region {
     return 2
   }
   cport := #cast(u16, cport_i)
+  if port == tport || (cport > 0 && (cport == port || cport == tport)) {
+    console.eprintln("error: --port ({}), --tunnel-port ({}) and --connector-port ({}) must be distinct", port, tport, cport)
+    return 2
+  }
   hb := parse.value<i64>(find_flag(args, "--connector-heartbeat", "10")) catch 0
   if hb < 1 || hb > 300 {
     console.eprintln("error: --connector-heartbeat must be 1-300 seconds")
@@ -52,6 +231,9 @@ fn cmd_server(args: []const str) i32 in region {
     dial_pub = core.fetch_dial_ca_pubkey(dial_addr)
     if dial_pub.len > 0 {
       console.println("door: loaded Ed25519 Root CA public key from dial ({})", dial_addr)
+    } else {
+      console.eprintln("error: failed to fetch Ed25519 Root CA public key from --dial-addr '{}'; pass --dial-ca-pubkey or ensure dial is reachable", dial_addr)
+      return 1
     }
   }
 
@@ -144,30 +326,56 @@ fn cmd_targets(args: []const str) i32 in region {
   tok := resolve_token(args)
   cert := resolve_cert_b64(args)
   if sub == "list" {
-    resp := core.door_api_request(srv, tok, cert, "GET", "/v1/targets", "") catch { return 1 }
-    console.println("{}", resp.body)
-    return if resp.ok { 0 } else { 1 }
+    call := cli_api_call(srv, tok, cert, "GET", "/v1/targets", "")
+    if !call.ok { return 1 }
+    if call.resp.ok && has_flag(args, "--table") {
+      print_targets_table(call.resp.body)
+    } else {
+      console.println("{}", call.resp.body)
+    }
+    return if call.resp.ok { 0 } else { 1 }
   }
   if sub == "add" {
     if args.len < 3 {
-      console.eprintln("usage: door targets add <name> <host:port> [--protocol tcp|ssh|postgres|http|udp|tcp+udp] [--roles admin,dba] [--require-approval] [--via connector1,connector2]")
+      console.eprintln("usage: door targets add <name> <host:port> [--protocol tcp|ssh|postgres|redis|http|udp|tcp+udp] [--roles admin,dba] [--description TEXT] [--max-session-secs 3600] [--require-approval] [--no-record] [--via connector1,connector2]")
       return 2
     }
     proto := find_flag(args, "--protocol", "tcp")
     roles := find_flag(args, "--roles", "admin")
+    desc := find_flag(args, "--description", "")
     via := find_flag(args, "--via", "")
+    max_s := parse.value<i64>(find_flag(args, "--max-session-secs", "3600")) catch -1
+    if max_s < 1 || max_s > core.MaxSessionSecs {
+      console.eprintln("error: --max-session-secs must be between 1 and {}", core.MaxSessionSecs)
+      return 2
+    }
     ra := if has_flag(args, "--require-approval") { "true" } else { "false" }
-    body := strings.format("{{\"name\":{},\"protocol\":{},\"address\":{},\"allowed_roles\":{},\"require_approval\":{},\"record_session\":true,\"via\":{}}}", json.write_string(args[1]), json.write_string(proto), json.write_string(args[2]), json.write_string(roles), ra, json.write_string(via))
-    resp := core.door_api_request(srv, tok, cert, "POST", "/v1/targets", body) catch { return 1 }
-    console.println("{}", resp.body)
-    return if resp.ok { 0 } else { 1 }
+    rec := if has_flag(args, "--no-record") { "false" } else { "true" }
+    body := strings.format(
+      "{{\"name\":{},\"protocol\":{},\"address\":{},\"description\":{},\"max_session_secs\":{},\"allowed_roles\":{},\"require_approval\":{},\"record_session\":{},\"via\":{}}}",
+      json.write_string(args[1]),
+      json.write_string(proto),
+      json.write_string(args[2]),
+      json.write_string(desc),
+      max_s,
+      json.write_string(roles),
+      ra,
+      rec,
+      json.write_string(via),
+    )
+    call := cli_api_call(srv, tok, cert, "POST", "/v1/targets", body)
+    if !call.ok { return 1 }
+    console.println("{}", call.resp.body)
+    return if call.resp.ok { 0 } else { 1 }
   }
   if sub == "rm" && args.len >= 2 {
     body := strings.format("{{\"name\":{}}}", json.write_string(args[1]))
-    resp := core.door_api_request(srv, tok, cert, "POST", "/v1/targets/delete", body) catch { return 1 }
-    console.println("{}", resp.body)
-    return if resp.ok { 0 } else { 1 }
+    call := cli_api_call(srv, tok, cert, "POST", "/v1/targets/delete", body)
+    if !call.ok { return 1 }
+    console.println("{}", call.resp.body)
+    return if call.resp.ok { 0 } else { 1 }
   }
+  console.eprintln("usage: door targets list [--table] | add <name> <host:port> [...] | rm <name>")
   return 2
 }
 
@@ -175,21 +383,30 @@ fn cmd_sessions(args: []const str) i32 in region {
   sub := if args.len > 0 { args[0] } else { "list" }
   srv := resolve_server(args)
   tok := resolve_token(args)
+  cert := resolve_cert_b64(args)
   if sub == "list" {
-    resp := core.door_api_request(srv, tok, "", "GET", "/v1/sessions", "") catch { return 1 }
-    console.println("{}", resp.body)
-    return if resp.ok { 0 } else { 1 }
+    call := cli_api_call(srv, tok, cert, "GET", "/v1/sessions", "")
+    if !call.ok { return 1 }
+    if call.resp.ok && has_flag(args, "--table") {
+      print_sessions_table(call.resp.body)
+    } else {
+      console.println("{}", call.resp.body)
+    }
+    return if call.resp.ok { 0 } else { 1 }
   }
   if sub == "kill" && args.len >= 2 {
-    resp := core.door_api_request(srv, tok, "", "POST", strings.format("/v1/sessions/{}/terminate", args[1]), "{}") catch { return 1 }
-    console.println("{}", resp.body)
-    return if resp.ok { 0 } else { 1 }
+    call := cli_api_call(srv, tok, cert, "POST", strings.format("/v1/sessions/{}/terminate", url_encode_segment(args[1])), "{}")
+    if !call.ok { return 1 }
+    console.println("{}", call.resp.body)
+    return if call.resp.ok { 0 } else { 1 }
   }
   if sub == "recording" && args.len >= 2 {
-    resp := core.door_api_request(srv, tok, "", "GET", strings.format("/v1/sessions/{}/recording", args[1]), "") catch { return 1 }
-    console.println("{}", resp.body)
-    return if resp.ok { 0 } else { 1 }
+    call := cli_api_call(srv, tok, cert, "GET", strings.format("/v1/sessions/{}/recording", url_encode_segment(args[1])), "")
+    if !call.ok { return 1 }
+    console.println("{}", call.resp.body)
+    return if call.resp.ok { 0 } else { 1 }
   }
+  console.eprintln("usage: door sessions list [--table] | kill <id> | recording <id>")
   return 2
 }
 
@@ -197,21 +414,31 @@ fn cmd_requests(args: []const str) i32 in region {
   sub := if args.len > 0 { args[0] } else { "list" }
   srv := resolve_server(args)
   tok := resolve_token(args)
+  cert := resolve_cert_b64(args)
   if sub == "list" {
-    resp := core.door_api_request(srv, tok, "", "GET", "/v1/requests", "") catch { return 1 }
-    console.println("{}", resp.body)
-    return if resp.ok { 0 } else { 1 }
+    call := cli_api_call(srv, tok, cert, "GET", "/v1/requests", "")
+    if !call.ok { return 1 }
+    if call.resp.ok && has_flag(args, "--table") {
+      print_requests_table(call.resp.body)
+    } else {
+      console.println("{}", call.resp.body)
+    }
+    return if call.resp.ok { 0 } else { 1 }
   }
   if sub == "show" && args.len >= 2 {
-    resp := core.door_api_request(srv, tok, "", "GET", strings.format("/v1/requests/{}", args[1]), "") catch { return 1 }
-    console.println("{}", resp.body)
-    return if resp.ok { 0 } else { 1 }
+    suffix := if has_flag(args, "--peek") { "?peek=1" } else { "" }
+    call := cli_api_call(srv, tok, cert, "GET", strings.format("/v1/requests/{}{}", url_encode_segment(args[1]), suffix), "")
+    if !call.ok { return 1 }
+    console.println("{}", call.resp.body)
+    return if call.resp.ok { 0 } else { 1 }
   }
   if (sub == "approve" || sub == "deny") && args.len >= 2 {
-    resp := core.door_api_request(srv, tok, "", "POST", strings.format("/v1/requests/{}/{}", args[1], sub), "{}") catch { return 1 }
-    console.println("{}", resp.body)
-    return if resp.ok { 0 } else { 1 }
+    call := cli_api_call(srv, tok, cert, "POST", strings.format("/v1/requests/{}/{}", url_encode_segment(args[1]), sub), "{}")
+    if !call.ok { return 1 }
+    console.println("{}", call.resp.body)
+    return if call.resp.ok { 0 } else { 1 }
   }
+  console.eprintln("usage: door requests list [--table] | show <id> [--peek] | approve <id> | deny <id>")
   return 2
 }
 
@@ -219,9 +446,10 @@ fn cmd_token(args: []const str) i32 in region {
   sub := if args.len > 0 { args[0] } else { "list" }
   srv := resolve_server(args)
   tok := resolve_token(args)
+  cert := resolve_cert_b64(args)
   if sub == "create" {
     subj := find_flag(args, "--subject", "user")
-    roles := find_flag(args, "--roles", "dba")
+    roles := find_flag(args, "--roles", "viewer")
     ttl_part: str = ""
     if has_flag(args, "--no-expiry") {
       if find_flag(args, "--ttl", "").len > 0 {
@@ -238,24 +466,32 @@ fn cmd_token(args: []const str) i32 in region {
       ttl_part = strings.format("\"ttl_secs\":{}", ttl)
     }
     body := strings.format("{{\"subject\":{},\"roles\":{},{}}}", json.write_string(subj), json.write_string(roles), ttl_part)
-    resp := core.door_api_request(srv, tok, "", "POST", "/v1/tokens", body) catch { return 1 }
-    console.println("{}", resp.body)
-    return if resp.ok { 0 } else { 1 }
+    call := cli_api_call(srv, tok, cert, "POST", "/v1/tokens", body)
+    if !call.ok { return 1 }
+    console.println("{}", call.resp.body)
+    return if call.resp.ok { 0 } else { 1 }
   }
   if sub == "list" {
-    resp := core.door_api_request(srv, tok, "", "GET", "/v1/tokens", "") catch { return 1 }
-    console.println("{}", resp.body)
-    return if resp.ok { 0 } else { 1 }
+    call := cli_api_call(srv, tok, cert, "GET", "/v1/tokens", "")
+    if !call.ok { return 1 }
+    if call.resp.ok && has_flag(args, "--table") {
+      print_tokens_table(call.resp.body)
+    } else {
+      console.println("{}", call.resp.body)
+    }
+    return if call.resp.ok { 0 } else { 1 }
   }
   if sub == "revoke" {
     if args.len < 2 || strings.starts_with(args[1], "--") {
       console.eprintln("usage: door token revoke <token-id>")
       return 2
     }
-    resp := core.door_api_request(srv, tok, "", "POST", strings.format("/v1/tokens/{}/revoke", args[1]), "{}") catch { return 1 }
-    console.println("{}", resp.body)
-    return if resp.ok { 0 } else { 1 }
+    call := cli_api_call(srv, tok, cert, "POST", strings.format("/v1/tokens/{}/revoke", url_encode_segment(args[1])), "{}")
+    if !call.ok { return 1 }
+    console.println("{}", call.resp.body)
+    return if call.resp.ok { 0 } else { 1 }
   }
+  console.eprintln("usage: door token create [--subject S] [--roles R] [--ttl SECS|--no-expiry] | list [--table] | revoke <id>")
   return 2
 }
 
@@ -264,33 +500,47 @@ fn cmd_connector(args: []const str) i32 in region {
   if sub == "run" { return cmd_connector_run(args[1..]) }
   srv := resolve_server(args)
   tok := resolve_token(args)
+  cert := resolve_cert_b64(args)
   if sub == "list" {
-    resp := core.door_api_request(srv, tok, "", "GET", "/v1/connectors", "") catch { return 1 }
-    console.println("{}", resp.body)
-    return if resp.ok { 0 } else { 1 }
+    call := cli_api_call(srv, tok, cert, "GET", "/v1/connectors", "")
+    if !call.ok { return 1 }
+    if call.resp.ok && has_flag(args, "--table") {
+      print_connectors_table(call.resp.body)
+    } else {
+      console.println("{}", call.resp.body)
+    }
+    return if call.resp.ok { 0 } else { 1 }
   }
   if sub == "create" {
     if args.len < 2 || strings.starts_with(args[1], "--") {
-      console.eprintln("usage: door connector create <name> [--roles R1,R2]")
+      console.eprintln("usage: door connector create <name> [--description TEXT] [--roles R1,R2]")
       return 2
     }
-    body := if has_flag(args, "--roles") {
-      strings.format("{{\"name\":{},\"roles\":{}}}", json.write_string(args[1]), json.write_string(find_flag(args, "--roles", "")))
-    } else {
-      strings.format("{{\"name\":{}}}", json.write_string(args[1]))
+    w := json.region_writer(160)
+    json.object_begin(&w)
+    json.field(&w, "name", args[1])
+    if has_flag(args, "--description") {
+      json.field(&w, "description", find_flag(args, "--description", ""))
     }
-    resp := core.door_api_request(srv, tok, "", "POST", "/v1/connectors", body) catch { return 1 }
-    console.println("{}", resp.body)
-    return if resp.ok { 0 } else { 1 }
+    if has_flag(args, "--roles") {
+      json.field(&w, "roles", find_flag(args, "--roles", ""))
+    }
+    json.object_end(&w)
+    body := json.finish(&w) catch "{}"
+    call := cli_api_call(srv, tok, cert, "POST", "/v1/connectors", body)
+    if !call.ok { return 1 }
+    console.println("{}", call.resp.body)
+    return if call.resp.ok { 0 } else { 1 }
   }
   if sub == "revoke" {
     if args.len < 2 || strings.starts_with(args[1], "--") {
       console.eprintln("usage: door connector revoke <name>")
       return 2
     }
-    resp := core.door_api_request(srv, tok, "", "POST", strings.format("/v1/connectors/{}/revoke", args[1]), "{}") catch { return 1 }
-    console.println("{}", resp.body)
-    return if resp.ok { 0 } else { 1 }
+    call := cli_api_call(srv, tok, cert, "POST", strings.format("/v1/connectors/{}/revoke", url_encode_segment(args[1])), "{}")
+    if !call.ok { return 1 }
+    console.println("{}", call.resp.body)
+    return if call.resp.ok { 0 } else { 1 }
   }
   if sub == "roles" {
     if args.len < 2 || strings.starts_with(args[1], "--") {
@@ -299,11 +549,12 @@ fn cmd_connector(args: []const str) i32 in region {
     }
     roles := if args.len >= 3 && !strings.starts_with(args[2], "--") { args[2] } else { "" }
     body := strings.format("{{\"roles\":{}}}", json.write_string(roles))
-    resp := core.door_api_request(srv, tok, "", "POST", strings.format("/v1/connectors/{}/roles", args[1]), body) catch { return 1 }
-    console.println("{}", resp.body)
-    return if resp.ok { 0 } else { 1 }
+    call := cli_api_call(srv, tok, cert, "POST", strings.format("/v1/connectors/{}/roles", url_encode_segment(args[1])), body)
+    if !call.ok { return 1 }
+    console.println("{}", call.resp.body)
+    return if call.resp.ok { 0 } else { 1 }
   }
-  console.eprintln("usage: door connector create <name> [--roles R] | list | revoke <name> | roles <name> [R1,R2] | run ...")
+  console.eprintln("usage: door connector create <name> [--description TEXT] [--roles R] | list [--table] | revoke <name> | roles <name> [R1,R2] | run ...")
   return 2
 }
 
@@ -389,12 +640,26 @@ fn cmd_connector_run(args: []const str) i32 in region {
     }
     console.println("door connector {}: dialing gateway {} (outbound only; listens only on its client tunnels' loopback ports)", core.door_version(), gw)
   }
-  return core.run_connector(agent)
+  sig_watch := signal.watch(.{ interrupt: true, terminate: true }) catch signal.Watch{}
+  defer signal.close(&sig_watch)
+  sig_ctx := ConnectorSignalCtx{ agent: agent, sig: &sig_watch }
+  atomic.store_u32(&sig_ctx.done, 0, atomic.SeqCst)
+  sig_th: *posix.Thread = nil
+  if sig_watch.active {
+    sig_th = posix.spawn<ConnectorSignalCtx>(connector_signal_loop, &sig_ctx, .{ stack_size: 128 * 1024 }) catch nil
+  }
+  rc := core.run_connector(agent)
+  atomic.store_u32(&sig_ctx.done, 1, atomic.SeqCst)
+  if sig_th != nil {
+    _ = posix.join(sig_th) catch {}
+  }
+  return rc
 }
 
 fn cmd_audit(args: []const str) i32 in region {
   srv := resolve_server(args)
   tok := resolve_token(args)
+  cert := resolve_cert_b64(args)
   if args.len > 0 && args[0] == "reanchor" {
     confirm := find_flag(args, "--confirm", "")
     if confirm.len == 0 {
@@ -402,12 +667,14 @@ fn cmd_audit(args: []const str) i32 in region {
       return 2
     }
     body := strings.format("{{\"confirm_head_hash\":{}}}", json.write_string(confirm))
-    rr := core.door_api_request(srv, tok, "", "POST", "/v1/audit/reanchor", body) catch { return 1 }
-    console.println("{}", rr.body)
-    return if rr.ok { 0 } else { 1 }
+    call := cli_api_call(srv, tok, cert, "POST", "/v1/audit/reanchor", body)
+    if !call.ok { return 1 }
+    console.println("{}", call.resp.body)
+    return if call.resp.ok { 0 } else { 1 }
   }
   path := if has_flag(args, "--verify") { "/v1/audit/verify" } else { "/v1/audit" }
-  resp := core.door_api_request(srv, tok, "", "GET", path, "") catch { return 1 }
-  console.println("{}", resp.body)
-  return if resp.ok { 0 } else { 1 }
+  call := cli_api_call(srv, tok, cert, "GET", path, "")
+  if !call.ok { return 1 }
+  console.println("{}", call.resp.body)
+  return if call.resp.ok { 0 } else { 1 }
 }

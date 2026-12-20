@@ -88,6 +88,8 @@ pub struct SessionRecord {
   ended_at: i64,
   // Connector that carried the session ("" for a direct dial).
   connector: str,
+  // Backing token id ("" for Dial-cert or connector-client sessions); revoking it cuts the session.
+  token_id: str,
 }
 
 pub struct AccessRequestRecord {
@@ -213,17 +215,23 @@ pub fn migrate_door_schema(store: *const DoorStore) !io.IoErr {
   try ensure_column(store, "audit_log", "hash_version", "INTEGER NOT NULL DEFAULT 1")
   try ensure_column(store, "targets", "via", "TEXT NOT NULL DEFAULT ''")
   try ensure_column(store, "sessions", "connector", "TEXT NOT NULL DEFAULT ''")
+  try ensure_column(store, "sessions", "token_id", "TEXT NOT NULL DEFAULT ''")
   try exec_sql(store, "CREATE TABLE IF NOT EXISTS connectors (name TEXT PRIMARY KEY, description TEXT NOT NULL DEFAULT '', source TEXT NOT NULL DEFAULT 'api', token_hash TEXT NOT NULL DEFAULT '', revoked INTEGER NOT NULL DEFAULT 0, created_at INTEGER NOT NULL, token_issued_at INTEGER NOT NULL DEFAULT 0, last_seen INTEGER NOT NULL DEFAULT 0, version TEXT NOT NULL DEFAULT '', remote_addr TEXT NOT NULL DEFAULT '')")
   try ensure_column(store, "connectors", "roles", "TEXT NOT NULL DEFAULT ''")
   try ensure_column(store, "connectors", "max_client_sessions", "INTEGER NOT NULL DEFAULT 16")
   try exec_sql(store, "CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT NOT NULL)")
-  try exec_sql(store, "CREATE TABLE IF NOT EXISTS ui_sessions (session_hash TEXT PRIMARY KEY, token_id TEXT NOT NULL, subject TEXT NOT NULL, roles TEXT NOT NULL, via_cert INTEGER NOT NULL DEFAULT 0, cert_targets TEXT NOT NULL DEFAULT '', expires_at INTEGER NOT NULL, created_at INTEGER NOT NULL)")
-  try exec_sql(store, "CREATE INDEX IF NOT EXISTS idx_sessions_subject_created ON sessions(subject, created_at); CREATE INDEX IF NOT EXISTS idx_sessions_status ON sessions(status); CREATE INDEX IF NOT EXISTS idx_access_requests_sub_tgt_st ON access_requests(subject, target_name, status); CREATE INDEX IF NOT EXISTS idx_connectors_token_hash ON connectors(token_hash); CREATE INDEX IF NOT EXISTS idx_ui_sessions_expires ON ui_sessions(expires_at); CREATE INDEX IF NOT EXISTS idx_ui_sessions_token_id ON ui_sessions(token_id); CREATE INDEX IF NOT EXISTS idx_audit_log_subject ON audit_log(subject);")
+  try exec_sql(store, "CREATE TABLE IF NOT EXISTS ui_sessions (session_hash TEXT PRIMARY KEY, token_id TEXT NOT NULL, subject TEXT NOT NULL, roles TEXT NOT NULL, via_cert INTEGER NOT NULL DEFAULT 0, cert_targets TEXT NOT NULL DEFAULT '', expires_at INTEGER NOT NULL, created_at INTEGER NOT NULL, target_name TEXT NOT NULL DEFAULT '')")
+  try ensure_column(store, "ui_sessions", "target_name", "TEXT NOT NULL DEFAULT ''")
+  try exec_sql(store, "CREATE INDEX IF NOT EXISTS idx_sessions_subject_created ON sessions(subject, created_at); CREATE INDEX IF NOT EXISTS idx_sessions_created ON sessions(created_at DESC); CREATE INDEX IF NOT EXISTS idx_sessions_token_id ON sessions(token_id); CREATE INDEX IF NOT EXISTS idx_sessions_status ON sessions(status); CREATE INDEX IF NOT EXISTS idx_access_requests_sub_tgt_st ON access_requests(subject, target_name, status); CREATE INDEX IF NOT EXISTS idx_access_requests_created ON access_requests(created_at DESC); CREATE INDEX IF NOT EXISTS idx_access_requests_via_cert ON access_requests(via_cert); CREATE INDEX IF NOT EXISTS idx_tokens_created ON tokens(created_at DESC); CREATE INDEX IF NOT EXISTS idx_connectors_token_hash ON connectors(token_hash); CREATE INDEX IF NOT EXISTS idx_ui_sessions_expires ON ui_sessions(expires_at); CREATE INDEX IF NOT EXISTS idx_ui_sessions_token_id ON ui_sessions(token_id); CREATE INDEX IF NOT EXISTS idx_audit_log_subject ON audit_log(subject);")
   // Dial-cert callers are identified as `dial:<subject>` so they can never collide with a
-  // token subject. Requests made by a cert (and their JIT sessions) before that are renamed;
-  // other rows cannot be told apart and keep the bare subject. Audit rows are never rewritten.
-  try exec_sql(store, "UPDATE sessions SET subject = 'dial:' || subject WHERE subject NOT LIKE 'dial:%' AND id IN (SELECT session_id FROM access_requests WHERE via_cert = 1 AND session_id != '')")
-  try exec_sql(store, "UPDATE access_requests SET subject = 'dial:' || subject WHERE via_cert = 1 AND subject NOT LIKE 'dial:%'")
+  // token subject. Only run the UPDATE backfill when legacy unprefixed cert rows actually exist.
+  legacy_check := try sq.prepare_str(store.db, "SELECT 1 FROM access_requests WHERE via_cert = 1 AND subject NOT LIKE 'dial:%' LIMIT 1")
+  has_legacy := try sq.next(&legacy_check.statement)
+  sq.finalize(&legacy_check.statement)
+  if has_legacy {
+    try exec_sql(store, "UPDATE sessions SET subject = 'dial:' || subject WHERE subject NOT LIKE 'dial:%' AND id IN (SELECT session_id FROM access_requests WHERE via_cert = 1 AND session_id != '')")
+    try exec_sql(store, "UPDATE access_requests SET subject = 'dial:' || subject WHERE via_cert = 1 AND subject NOT LIKE 'dial:%'")
+  }
   // Trust-on-first-use: anchor the current audit head if no checkpoint exists yet.
   ck_buf: [128]u8
   ck := try read_meta_checkpoint_buf(store, ck_buf[..])
@@ -330,7 +338,7 @@ pub fn delete_target(store: *const DoorStore, name: str) bool!io.IoErr {
 pub fn create_session(store: *const DoorStore, s: *const SessionRecord) !io.IoErr {
   stmt := try cached_stmt(
     store,
-    "INSERT INTO sessions (id, subject, target_name, target_address, protocol, grant_hash, status, reason, bytes_in, bytes_out, recording, expires_at, created_at, ended_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 0, 0, '', ?, ?, 0)",
+    "INSERT INTO sessions (id, subject, target_name, target_address, protocol, grant_hash, status, reason, bytes_in, bytes_out, recording, expires_at, created_at, ended_at, token_id) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 0, 0, '', ?, ?, 0, ?)",
   )
   defer sq.done(stmt)
   try sq.bind_str(stmt, 1, s.id)
@@ -343,16 +351,17 @@ pub fn create_session(store: *const DoorStore, s: *const SessionRecord) !io.IoEr
   try sq.bind_str(stmt, 8, s.reason)
   try sq.bind_i64(stmt, 9, s.expires_at)
   try sq.bind_i64(stmt, 10, s.created_at)
+  try sq.bind_str(stmt, 11, s.token_id)
   _ = try sq.step(stmt)
 }
 
-const SqlGetSession: str = "SELECT id, subject, target_name, target_address, protocol, grant_hash, status, reason, bytes_in, bytes_out, recording, expires_at, created_at, ended_at, connector FROM sessions WHERE id = ?"
-const SqlGetSessionSummary: str = "SELECT id, subject, target_name, target_address, protocol, grant_hash, status, reason, bytes_in, bytes_out, '', expires_at, created_at, ended_at, connector FROM sessions WHERE id = ?"
+const SqlGetSession: str = "SELECT id, subject, target_name, target_address, protocol, grant_hash, status, reason, bytes_in, bytes_out, recording, expires_at, created_at, ended_at, connector, token_id FROM sessions WHERE id = ?"
+const SqlGetSessionSummary: str = "SELECT id, subject, target_name, target_address, protocol, grant_hash, status, reason, bytes_in, bytes_out, '', expires_at, created_at, ended_at, connector, token_id FROM sessions WHERE id = ?"
 const SqlGetSessionStatus: str = "SELECT status FROM sessions WHERE id = ?"
-const SqlListSessionsAll: str = "SELECT id, subject, target_name, target_address, protocol, grant_hash, status, reason, bytes_in, bytes_out, recording, expires_at, created_at, ended_at, connector FROM sessions ORDER BY created_at DESC LIMIT ?"
-const SqlListSessionsBySubject: str = "SELECT id, subject, target_name, target_address, protocol, grant_hash, status, reason, bytes_in, bytes_out, recording, expires_at, created_at, ended_at, connector FROM sessions WHERE subject = ? ORDER BY created_at DESC LIMIT ?"
-const SqlListSessionsSummaryAll: str = "SELECT id, subject, target_name, target_address, protocol, grant_hash, status, reason, bytes_in, bytes_out, '', expires_at, created_at, ended_at, connector FROM sessions ORDER BY created_at DESC LIMIT ?"
-const SqlListSessionsSummaryBySubject: str = "SELECT id, subject, target_name, target_address, protocol, grant_hash, status, reason, bytes_in, bytes_out, '', expires_at, created_at, ended_at, connector FROM sessions WHERE subject = ? ORDER BY created_at DESC LIMIT ?"
+const SqlListSessionsAll: str = "SELECT id, subject, target_name, target_address, protocol, grant_hash, status, reason, bytes_in, bytes_out, recording, expires_at, created_at, ended_at, connector, token_id FROM sessions ORDER BY created_at DESC LIMIT ?"
+const SqlListSessionsBySubject: str = "SELECT id, subject, target_name, target_address, protocol, grant_hash, status, reason, bytes_in, bytes_out, recording, expires_at, created_at, ended_at, connector, token_id FROM sessions WHERE subject = ? ORDER BY created_at DESC LIMIT ?"
+const SqlListSessionsSummaryAll: str = "SELECT id, subject, target_name, target_address, protocol, grant_hash, status, reason, bytes_in, bytes_out, '', expires_at, created_at, ended_at, connector, token_id FROM sessions ORDER BY created_at DESC LIMIT ?"
+const SqlListSessionsSummaryBySubject: str = "SELECT id, subject, target_name, target_address, protocol, grant_hash, status, reason, bytes_in, bytes_out, '', expires_at, created_at, ended_at, connector, token_id FROM sessions WHERE subject = ? ORDER BY created_at DESC LIMIT ?"
 
 pub fn session_is_terminated(store: *const DoorStore, id: str) bool!io.IoErr {
   stmt := try cached_stmt(store, SqlGetSessionStatus)
@@ -379,6 +388,7 @@ fn read_session_row(st: *const sq.Statement) SessionRecord in region {
     created_at: sq.integer(st, 12),
     ended_at: sq.integer(st, 13),
     connector: sq.text_str(st, 14),
+    token_id: sq.text_str(st, 15),
   }
 }
 
@@ -496,6 +506,17 @@ pub fn update_session_state(store: *const DoorStore, id: str, status: str, bytes
   _ = try sq.step(stmt)
 }
 
+// Terminates all authorized or active sessions backed by `token_id`. Returns how many changed.
+pub fn terminate_sessions_for_token(store: *const DoorStore, token_id: str, now: i64) i64!io.IoErr {
+  if token_id.len == 0 { return 0 }
+  stmt := try cached_stmt(store, "UPDATE sessions SET status = 'terminated', ended_at = ? WHERE token_id = ? AND status IN ('authorized', 'active')")
+  defer sq.done(stmt)
+  try sq.bind_i64(stmt, 1, now)
+  try sq.bind_str(stmt, 2, token_id)
+  _ = try sq.step(stmt)
+  return sq.changes(store.db)
+}
+
 // --- JIT Break-Glass Approval Requests ---
 
 pub fn create_access_request(store: *const DoorStore, r: *const AccessRequestRecord) !io.IoErr {
@@ -604,7 +625,7 @@ pub fn upsert_door_token(store: *const DoorStore, id: str, subject: str, roles: 
 
 const SqlLookupToken: str = "SELECT id, subject, roles, token_hash, expires_at, revoked, created_at FROM tokens WHERE token_hash = ?"
 const SqlGetTokenById: str = "SELECT id, subject, roles, token_hash, expires_at, revoked, created_at FROM tokens WHERE id = ?"
-const SqlListTokens: str = "SELECT id, subject, roles, token_hash, expires_at, revoked, created_at FROM tokens ORDER BY created_at DESC"
+const SqlListTokens: str = "SELECT id, subject, roles, token_hash, expires_at, revoked, created_at FROM tokens ORDER BY created_at DESC LIMIT 500"
 
 // Whether token `id` exists, is revoked, and has the hash of `raw_token`.
 fn token_revoked_with_value(store: *const DoorStore, id: str, raw_token: str) bool!io.IoErr {
@@ -614,7 +635,7 @@ fn token_revoked_with_value(store: *const DoorStore, id: str, raw_token: str) bo
   if !(try sq.next(&q.statement)) { return false }
   if sq.integer(&q.statement, 1) == 0 { return false }
   th_buf: [64]u8
-  return sq.borrowed_str(&q.statement, 0) == sha256_hex_str_buf(&th_buf, raw_token)
+  return equal_constant_time_str(sq.borrowed_str(&q.statement, 0), sha256_hex_str_buf(&th_buf, raw_token))
 }
 
 // Installs the configured (`--admin-token` / DOOR_ADMIN_TOKEN) admin token as token id "admin"
@@ -991,6 +1012,16 @@ fn read_meta_checkpoint_buf(store: *const DoorStore, dst: []u8) AuditCheckpoint!
   return parse_audit_checkpoint(fixed_str(dst, n))
 }
 
+fn read_meta_checkpoint_db_buf(db: sq.Database, dst: []u8) AuditCheckpoint!io.IoErr {
+  q := try sq.prepare_str(db, "SELECT value FROM meta WHERE key = 'audit_checkpoint'")
+  defer sq.finalize(&q.statement)
+  if !(try sq.next(&q.statement)) { return .{} }
+  raw := sq.borrowed_str(&q.statement, 0)
+  if raw.len > dst.len { return .{} }
+  n := copy_into(dst, raw)
+  return parse_audit_checkpoint(fixed_str(dst, n))
+}
+
 fn write_meta_checkpoint(store: *const DoorStore, ck: *const AuditCheckpoint) !io.IoErr {
   stmt := try cached_stmt(store, "INSERT INTO meta (key, value) VALUES ('audit_checkpoint', ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value")
   defer sq.done(stmt)
@@ -1039,22 +1070,27 @@ fn read_small_file_buf(path: str, dst: []u8) str!io.IoErr {
 
 // Replaces the anchor file atomically: the checkpoint is written to a sibling temporary
 // file, synced, and renamed over the anchor, so a crash never leaves it half-written.
-fn write_anchor_file(path: str, ck: *const AuditCheckpoint) !io.IoErr {
+// `sync_dir` forces an fsync of the parent directory (used on initial creation and reanchor).
+fn write_anchor_file(path: str, ck: *const AuditCheckpoint, sync_dir: bool) !io.IoErr {
   rnd_buf: [12]u8
   rnd := random_hex_buf(rnd_buf[..], 6)
+  if rnd.len == 0 { fail .Unsupported }
   line_buf: [128]u8
   line := #cast([]const u8, fmt.format_to(line_buf[..], "{} {} {}\n", ck.last_id, ck.count, ck.head_hash) catch "")
+  existed := fs.exists(path)
   if path.len + 5 + rnd.len <= 512 {
     tmp_buf: [512]u8
     tmp := fmt.format_to(tmp_buf[..], "{}.tmp-{}", path, rnd) catch ""
     tx := try fs.atomic_begin(path, tmp)
     defer fs.atomic_abort(&tx)
     try fs.write(&tx.file, line)
-    if fs.exists(path) {
+    if existed {
       _ = fs.preserve_permissions(&tx.file, path) catch {}
     }
     try fs.atomic_commit(&tx)
-    _ = fs.sync_directory(parent_dir_of(path)) catch {}
+    if sync_dir || !existed {
+      _ = fs.sync_directory(parent_dir_of(path)) catch {}
+    }
     return
   }
   region {
@@ -1062,11 +1098,13 @@ fn write_anchor_file(path: str, ck: *const AuditCheckpoint) !io.IoErr {
     tx := try fs.atomic_begin(path, tmp)
     defer fs.atomic_abort(&tx)
     try fs.write(&tx.file, line)
-    if fs.exists(path) {
+    if existed {
       _ = fs.preserve_permissions(&tx.file, path) catch {}
     }
     try fs.atomic_commit(&tx)
-    _ = fs.sync_directory(parent_dir_of(path)) catch {}
+    if sync_dir || !existed {
+      _ = fs.sync_directory(parent_dir_of(path)) catch {}
+    }
   }
 }
 
@@ -1082,6 +1120,9 @@ fn anchor_uninitialised(raw: str) bool {
 pub fn set_audit_anchor_path(store: *DoorStore, path: str) !io.IoErr in region {
   store.audit_anchor_path = #clone(path)
   if path.len == 0 { return }
+  // With an fsynced external anchor file, require FULL SQLite durability so a power loss
+  // cannot roll back the latest WAL commit while leaving the anchor file ahead.
+  _ = sq.execute_str(store.db, "PRAGMA synchronous = FULL;") catch {}
   if fs.exists(path) {
     raw_buf: [256]u8
     raw := try read_small_file_buf(path, raw_buf[..])
@@ -1090,7 +1131,7 @@ pub fn set_audit_anchor_path(store: *DoorStore, path: str) !io.IoErr in region {
   ck_buf: [128]u8
   ck := try read_meta_checkpoint_buf(store, ck_buf[..])
   if !ck.present { ck = try read_audit_head_buf(store, ck_buf[..]) }
-  if ck.present { try write_anchor_file(path, &ck) }
+  if ck.present { try write_anchor_file(path, &ck, true) }
 }
 
 pub fn record_door_audit(store: *const DoorStore, subject: str, action: str, target: str, outcome: str, detail: str) !io.IoErr {
@@ -1153,7 +1194,7 @@ pub fn record_door_audit(store: *const DoorStore, subject: str, action: str, tar
     // A missing or empty file is only (re)created for an empty log; otherwise it was removed
     // or damaged after being anchored, which verify must keep reporting.
     if (anchor_uninitialised(raw) && !prev.present) || checkpoint_is_head(&file_ck, &prev) {
-      write_anchor_file(store.audit_anchor_path, &ck) catch {
+      write_anchor_file(store.audit_anchor_path, &ck, false) catch {
         // The row is committed; the file now lags the head and verify reports it stale.
         console.eprintln("door: warning: failed to update audit anchor file '{}' to audit id {}; `door audit --verify` will report it stale until `door audit reanchor`", store.audit_anchor_path, id)
       }
@@ -1267,11 +1308,89 @@ pub fn verify_door_audit_chain(store: *const DoorStore) AuditVerifyResult in reg
   return r
 }
 
+// Verifies the audit chain over a dedicated read-only SQLite WAL MVCC snapshot so the O(N)
+// SHA-256 scan runs outside `lock` without stalling live requests or writers. When an external
+// anchor file is configured, `lock` is held only for the microsecond snapshot pin + file read
+// so the WAL snapshot and sidecar file are guaranteed to observe the same committed head.
+// Falls back to verifying on `store.db` for `:memory:` stores.
+pub fn verify_door_audit_chain_snapshot(store: *const DoorStore, lock: *sq.Gate) AuditVerifyResult in region {
+  if store.db_path.len == 0 || store.db_path == ":memory:" {
+    if lock != nil { sq.checkout(lock) }
+    vr := verify_door_audit_chain(store)
+    if lock != nil { sq.checkin(lock) }
+    return vr
+  }
+  ro_db := sq.open_str_with_options(store.db_path, .{ caller_serialized: true }) catch {
+    return .{ ok: false, checkpoint: "none", error: "failed to open read-only audit snapshot" }
+  }
+  defer sq.close(ro_db)
+  _ = sq.busy_timeout(ro_db, 5000) catch {}
+  sq.execute_str(ro_db, "PRAGMA query_only = ON;") catch {
+    return .{ ok: false, checkpoint: "none", error: "failed to configure read-only audit snapshot" }
+  }
+  sq.begin(ro_db, sq.TransactionMode.Deferred) catch {
+    return .{ ok: false, checkpoint: "none", error: "failed to start audit snapshot transaction" }
+  }
+  defer sq.rollback(ro_db) catch {}
+
+  meta_buf: [128]u8
+  anchor_buf: [256]u8
+  meta_ok := true
+  meta_ck := AuditCheckpoint{}
+  raw_anchor: str = ""
+  if store.audit_anchor_path.len > 0 && lock != nil {
+    sq.checkout(lock)
+    meta_ck = read_meta_checkpoint_db_buf(ro_db, meta_buf[..]) catch {
+      meta_ok = false
+      break .{}
+    }
+    raw_anchor = read_small_file_buf(store.audit_anchor_path, anchor_buf[..]) catch ""
+    sq.checkin(lock)
+  } else {
+    meta_ck = read_meta_checkpoint_db_buf(ro_db, meta_buf[..]) catch {
+      meta_ok = false
+      break .{}
+    }
+    if store.audit_anchor_path.len > 0 {
+      raw_anchor = read_small_file_buf(store.audit_anchor_path, anchor_buf[..]) catch ""
+    }
+  }
+  if !meta_ok {
+    return .{ ok: false, checkpoint: "none", error: "failed to read audit checkpoint" }
+  }
+
+  meta := CheckpointProbe{ ck: meta_ck }
+  file := CheckpointProbe{}
+  label := if meta_ck.present { "meta" } else { "none" }
+  anchor_problem: str = ""
+  anchor_uninit := false
+  if store.audit_anchor_path.len > 0 {
+    file.ck = parse_audit_checkpoint(raw_anchor)
+    if file.ck.present {
+      label = if meta_ck.present { "meta+file" } else { "file" }
+    } else {
+      anchor_uninit = anchor_uninitialised(raw_anchor)
+      anchor_problem = strings.format("audit anchor file '{}' is missing, empty or unreadable", store.audit_anchor_path)
+    }
+  }
+  r := verify_audit_rows_db(ro_db, &meta, &file, label)
+  if anchor_problem.len > 0 {
+    if anchor_uninit && r.ok && r.checked == 0 && !meta_ck.present { return r }
+    r.ok = false
+    r.error = if r.error.len > 0 { strings.format("{}; {}", r.error, anchor_problem) } else { anchor_problem }
+  }
+  return r
+}
+
 // Walks the whole hash chain, comparing it against the `meta` and `file` checkpoints.
 // Uses borrowed SQLite text and streaming SHA-256 so verifying arbitrarily large logs
 // performs zero heap allocations per row.
 fn verify_audit_rows(store: *const DoorStore, meta: *CheckpointProbe, file: *CheckpointProbe, label: str) AuditVerifyResult in region {
-  q := sq.prepare_str(store.db, "SELECT id, subject, action, target, outcome, detail, created_at, prev_hash, entry_hash, hash_version FROM audit_log ORDER BY id ASC") catch {
+  return verify_audit_rows_db(store.db, meta, file, label)
+}
+
+fn verify_audit_rows_db(db: sq.Database, meta: *CheckpointProbe, file: *CheckpointProbe, label: str) AuditVerifyResult in region {
+  q := sq.prepare_str(db, "SELECT id, subject, action, target, outcome, detail, created_at, prev_hash, entry_hash, hash_version FROM audit_log ORDER BY id ASC") catch {
     return .{ ok: false, checkpoint: label, error: "failed to query audit_log" }
   }
   defer sq.finalize(&q.statement)
@@ -1374,7 +1493,7 @@ pub fn reanchor_door_audit(store: *const DoorStore, confirm_head: str, subject: 
     return .{ ok: false, error: "failed to write the audit checkpoint" }
   }
   if store.audit_anchor_path.len > 0 {
-    write_anchor_file(store.audit_anchor_path, &head) catch {
+    write_anchor_file(store.audit_anchor_path, &head, true) catch {
       return .{ ok: false, error: strings.format("failed to write the audit anchor file '{}'", store.audit_anchor_path) }
     }
   }
@@ -1398,6 +1517,8 @@ pub struct UiSessionRecord {
   cert_targets: str,
   expires_at: i64,
   created_at: i64,
+  // Optional single-target scope ("" = any target allowed by RBAC/cert; non-empty = only that target).
+  target_name: str,
 }
 
 fn prune_expired_ui_sessions(store: *const DoorStore, now: i64) !io.IoErr {
@@ -1418,6 +1539,20 @@ pub fn create_ui_session(
   cert_targets: str,
   ttl_secs: i64,
 ) i64!io.IoErr {
+  return try create_ui_session_scoped(store, raw_cookie, token_id, subject, roles, via_cert, cert_targets, "", ttl_secs)
+}
+
+pub fn create_ui_session_scoped(
+  store: *const DoorStore,
+  raw_cookie: str,
+  token_id: str,
+  subject: str,
+  roles: str,
+  via_cert: bool,
+  cert_targets: str,
+  target_name: str,
+  ttl_secs: i64,
+) i64!io.IoErr {
   if raw_cookie.len == 0 || ttl_secs <= 0 || ttl_secs > MaxSessionSecs { fail .InvalidInput }
   now := now_unix_secs()
   exp := now + ttl_secs
@@ -1425,7 +1560,7 @@ pub fn create_ui_session(
   vc: i64 = if via_cert { 1 } else { 0 }
   ch_buf: [64]u8
   ch := sha256_hex_str_buf(&ch_buf, raw_cookie)
-  stmt := try cached_stmt(store, "INSERT INTO ui_sessions (session_hash, token_id, subject, roles, via_cert, cert_targets, expires_at, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)")
+  stmt := try cached_stmt(store, "INSERT INTO ui_sessions (session_hash, token_id, subject, roles, via_cert, cert_targets, expires_at, created_at, target_name) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)")
   defer sq.done(stmt)
   try sq.bind_str(stmt, 1, ch)
   try sq.bind_str(stmt, 2, token_id)
@@ -1435,13 +1570,14 @@ pub fn create_ui_session(
   try sq.bind_str(stmt, 6, cert_targets)
   try sq.bind_i64(stmt, 7, exp)
   try sq.bind_i64(stmt, 8, now)
+  try sq.bind_str(stmt, 9, target_name)
   _ = try sq.step(stmt)
   return exp
 }
 
 pub fn lookup_ui_session_by_hash(store: *const DoorStore, cookie_hash: str) UiSessionRecord!io.IoErr in region {
   if cookie_hash.len == 0 { fail .PermissionDenied }
-  stmt := try cached_stmt(store, "SELECT session_hash, token_id, subject, roles, via_cert, cert_targets, expires_at, created_at FROM ui_sessions WHERE session_hash = ?")
+  stmt := try cached_stmt(store, "SELECT session_hash, token_id, subject, roles, via_cert, cert_targets, expires_at, created_at, target_name FROM ui_sessions WHERE session_hash = ?")
   defer sq.done(stmt)
   try sq.bind_str(stmt, 1, cookie_hash)
   if !(try sq.next(stmt)) { fail .PermissionDenied }
@@ -1454,6 +1590,7 @@ pub fn lookup_ui_session_by_hash(store: *const DoorStore, cookie_hash: str) UiSe
     cert_targets: sq.text_str(stmt, 5),
     expires_at: sq.integer(stmt, 6),
     created_at: sq.integer(stmt, 7),
+    target_name: sq.text_str(stmt, 8),
   }
   sq.done(stmt)
   if rec.expires_at <= now_unix_secs() {
@@ -1482,6 +1619,38 @@ pub fn delete_ui_session(store: *const DoorStore, raw_cookie: str) !io.IoErr {
   if raw_cookie.len == 0 { return }
   ch_buf: [64]u8
   try delete_ui_session_by_hash(store, sha256_hex_str_buf(&ch_buf, raw_cookie))
+}
+
+pub fn list_ui_session_targets_for_token(store: *const DoorStore, token_id: str) []str!io.IoErr in region {
+  if token_id.len == 0 { return [] }
+  stmt := try cached_stmt(store, "SELECT DISTINCT target_name FROM ui_sessions WHERE token_id = ? AND target_name != '' LIMIT 32")
+  defer sq.done(stmt)
+  try sq.bind_str(stmt, 1, token_id)
+  out := #alloc([]str, 32)
+  n: usize = 0
+  for try sq.next(stmt) {
+    if n < out.len {
+      out[n] = sq.text_str(stmt, 0)
+      n += 1
+    }
+  }
+  return out[..n]
+}
+
+pub fn list_ui_session_targets_for_subject(store: *const DoorStore, subject: str) []str!io.IoErr in region {
+  if subject.len == 0 { return [] }
+  stmt := try cached_stmt(store, "SELECT DISTINCT target_name FROM ui_sessions WHERE subject = ? AND target_name != '' LIMIT 32")
+  defer sq.done(stmt)
+  try sq.bind_str(stmt, 1, subject)
+  out := #alloc([]str, 32)
+  n: usize = 0
+  for try sq.next(stmt) {
+    if n < out.len {
+      out[n] = sq.text_str(stmt, 0)
+      n += 1
+    }
+  }
+  return out[..n]
 }
 
 pub fn delete_ui_sessions_for_token(store: *const DoorStore, token_id: str) !io.IoErr {

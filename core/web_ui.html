@@ -56,11 +56,11 @@
       <span id="login-ver" class="ver">gateway</span>
     </div>
     <h2>Sign in to door</h2>
-    <p>Enter your bearer token (<code>drt1...</code> or the gateway admin token) to open private tunnels and manage access.</p>
+    <p>Enter your bearer token (<code>drt1...</code> or the gateway admin token) or paste a Dial Ed25519 access certificate JSON to open private tunnels and manage access.</p>
     <form id="form-login" class="stack">
       <label class="field">
-        <span>Bearer Token</span>
-        <input id="inp-token" type="password" autocomplete="off" placeholder="drt1..." required />
+        <span>Bearer Token or Dial Certificate JSON</span>
+        <input id="inp-token" type="password" autocomplete="off" placeholder="drt1... or {&quot;payload_b64&quot;:...}" required />
       </label>
       <button type="submit" class="btn primary">Connect to Gateway</button>
       <div id="login-err" class="error hidden"></div>
@@ -508,7 +508,7 @@
                 </label>
                 <label class="field">
                   <span>Roles (CSV) *</span>
-                  <input id="tk-roles" type="text" value="dba" placeholder="dba,sre" required />
+                  <input id="tk-roles" type="text" value="viewer" placeholder="viewer,dba,sre" required />
                 </label>
                 <label class="field">
                   <span>TTL (seconds)</span>
@@ -553,7 +553,7 @@
             <div class="banner-sub" id="audit-banner-sub">Click "Verify Chain" to cryptographically validate every audit log entry and checkpoint.</div>
           </div>
           <div class="row">
-            <button type="button" class="btn sm primary" data-act="audit-verify">Verify Chain</button>
+            <button type="button" id="btn-audit-verify" class="btn sm primary" data-act="audit-verify">Verify Chain</button>
             <button type="button" id="btn-audit-reanchor" class="btn sm danger" data-act="audit-reanchor-open">Re-anchor Chain</button>
           </div>
         </div>
@@ -585,6 +585,7 @@
                 <option value="all">All outcomes</option>
                 <option value="ok">ok</option>
                 <option value="denied">denied</option>
+                <option value="failed">failed</option>
                 <option value="pending">pending</option>
               </select>
               <input id="aud-search" class="search-input" type="text" data-shortcut-search placeholder="Filter audit log… (/)" />
@@ -618,7 +619,12 @@
 
 <script src="/ui/console.js"></script>
 <script>
+(function () {
 "use strict";
+
+// Clear any legacy token stored in sessionStorage so proxied apps on the same origin
+// can never read gateway credentials from web storage.
+try { sessionStorage.removeItem("door_token"); } catch (_) {}
 
 const TAB_TITLES = {
   targets: "Targets",
@@ -644,8 +650,10 @@ function loadUiMode() {
   return "simple";
 }
 
+// Credentials live strictly inside this closure (never sessionStorage / localStorage / window).
 const state = {
-  token: sessionStorage.getItem("door_token") || "",
+  token: "",
+  certB64: "",
   uiMode: loadUiMode(),
   tab: "targets",
   health: null,
@@ -657,6 +665,7 @@ const state = {
   tokens: null,
   audit: [],
   lastVerify: null,
+  pollTimer: null,
   targetSearch: "",
   reqFilter: "all",
   sessFilter: "all",
@@ -672,11 +681,16 @@ const fmtDuration = KitUI.fmtDuration;
 const toast = KitUI.toast;
 const copyText = KitUI.copyText;
 
+function hasAuth() {
+  return !!(state.token || state.certB64);
+}
+
 function pendingRequestCount() {
   return (state.requests || []).filter(function (r) { return r.status === "pending"; }).length;
 }
 
 function isTabVisible(name) {
+  if (name === "connectors" && !isAdmin()) return false;
   if (state.uiMode === "full") return true;
   if (name === "targets" || name === "sessions") return true;
   if (name === "requests") return pendingRequestCount() > 0;
@@ -709,6 +723,7 @@ function setUiMode(mode) {
 async function apiRaw(method, path, body) {
   const headers = {};
   if (state.token) headers["Authorization"] = "Bearer " + state.token;
+  if (state.certB64) headers["X-Door-Cert"] = state.certB64;
   const opts = { method: method, headers: headers };
   if (body !== undefined) {
     headers["Content-Type"] = "application/json";
@@ -768,34 +783,66 @@ async function loadPublicHealth() {
   }
 }
 
+function encodeUtf8Base64(s) {
+  const bytes = new TextEncoder().encode(s);
+  let bin = "";
+  for (let i = 0; i < bytes.length; i++) bin += String.fromCharCode(bytes[i]);
+  return btoa(bin);
+}
+
 async function doLogin(ev) {
   ev.preventDefault();
   const errEl = document.getElementById("login-err");
   errEl.classList.add("hidden");
-  const tok = document.getElementById("inp-token").value.trim();
-  if (!tok) return;
-  state.token = tok;
+  const cred = document.getElementById("inp-token").value.trim();
+  if (!cred) return;
+  if (cred.startsWith("{")) {
+    state.token = "";
+    state.certB64 = encodeUtf8Base64(cred);
+  } else {
+    state.token = cred;
+    state.certB64 = "";
+  }
   try {
     const who = await api("GET", "/v1/whoami");
     state.whoami = who;
-    sessionStorage.setItem("door_token", tok);
     document.getElementById("inp-token").value = "";
     enterApp();
   } catch (e) {
     state.token = "";
+    state.certB64 = "";
     errEl.textContent = "Authentication failed: " + e.message;
     errEl.classList.remove("hidden");
   }
 }
 
+function stopAutoPoll() {
+  if (state.pollTimer) {
+    clearInterval(state.pollTimer);
+    state.pollTimer = null;
+  }
+}
+
+function startAutoPoll() {
+  stopAutoPoll();
+  state.pollTimer = setInterval(function () {
+    if (!hasAuth() || document.hidden) return;
+    if (state.tab === "sessions" || state.tab === "requests") {
+      refreshAll();
+    }
+  }, 10000);
+}
+
 function logout() {
-  if (state.token) {
+  stopAutoPoll();
+  if (hasAuth()) {
     apiRaw("POST", "/v1/ui/logout", {}).catch(function () {});
   } else {
     fetch("/v1/ui/logout", { method: "POST" }).catch(function () {});
   }
-  sessionStorage.removeItem("door_token");
+  try { sessionStorage.removeItem("door_token"); } catch (_) {}
   state.token = "";
+  state.certB64 = "";
   state.whoami = null;
   document.getElementById("view-app").classList.add("hidden");
   document.getElementById("view-login").classList.remove("hidden");
@@ -815,6 +862,7 @@ function enterApp() {
   syncUiMode();
   switchTab(state.tab);
   refreshAll();
+  startAutoPoll();
 }
 
 function renderChrome() {
@@ -848,12 +896,15 @@ function renderChrome() {
     }
   }
 
-  // Toggle admin-only creation panels
+  // Toggle admin-only creation panels and audit verification actions
   const admin = isAdmin();
   document.getElementById("target-form-panel").classList.toggle("hidden", !admin);
   document.getElementById("conn-form-panel").classList.toggle("hidden", !admin);
   document.getElementById("token-form-panel").classList.toggle("hidden", !admin);
+  document.getElementById("btn-audit-verify").classList.toggle("hidden", !admin);
   document.getElementById("btn-audit-reanchor").classList.toggle("hidden", !admin);
+  const audBanner = document.getElementById("audit-banner");
+  if (audBanner) audBanner.classList.toggle("hidden", !admin);
 
   // Sidebar badges
   document.getElementById("cnt-targets").textContent = String(state.targets.length);
@@ -888,6 +939,10 @@ function renderChrome() {
   syncUiMode();
 }
 
+function shQuote(s) {
+  return /^[A-Za-z0-9._:@/-]+$/.test(s) ? s : "'" + String(s).replace(/'/g, "'\\''") + "'";
+}
+
 function renderTargets() {
   const all = state.targets || [];
   const q = state.targetSearch.trim().toLowerCase();
@@ -917,32 +972,34 @@ function renderTargets() {
       '<button type="button" class="btn sm" data-act="clear-target-search">Clear Search</button></div>';
 
   document.getElementById("tbl-targets").innerHTML = filtered.map(function (t) {
-    const cmd = "door connect " + t.name + dialFlag;
+    const udpFlag = t.protocol === "udp" ? " --udp" : "";
+    const cmd = "door connect " + shQuote(t.name) + udpFlag + dialFlag;
     const viaHtml = t.via ? '<div class="faint">via ' + esc(t.via.split(",").join(", ")) + "</div>" : "";
     const descHtml = t.description ? '<div class="target-desc" title="' + esc(t.description) + '">' + esc(t.description) + "</div>" : "";
     const srcBadge = t.source === "config" ? '<span class="badge">config</span>' : "";
-    const rolesHtml = (t.allowed_roles || "*").split(",").map(function (r) {
-      return '<span class="badge">' + esc(r.trim()) + "</span>";
-    }).join("");
+    const roleList = (t.allowed_roles || "").split(",").map(function (r) { return r.trim(); }).filter(Boolean);
+    const rolesHtml = roleList.length > 0
+      ? roleList.map(function (r) { return '<span class="badge">' + esc(r) + "</span>"; }).join("")
+      : (admin ? '<span class="badge bad" title="Empty allowlist denies all callers">deny all</span>' : '<span class="faint">—</span>');
     const policyHtml =
       '<div class="policy-cell">' +
       (t.require_approval ? '<span class="badge warn">JIT</span>' : '<span class="badge ok">direct</span>') +
       (t.record_session ? '<span class="badge info">rec</span>' : "") +
       '<span class="faint">' + esc(fmtDuration(t.max_session_secs || 3600)) + "</span>" +
       "</div>";
-    const isHttp = t.protocol === "http" || t.protocol === "https";
+    const isHttp = t.protocol === "http";
     const delTitle = t.source === "config" ? ' title="Declared in config (re-added on server restart)"' : "";
 
     return "<tr>" +
       '<td><div class="target-name-row mono"><b>' + esc(t.name) + "</b>" + srcBadge + "</div>" + descHtml + "</td>" +
       '<td><span class="badge">' + esc(t.protocol) + "</span></td>" +
-      '<td class="mono addr-cell">' + esc(t.address) + viaHtml + "</td>" +
+      '<td class="mono addr-cell">' + (t.address ? esc(t.address) : '<span class="faint">—</span>') + viaHtml + "</td>" +
       '<td><div class="role-pills">' + rolesHtml + "</div></td>" +
       "<td>" + policyHtml + "</td>" +
       '<td class="cmd-cell"><button type="button" class="cmd-pill" title="Click to copy command" data-act="copy-val" data-label="command" data-val="' + esc(cmd) + '">' + esc(cmd) + "</button></td>" +
       '<td class="actions-td"><div class="actions-cell">' +
         (isHttp ? '<button type="button" class="btn xs soft" data-act="target-open-app" data-name="' + esc(t.name) + '">Open App</button>' : "") +
-        '<button type="button" class="btn xs" data-act="target-authz" data-name="' + esc(t.name) + '">Authorize</button>' +
+        '<button type="button" class="btn xs" data-act="target-authz" data-name="' + esc(t.name) + '">' + (t.require_approval && !admin ? "Request JIT" : "Authorize") + "</button>" +
         (admin ? '<button type="button" class="btn xs ghost" data-act="target-edit" data-name="' + esc(t.name) + '">Edit</button>' : "") +
         (admin ? '<button type="button" class="btn xs ghost-danger"' + delTitle + ' data-act="target-del" data-name="' + esc(t.name) + '">Delete</button>' : "") +
       "</div></td>" +
@@ -1045,7 +1102,9 @@ function renderConnectors() {
     let acts = "";
     if (admin) {
       acts += '<button type="button" class="btn xs ghost" data-act="conn-roles" data-name="' + esc(c.name) + '">Edit Roles</button>';
-      if (c.status !== "revoked" && c.status !== "no token") {
+      if (c.status === "revoked" || c.status === "no token") {
+        acts += '<button type="button" class="btn xs soft" data-act="conn-mint" data-name="' + esc(c.name) + '">Mint Token</button>';
+      } else {
         acts += '<button type="button" class="btn xs ghost-danger" data-act="conn-revoke" data-name="' + esc(c.name) + '">Revoke</button>';
       }
     }
@@ -1199,7 +1258,7 @@ function renderAudit() {
 }
 
 async function refreshAll() {
-  if (!state.token) return;
+  if (!hasAuth()) return;
   try {
     const [h, who, tgts, sess, reqs, aud] = await Promise.all([
       api("GET", "/v1/health"),
@@ -1342,11 +1401,12 @@ function openAuthzPanel(name) {
 async function openAppTarget(name) {
   if (!name) return;
   try {
-    await api("POST", "/v1/ui/session", {});
+    // Scope the browser cookie strictly to this single target.
+    await api("POST", "/v1/ui/session", { target: name });
     const url = "/app/" + encodeURIComponent(name) + "/";
-    const win = window.open(url, "_blank", "noopener");
+    const win = window.open(url, "_blank", "noopener,noreferrer");
     if (!win) {
-      toast("Popup blocked — open " + url + " directly");
+      toast("Popup blocked — allow popups for this gateway or open " + url + " in a new tab");
     }
   } catch (e) {
     toast("Open App failed: " + e.message);
@@ -1363,21 +1423,30 @@ async function submitAuthorize(ev) {
     const r = await api("POST", "/v1/sessions/authorize", { target: target, reason: reason });
     resEl.classList.remove("hidden");
     if (r.pending_approval) {
+      const cliCmd = "door connect " + shQuote(target) + " --request " + shQuote(r.request_id);
       resEl.innerHTML =
-        '<div class="banner">' +
-        '<div><div class="banner-title">JIT Approval Requested (' + esc(r.request_id) + ")</div>" +
-        '<div class="banner-sub">Target <code>' + esc(r.target) + "</code> requires break-glass approval before a tunnel grant is minted.</div></div>" +
-        '<button type="button" class="btn sm primary" data-act="goto-tab" data-tab="requests">View JIT Approvals</button>' +
-        "</div>";
+        '<div class="banner"><div class="secret-block">' +
+        '<div class="banner-title">JIT Approval Requested (' + esc(r.request_id) + ")</div>" +
+        '<div class="banner-sub">Target <code>' + esc(r.target) + "</code> requires break-glass approval. Once approved, connect with:</div>" +
+        '<div class="secret-row">' +
+          '<div id="authz-jit-cmd" class="secret-val">' + esc(cliCmd) + "</div>" +
+          '<button type="button" class="btn sm primary" data-act="copy-el" data-el="authz-jit-cmd">Copy Command</button>' +
+          '<button type="button" class="btn sm" data-act="goto-tab" data-tab="requests">View JIT Approvals</button>' +
+        "</div></div></div>";
       toast("Created JIT request " + r.request_id);
     } else if (r.authorized) {
+      const cliCmd = "door connect " + shQuote(target);
       resEl.innerHTML =
         '<div class="banner ok"><div class="secret-block">' +
         '<div class="banner-title">Session Authorized — ' + esc(r.session_id) + "</div>" +
         '<div class="banner-sub">Protocol: <code>' + esc(r.protocol) + "</code> · Tunnel port: <code>:" + esc(r.tunnel_port) + "</code> · Expires: " + esc(fmtTime(r.expires_at)) + "</div>" +
         '<div class="secret-row">' +
+          '<div id="authz-cli-val" class="secret-val">' + esc(cliCmd) + "</div>" +
+          '<button type="button" class="btn sm primary" data-act="copy-el" data-el="authz-cli-val">Copy CLI Command</button>' +
+        "</div>" +
+        '<div class="secret-row">' +
           '<div id="authz-grant-val" class="secret-val">' + esc(r.grant_token) + "</div>" +
-          '<button type="button" class="btn sm primary" data-act="copy-el" data-el="authz-grant-val">Copy Grant</button>' +
+          '<button type="button" class="btn sm ghost" data-act="copy-el" data-el="authz-grant-val">Copy Raw Grant</button>' +
         "</div>" +
         "</div></div>";
       toast("Authorized session " + r.session_id);
@@ -1391,9 +1460,10 @@ async function submitAuthorize(ev) {
 
 // --- JIT Request Actions ---
 
-async function inspectRequest(id) {
+async function inspectRequest(id, pickup) {
   try {
-    const r = await api("GET", "/v1/requests/" + encodeURIComponent(id));
+    const path = "/v1/requests/" + encodeURIComponent(id) + (pickup ? "" : "?peek=1");
+    const r = await api("GET", path);
     document.getElementById("req-detail-title").textContent = "Request Details — " + r.id;
     const stCls = r.status === "approved" ? "ok" : (r.status === "pending" ? "warn" : "bad");
     let extra = "";
@@ -1405,6 +1475,17 @@ async function inspectRequest(id) {
         '<div class="secret-row">' +
           '<div id="req-grant-val" class="secret-val">' + esc(r.grant_token) + "</div>" +
           '<button type="button" class="btn sm primary" data-act="copy-el" data-el="req-grant-val">Copy Grant</button>' +
+        "</div></div></div>";
+    } else if (r.grant_available) {
+      const cmd = "door connect " + shQuote(r.target_name) + " --request " + shQuote(r.id);
+      extra =
+        '<div class="banner ok"><div class="secret-block">' +
+        '<div class="banner-title">Approved — Ready to Connect</div>' +
+        '<div class="banner-sub">Your one-time grant has not been consumed yet. Run this command to pick it up and open the tunnel:</div>' +
+        '<div class="secret-row">' +
+          '<div id="req-cli-cmd" class="secret-val">' + esc(cmd) + "</div>" +
+          '<button type="button" class="btn sm primary" data-act="copy-el" data-el="req-cli-cmd">Copy Command</button>' +
+          '<button type="button" class="btn sm ghost" data-act="req-pickup" data-id="' + esc(r.id) + '" title="Consumes the one-time grant so CLI --request can no longer pick it up">Collect Raw Grant</button>' +
         "</div></div></div>";
     } else if (r.grant_picked_up) {
       extra = '<div class="banner info"><div class="banner-sub">The single-use grant token for this approved request has already been collected.</div></div>';
@@ -1445,6 +1526,30 @@ async function decideRequest(id, action) {
 
 // --- Connector Actions ---
 
+function showConnectorTokenBanner(r) {
+  const port = (state.health && state.health.connector_port) || 9203;
+  const rawHost = location.hostname || "127.0.0.1";
+  const host = rawHost.includes(":") && !rawHost.startsWith("[") ? "[" + rawHost + "]" : rawHost;
+  const tlsFlag = (state.health && state.health.tls) ? "" : " --insecure-dev";
+  const cmd = "door connector run --gateway " + host + ":" + port + " --token-file /etc/door/connector.token --allow 10.0.0.10:5432" + tlsFlag;
+  document.getElementById("c-token-title").textContent = "Connector '" + r.name + "' Token (shown once — save to a 0600 file)";
+  document.getElementById("c-token-val").textContent = r.token;
+  document.getElementById("c-cmd-val").textContent = cmd;
+  document.getElementById("c-token-banner").classList.remove("hidden");
+}
+
+async function mintConnectorToken(name) {
+  if (!name) return;
+  try {
+    const r = await api("POST", "/v1/connectors", { name: name });
+    showConnectorTokenBanner(r);
+    toast("Minted token for connector '" + r.name + "'");
+    await refreshAll();
+  } catch (e) {
+    toast("Mint token failed: " + e.message);
+  }
+}
+
 async function createConnector(ev) {
   ev.preventDefault();
   const name = document.getElementById("c-name").value.trim();
@@ -1459,13 +1564,7 @@ async function createConnector(ev) {
   if (roles) body.roles = roles;
   try {
     const r = await api("POST", "/v1/connectors", body);
-    const port = (state.health && state.health.connector_port) || 8444;
-    const host = location.hostname || "127.0.0.1";
-    const cmd = "DOOR_CONNECTOR_TOKEN=" + r.token + " door connector run --gateway " + host + ":" + port + " --allow 10.0.0.0/8:1-65535";
-    document.getElementById("c-token-title").textContent = "Connector '" + r.name + "' Token (shown once)";
-    document.getElementById("c-token-val").textContent = r.token;
-    document.getElementById("c-cmd-val").textContent = cmd;
-    document.getElementById("c-token-banner").classList.remove("hidden");
+    showConnectorTokenBanner(r);
     document.getElementById("form-connector").reset();
     KitUI.closePanel("conn-form-panel");
     toast("Created connector '" + r.name + "'");
@@ -1750,7 +1849,11 @@ document.addEventListener("click", function (ev) {
   else if (act === "target-open-app") openAppTarget(actEl.dataset.name);
   else if (act === "target-authz") openAuthzPanel(actEl.dataset.name);
   else if (act === "authz-close") document.getElementById("authz-card").classList.add("hidden");
-  else if (act === "req-inspect") inspectRequest(actEl.dataset.id);
+  else if (act === "req-inspect") inspectRequest(actEl.dataset.id, false);
+  else if (act === "req-pickup") {
+    const id = actEl.dataset.id;
+    KitUI.confirmInline(actEl, "Consume grant?", function () { inspectRequest(id, true); });
+  }
   else if (act === "req-detail-close") document.getElementById("req-detail-card").classList.add("hidden");
   else if (act === "req-approve") decideRequest(actEl.dataset.id, "approve");
   else if (act === "req-deny") {
@@ -1759,6 +1862,7 @@ document.addEventListener("click", function (ev) {
   }
   else if (act === "c-banner-close") document.getElementById("c-token-banner").classList.add("hidden");
   else if (act === "conn-roles") openConnectorRoles(actEl.dataset.name);
+  else if (act === "conn-mint") mintConnectorToken(actEl.dataset.name);
   else if (act === "c-roles-close") document.getElementById("c-roles-card").classList.add("hidden");
   else if (act === "conn-revoke") {
     const name = actEl.dataset.name;
@@ -1813,7 +1917,7 @@ document.addEventListener("click", function (ev) {
 KitUI.initTheme("door_theme");
 KitUI.initShortcuts({
   onRefresh: function () {
-    if (state.token) refreshAll();
+    if (hasAuth()) refreshAll();
   },
   onEscape: function () {
     ["authz-card", "req-detail-card", "c-roles-card", "rec-card", "reanchor-card"].forEach(function (id) {
@@ -1824,7 +1928,7 @@ KitUI.initShortcuts({
 });
 syncUiMode();
 loadPublicHealth();
-if (state.token) enterApp();
+})();
 </script>
 </body>
 </html>

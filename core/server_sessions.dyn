@@ -16,6 +16,7 @@ pub struct struct_grant {
 }
 
 pub struct PreparedSession {
+  ok: bool,
   rec: SessionRecord,
   grant_token: str,
   audit_detail: str,
@@ -26,7 +27,7 @@ pub struct PreparedSession {
 // buffer so authorizing a session performs 1 allocation instead of 6.
 pub fn prepare_session(subject: str, tgt: *const TargetRecord, reason: str, with_grant: bool) PreparedSession in region {
   sid_rnd: [16]u8
-  _ = random_hex_buf(sid_rnd[..], 8)
+  if random_hex_buf(sid_rnd[..], 8).len != 16 { return .{ ok: false } }
   // Layout: "sess_" (5) + 16 = 21 | "sid=" (4) + 21 = 25 | optional "gr_" (3) + 32 = 35 | hash 64
   total: usize = if with_grant { 21 + 25 + 35 + 64 } else { 21 + 25 }
   buf := #alloc([]u8, total)
@@ -40,7 +41,7 @@ pub fn prepare_session(subject: str, tgt: *const TargetRecord, reason: str, with
   grant_hash: str = ""
   if with_grant {
     _ = slice.copy(buf[46..49], "gr_")
-    _ = random_hex_buf(buf[49..81], 16)
+    if random_hex_buf(buf[49..81], 16).len != 32 { return .{ ok: false } }
     grant = #cast(str, buf[46..81])
     gh_buf: [64]u8
     gh := sha256_hex_str_buf(&gh_buf, grant)
@@ -53,6 +54,7 @@ pub fn prepare_session(subject: str, tgt: *const TargetRecord, reason: str, with
   if ttl <= 0 { ttl = 3600 }
   if ttl > MaxSessionSecs { ttl = MaxSessionSecs }
   return .{
+    ok: true,
     rec: SessionRecord{
       id: sid,
       subject: subject,
@@ -71,16 +73,18 @@ pub fn prepare_session(subject: str, tgt: *const TargetRecord, reason: str, with
 }
 
 // Persists a prepared session and its audit entry; the caller holds the store lock.
-pub fn commit_prepared_session_locked(store: *const DoorStore, prep: *const PreparedSession) {
-  _ = create_session(store, &prep.rec) catch {}
+pub fn commit_prepared_session_locked(store: *const DoorStore, prep: *const PreparedSession) bool {
+  if !prep.ok { return false }
+  create_session(store, &prep.rec) catch { return false }
   _ = record_door_audit(store, prep.rec.subject, "session_authorize", prep.rec.target_name, "ok", prep.audit_detail) catch {}
+  return true
 }
 
 // Creates an authorized session. With `with_grant` the single-use grant is minted now and
 // returned; without it (JIT approval) the grant is minted later, once, for the requester.
 pub fn issue_session_in_store(store: *const DoorStore, subject: str, tgt: *const TargetRecord, reason: str, with_grant: bool) struct_grant in region {
   prep := prepare_session(subject, tgt, reason, with_grant)
-  commit_prepared_session_locked(store, &prep)
+  if !commit_prepared_session_locked(store, &prep) { return .{} }
   return .{ session_id: prep.rec.id, grant_token: prep.grant_token, expires_at: prep.rec.expires_at }
 }
 
@@ -124,7 +128,12 @@ fn d_session_authorize(res: *http.Response, req: *const http.Request, st: *DoorS
 
     // Just-In-Time (JIT) Break-Glass Approval Gate
     if tgt.require_approval && !subject_is_admin(&sub) {
-      rid := strings.format("req_{}", random_hex(6))
+      rid_rnd := random_hex(6)
+      if rid_rnd.len == 0 {
+        try send_json(res, 500, json_err("no secure random source available"))
+        return
+      }
+      rid := strings.format("req_{}", rid_rnd)
       ar := AccessRequestRecord{
         id: rid,
         subject: sub.subject,
@@ -138,9 +147,16 @@ fn d_session_authorize(res: *http.Response, req: *const http.Request, st: *DoorS
         via_cert: sub.via_cert,
       }
       sq.checkout(&st.lock)
-      _ = create_access_request(st.store, &ar) catch {}
-      _ = record_door_audit(st.store, sub.subject, "jit_request", tgt.name, "pending", rid) catch {}
+      ar_ok := true
+      create_access_request(st.store, &ar) catch { ar_ok = false }
+      if ar_ok {
+        _ = record_door_audit(st.store, sub.subject, "jit_request", tgt.name, "pending", rid) catch {}
+      }
       sq.checkin(&st.lock)
+      if !ar_ok {
+        try send_json(res, 500, json_err("failed to store access request"))
+        return
+      }
       w := json.region_writer(128)
       json.object_begin(&w)
       json.field(&w, "pending_approval", true)
@@ -152,9 +168,24 @@ fn d_session_authorize(res: *http.Response, req: *const http.Request, st: *DoorS
     }
 
     prep := prepare_session(sub.subject, &tgt, reason, true)
+    if !prep.ok {
+      try send_json(res, 500, json_err("no secure random source available"))
+      return
+    }
+    prep.rec.token_id = sub.token_id
+    if !sub.via_cert && sub.token_expires_at > 0 && sub.token_expires_at < prep.rec.expires_at {
+      prep.rec.expires_at = sub.token_expires_at
+    }
+    if sub.via_cert && sub.cert_expires_at > 0 && sub.cert_expires_at < prep.rec.expires_at {
+      prep.rec.expires_at = sub.cert_expires_at
+    }
     sq.checkout(&st.lock)
-    commit_prepared_session_locked(st.store, &prep)
+    committed := commit_prepared_session_locked(st.store, &prep)
     sq.checkin(&st.lock)
+    if !committed {
+      try send_json(res, 500, json_err("failed to store session"))
+      return
+    }
     w := json.region_writer(192)
     json.object_begin(&w)
     json.field(&w, "authorized", true)
@@ -212,15 +243,26 @@ fn d_session_terminate(res: *http.Response, req: *const http.Request, st: *DoorS
       return
     }
     sid := http.param(req, "id") catch ""
+    already_ended := false
+    ended_status: str = ""
     sq.checkout(&st.lock)
     s := get_session_summary(st.store, sid) catch .{}
     if s.id.len > 0 {
-      _ = update_session_state(st.store, sid, "terminated", s.bytes_in, s.bytes_out, "", now_unix_secs()) catch {}
-      _ = record_door_audit(st.store, sub.subject, "session_terminate", s.target_name, "ok", sid) catch {}
+      if s.status == "authorized" || s.status == "active" {
+        _ = update_session_state(st.store, sid, "terminated", s.bytes_in, s.bytes_out, "", now_unix_secs()) catch {}
+        _ = record_door_audit(st.store, sub.subject, "session_terminate", s.target_name, "ok", sid) catch {}
+      } else {
+        already_ended = true
+        ended_status = s.status
+      }
     }
     sq.checkin(&st.lock)
     if s.id.len == 0 {
       try send_json(res, 404, json_err("session not found"))
+      return
+    }
+    if already_ended {
+      try send_json(res, 409, json_err(strings.format("session '{}' is already {}", sid, ended_status)))
       return
     }
     _ = tunnel_kill_session(st.tunnel, sid)
@@ -311,13 +353,14 @@ fn d_request_get(res: *http.Response, req: *const http.Request, st: *DoorServerS
       return
     }
     rid := http.param(req, "id") catch ""
+    peek := req.query == "peek=1" || strings.contains(req.query, "peek=1&") || strings.contains(req.query, "&peek=1")
     s := SessionRecord{}
     tgt := TargetRecord{}
     sq.checkout(&st.lock)
     ar := get_access_request(st.store, rid) catch .{}
     if ar.id.len > 0 && sub.subject == ar.subject && ar.status == "approved" && ar.session_id.len > 0 {
       s = get_session_summary(st.store, ar.session_id) catch .{}
-      if s.id.len > 0 && s.status == "authorized" && s.grant_hash.len == 0 && now_unix_secs() < s.expires_at {
+      if !peek && s.id.len > 0 && s.status == "authorized" && s.grant_hash.len == 0 && now_unix_secs() < s.expires_at {
         tgt = get_target(st.store, ar.target_name) catch .{}
       }
     }
@@ -330,7 +373,13 @@ fn d_request_get(res: *http.Response, req: *const http.Request, st: *DoorServerS
     json.object_begin(&w)
     write_request_fields(&w, &ar)
     if sub.subject == ar.subject && ar.status == "approved" && ar.session_id.len > 0 {
-      if s.id.len > 0 && s.status == "authorized" && s.grant_hash.len == 0 && now_unix_secs() < s.expires_at {
+      if peek {
+        if s.id.len > 0 {
+          json.field(&w, "grant_available", s.status == "authorized" && s.grant_hash.len == 0 && now_unix_secs() < s.expires_at)
+          if s.grant_hash.len > 0 { json.field(&w, "grant_picked_up", true) }
+          json.field(&w, "expires_at", s.expires_at)
+        }
+      } else if s.id.len > 0 && s.status == "authorized" && s.grant_hash.len == 0 && now_unix_secs() < s.expires_at {
         // The grant goes only to the credential that made the request, and only while that
         // credential is still allowed to reach the target.
         if !is_requesting_credential(&sub, &ar) {
@@ -351,7 +400,10 @@ fn d_request_get(res: *http.Response, req: *const http.Request, st: *DoorServerS
         }
         grant_buf: [35]u8
         _ = slice.copy(grant_buf[0..3], "gr_")
-        _ = random_hex_buf(grant_buf[3..35], 16)
+        if random_hex_buf(grant_buf[3..35], 16).len != 32 {
+          try send_json(res, 500, json_err("no secure random source available"))
+          return
+        }
         grant := #cast(str, grant_buf[..])
         gh_buf: [64]u8
         grant_hash := sha256_hex_str_buf(&gh_buf, grant)
@@ -435,17 +487,53 @@ fn d_request_approve(res: *http.Response, req: *const http.Request, st: *DoorSer
       return
     }
     prep := prepare_session(ar.subject, &tgt, ar.reason, false)
+    if !prep.ok {
+      try send_json(res, 500, json_err("no secure random source available"))
+      return
+    }
+    prep.rec.token_id = ar.requester_token_id
+    if !ar.via_cert && tok.expires_at > 0 && tok.expires_at < prep.rec.expires_at {
+      prep.rec.expires_at = tok.expires_at
+    }
     approve_detail := strings.format("req={} sid={}", rid, prep.rec.id)
     sq.checkout(&st.lock)
-    claimed := transition_access_request(st.store, rid, "pending", "approved", sub.subject) catch false
-    if claimed {
-      commit_prepared_session_locked(st.store, &prep)
-      _ = set_access_request_session(st.store, rid, prep.rec.id) catch {}
-      _ = record_door_audit(st.store, sub.subject, "jit_approve", ar.target_name, "ok", approve_detail) catch {}
+    tx_ok := true
+    sq.begin(st.store.db, sq.TransactionMode.Immediate) catch { tx_ok = false }
+    claimed := false
+    committed := false
+    if tx_ok {
+      claimed = transition_access_request(st.store, rid, "pending", "approved", sub.subject) catch false
+      if claimed {
+        if commit_prepared_session_locked(st.store, &prep) {
+          linked := true
+          set_access_request_session(st.store, rid, prep.rec.id) catch { linked = false }
+          if linked {
+            sq.commit(st.store.db) catch { linked = false }
+          }
+          if linked {
+            committed = true
+            _ = record_door_audit(st.store, sub.subject, "jit_approve", ar.target_name, "ok", approve_detail) catch {}
+          } else {
+            _ = sq.rollback(st.store.db) catch {}
+          }
+        } else {
+          _ = sq.rollback(st.store.db) catch {}
+        }
+      } else {
+        _ = sq.rollback(st.store.db) catch {}
+      }
     }
     sq.checkin(&st.lock)
+    if !tx_ok {
+      try send_json(res, 500, json_err("failed to begin approval transaction"))
+      return
+    }
     if !claimed {
       try send_json(res, 409, json_err("request is no longer pending"))
+      return
+    }
+    if !committed {
+      try send_json(res, 500, json_err("failed to store approved session"))
       return
     }
     w := json.region_writer(192)

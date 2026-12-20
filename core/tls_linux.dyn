@@ -6,9 +6,11 @@
 
 use "core/io"
 use "core/slice"
+use "core/sync/atomic"
 use "heap/strings"
 use "std/console"
 use "std/net"
+use "std/net/dns"
 use "std/net/http"
 use "std/net/http/evented"
 use "std/net/socket"
@@ -16,9 +18,13 @@ use "std/sync"
 use "std/time"
 use kittls "../deps/kit/tls"
 
-// Upper bound for one wait on a TLS socket before the TLS call is retried. Bytes the other
-// half of a splice pulled into the TLS buffer are picked up within this slice.
+// Initial and maximum wait slices on a blocking TLS read: starts responsive (25ms) after
+// read/write activity so bytes pulled into OpenSSL's buffer by the writer are picked up
+// promptly, and backs off to 500ms when idle (2x/sec instead of 40x/sec).
 const TlsWaitSlice: i64 = 25 * time.Millisecond
+const TlsIdleMaxSlice: i64 = 500 * time.Millisecond
+// Upper bound on a single TLS write so a stalled peer cannot hold write_lock forever.
+const TlsWriteTimeout: i64 = 30 * time.Second
 
 pub fn tls_server_supported() bool {
   return true
@@ -48,6 +54,16 @@ fn is_ipv4_literal(s: str) bool {
     } else if c < '0' || c > '9' { return false }
   }
   return dots == 3
+}
+
+fn is_ipv6_literal(s: str) bool {
+  if s.len == 0 || !strings.contains(s, ":") { return false }
+  _ = dns.parse_ipv6_literal(s) catch { return false }
+  return true
+}
+
+fn is_ip_literal(s: str) bool {
+  return is_ipv4_literal(s) || is_ipv6_literal(s)
 }
 
 fn openssl_error() str in region {
@@ -193,22 +209,29 @@ fn client_ssl_new(opts: *const ClientTlsOpts, fd: isize, host: str) ClientSsl in
     client_ssl_release(&cs)
     return cs
   }
-  hz := c_z(host)
+  clean_host := if host.len >= 2 && host[0] == '[' && host[host.len - 1] == ']' {
+    host[1..host.len - 1]
+  } else {
+    host
+  }
+  hz := c_z(clean_host)
+  ip_lit := is_ip_literal(clean_host)
   if cs.verify_chain {
     vpm := kittls.ssl_get0_param(cs.ssl)
     ok := vpm != nil
-    if ok && is_ipv4_literal(host) {
+    if ok && ip_lit {
       ok = kittls.x509_verify_param_set1_ip_asc(vpm, hz) == 1
     } else if ok {
-      ok = kittls.x509_verify_param_set1_host(vpm, hz, host.len) == 1
+      ok = kittls.x509_verify_param_set1_host(vpm, hz, clean_host.len) == 1
     }
     if !ok {
-      cs.error = strings.format("cannot verify server name '{}'", host)
+      cs.error = strings.format("cannot verify server name '{}'", clean_host)
       client_ssl_release(&cs)
       return cs
     }
   }
-  if !is_ipv4_literal(host) && host.len > 0 {
+  // RFC 6066: IPv4 and IPv6 address literals must not be sent in TLS SNI.
+  if !ip_lit && clean_host.len > 0 {
     _ = kittls.ssl_ctrl(cs.ssl, kittls.SslCtrlSetTlsextHostname, 0, #cast(rawptr, hz))
   }
   return cs
@@ -285,6 +308,8 @@ pub fn tls_stream_connect(s: *DoorStream, opts: *const ClientTlsOpts, host: str,
 
 pub fn tls_stream_read(s: *DoorStream, dst: []u8, timeout_ns: i64) StreamRead!io.IoErr {
   start: i64 = if timeout_ns >= 0 { time.monotonic_ns() } else { 0 }
+  slice_ns := TlsWaitSlice
+  last_w := atomic.load_u32(&s.tls_wrote, atomic.Relaxed)
   for {
     failed := false
     err_v: io.IoErr = .System(0)
@@ -302,19 +327,32 @@ pub fn tls_stream_read(s: *DoorStream, dst: []u8, timeout_ns: i64) StreamRead!io
     if failed { fail err_v }
     if att.want == .Nothing { return .{ count: att.count } }
     if has_buffered { continue }
+    cur_w := atomic.load_u32(&s.tls_wrote, atomic.Relaxed)
+    if cur_w != last_w {
+      last_w = cur_w
+      slice_ns = TlsWaitSlice
+    }
     ev := if att.want == .Write { socket.PollWritable } else { socket.PollReadable }
-    wait_ns := TlsWaitSlice
+    wait_ns := slice_ns
     if timeout_ns >= 0 {
       left := timeout_ns - (time.monotonic_ns() - start)
       if left <= 0 { return .{ timed_out: true } }
       if left < wait_ns { wait_ns = left }
     }
-    _ = try socket.wait(s.conn.descriptor, ev, wait_ns)
+    got := try socket.wait(s.conn.descriptor, ev, wait_ns)
+    if got != 0 {
+      slice_ns = TlsWaitSlice
+    } else if slice_ns < TlsIdleMaxSlice {
+      slice_ns = slice_ns * 2
+      if slice_ns > TlsIdleMaxSlice { slice_ns = TlsIdleMaxSlice }
+    }
   }
   return .{}
 }
 
-pub fn tls_stream_write_all(s: *DoorStream, data: []const u8) !io.IoErr {
+pub fn tls_stream_write_all_timeout(s: *DoorStream, data: []const u8, timeout_ns: i64) !io.IoErr {
+  limit := if timeout_ns > 0 { timeout_ns } else { TlsWriteTimeout }
+  start := time.monotonic_ns()
   sent: usize = 0
   for sent < data.len {
     failed := false
@@ -329,12 +367,20 @@ pub fn tls_stream_write_all(s: *DoorStream, data: []const u8) !io.IoErr {
     if failed { fail err_v }
     if att.want == .Nothing {
       if att.count == 0 { fail .System(0) }
+      _ = atomic.fetch_add_u32(&s.tls_wrote, 1, atomic.Relaxed)
       sent += att.count
       continue
     }
+    left := limit - (time.monotonic_ns() - start)
+    if left <= 0 { fail .WouldBlock }
+    wait_ns := if left < TlsWaitSlice { left } else { TlsWaitSlice }
     ev := if att.want == .Read { socket.PollReadable } else { socket.PollWritable }
-    _ = try socket.wait(s.conn.descriptor, ev, TlsWaitSlice)
+    _ = try socket.wait(s.conn.descriptor, ev, wait_ns)
   }
+}
+
+pub fn tls_stream_write_all(s: *DoorStream, data: []const u8) !io.IoErr {
+  try tls_stream_write_all_timeout(s, data, TlsWriteTimeout)
 }
 
 pub fn tls_stream_close_notify(s: *DoorStream) {
@@ -382,6 +428,8 @@ fn api_tls_close(handle: rawptr) {
 
 fn api_tls_dial(user: rawptr, conn: *net.Connection, host: str) http.TlsTransport!io.IoErr in region {
   opts := #cast(*const ClientTlsOpts, user)
+  _ = socket.receive_timeout(conn.descriptor, 15 * time.Second) catch {}
+  _ = socket.send_timeout(conn.descriptor, 15 * time.Second) catch {}
   cs := client_ssl_new(opts, conn.descriptor, host)
   if cs.error.len > 0 {
     console.eprintln("door: {}", cs.error)
@@ -394,6 +442,8 @@ fn api_tls_dial(user: rawptr, conn: *net.Connection, host: str) http.TlsTranspor
     client_ssl_release(&cs)
     fail .PermissionDenied
   }
+  _ = socket.receive_timeout(conn.descriptor, 30 * time.Second) catch {}
+  _ = socket.send_timeout(conn.descriptor, 30 * time.Second) catch {}
   chk := client_ssl_check(&cs, opts)
   if chk.len > 0 {
     console.eprintln("door: {}", chk)

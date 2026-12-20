@@ -1,8 +1,12 @@
 // Embedded Zero-Dependency Door Zero-Trust Access Gateway Console.
-// Pre-compressed from core/web_ui.html via `deck web-ui`
+// Pre-compressed from core/web_ui.html via `deck run web-ui`
 // (`gzip -9 -n -c core/web_ui.html > core/web_ui.html.gz`).
 
+use "core/crypto/sha256"
+use "heap/encoding/base64"
 use gzip "heap/compress/gzip"
+use "heap/strings"
+use "std/sync"
 
 pub const DoorWebUiHtmlGz: []const u8 = #load("web_ui.html.gz")
 
@@ -11,4 +15,58 @@ pub const DoorWebUiHtmlGz: []const u8 = #load("web_ui.html.gz")
 pub fn door_web_ui_html() str in region {
   inflated := gzip.decompress(DoorWebUiHtmlGz) catch { return "" }
   return #cast(str, inflated.value)
+}
+
+struct CachedWebUiCsp {
+  lock: sync.Mutex,
+  buf: [512]u8,
+  len: usize,
+  ready: bool,
+}
+
+web_ui_csp_cache: CachedWebUiCsp = .{}
+
+// Builds the strict Content-Security-Policy for `/ui` using SHA-256 hashes of the
+// embedded inline `<script>` blocks instead of `script-src 'unsafe-inline'`.
+pub fn door_web_ui_csp() str {
+  sync.lock(&web_ui_csp_cache.lock)
+  if web_ui_csp_cache.ready {
+    res := fixed_str(web_ui_csp_cache.buf[..], web_ui_csp_cache.len)
+    sync.unlock(&web_ui_csp_cache.lock)
+    return res
+  }
+  sync.unlock(&web_ui_csp_cache.lock)
+
+  tmp_buf: [512]u8
+  tmp_len: usize = 0
+  region {
+    html := door_web_ui_html()
+    b := strings.make_builder(384)
+    strings.push(&b, "default-src 'self'; script-src 'self'")
+    pos: usize = 0
+    for pos < html.len {
+      open_rel := strings.find(html[pos..], "<script>") catch { break }
+      start := pos + open_rel + 8
+      close_rel := strings.find(html[start..], "</script>") catch { break }
+      body := html[start..start + close_rel]
+      digest: [32]u8
+      _ = sha256.sum(digest[..], #cast([]const u8, body))
+      b64 := base64.encode_str(digest[..])
+      strings.push(&b, " 'sha256-")
+      strings.push(&b, b64)
+      strings.push_byte(&b, '\'')
+      pos = start + close_rel + 9
+    }
+    strings.push(&b, "; style-src 'self' 'unsafe-inline'; connect-src 'self'; frame-ancestors 'none'")
+    tmp_len = copy_into(tmp_buf[..], strings.text(&b))
+  }
+
+  sync.lock(&web_ui_csp_cache.lock)
+  if !web_ui_csp_cache.ready {
+    web_ui_csp_cache.len = copy_into(web_ui_csp_cache.buf[..], fixed_str(tmp_buf[..], tmp_len))
+    web_ui_csp_cache.ready = true
+  }
+  res := fixed_str(web_ui_csp_cache.buf[..], web_ui_csp_cache.len)
+  sync.unlock(&web_ui_csp_cache.lock)
+  return res
 }
