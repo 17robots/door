@@ -365,7 +365,7 @@ fn d_web_ui(res: *http.Response, req: *const http.Request, st: *DoorServerState)
     })
     return
   }
-  region {
+  region req_mem(label: "door.http.web_ui", limit: 2 * 1024 * 1024, block: 64 * 1024) {
     html := door_web_ui_html()
     if st.tls_on {
       try http.respond_str(res, html, .{
@@ -429,14 +429,14 @@ fn d_web_ui_suite(res: *http.Response, _req: *const http.Request, st: *DoorServe
     try http.respond_str(res, "Door Web UI disabled (pass --ui)\n", .{ status: 404, content_type: "text/plain" })
     return
   }
-  region {
+  region req_mem(label: "door.http.web_ui_suite", limit: 64 * 1024) {
     links := kit.suite_links_from_env()
     try send_json(res, 200, kit.suite_links_json(&links))
   }
 }
 
 fn d_health(res: *http.Response, _req: *const http.Request, st: *DoorServerState) !io.IoErr {
-  region {
+  region req_mem(label: "door.http.health", limit: 64 * 1024) {
     links := kit.suite_links_from_env()
     w := json.region_writer(256)
     json.object_begin(&w)
@@ -454,7 +454,7 @@ fn d_health(res: *http.Response, _req: *const http.Request, st: *DoorServerState
 }
 
 fn d_whoami(res: *http.Response, req: *const http.Request, st: *DoorServerState) !io.IoErr {
-  region {
+  region req_mem(label: "door.http.whoami", limit: 128 * 1024) {
     sub := door_authenticate(req, st)
     if !sub.ok {
       try send_json(res, 401, json_err("unauthorized"))
@@ -511,7 +511,7 @@ fn serve_api_ipv6(workers: []evented.Worker, bind: *const BindAddr, port: u16,
 }
 
 pub fn serve_door(store: *DoorStore, cfg: *const DoorServerConfig) !io.IoErr {
-  region {
+  region srv(label: "door.server") {
     bind := parse_bind_addr(cfg.bind_addr) catch {
       console.eprintln("error: --bind '{}' is not an IP address", cfg.bind_addr)
       fail .InvalidInput

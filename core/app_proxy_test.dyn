@@ -338,7 +338,9 @@ fn test_app_proxy_upstream_keep_alive_and_connector_reuse() {
     testing.expect(app_proxy_pool_idle_count(&st.proxy_pool) == 0, "evict_connector clears idle tunnels")
 
     connector_agent_stop(&runner.agent)
-    if ath != nil { _ = posix.join(ath) catch {} }
+    if ath != nil {
+      _ = posix.join(ath) catch {}
+    }
     app_proxy_pool_close(&st.proxy_pool, hub)
     stop_connector_hub(hub)
     st.hub = nil
@@ -346,6 +348,8 @@ fn test_app_proxy_upstream_keep_alive_and_connector_reuse() {
     atomic.store_u32(&srv.stop, 1, atomic.SeqCst)
     wake := net.connect_tcp_ipv4(&laddr) catch .{}
     if wake.descriptor > 0 { net.connection_close(&wake) }
-    if sth != nil { _ = posix.join(sth) catch {} }
+    if sth != nil {
+      _ = posix.join(sth) catch {}
+    }
   }
 }

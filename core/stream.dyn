@@ -308,6 +308,8 @@ pub fn line_buf_read(s: *DoorStream, lb: *LineBuf, timeout_ns: i64) LineRead {
 
 // Owns a platform TLS session's backing region on darwin without exposing `mem` directly
 // on `DoorStream`, where reader and writer threads read `tls` concurrently.
+// Left nil on plain TCP / Linux OpenSSL streams; initialized lazily by `tls_darwin.dyn`
+// with `label: "door.tls.session", limit: 512 * 1024, zero_on_exit: true`.
 pub nocopy struct TlsMem {
   mem: region,
   sess: rawptr,
@@ -319,14 +321,27 @@ pub nocopy struct TlsMem {
 pub nocopy struct SlotThread {
   mem: region,
   thread: *posix.Thread,
+  configured: bool,
 }
 
-pub fn slot_thread_reset(st: *SlotThread) {
+pub fn slot_thread_prepare(st: *SlotThread, label: str, secret: bool) {
   if st.thread != nil {
     _ = posix.join(st.thread) catch {}
     st.thread = nil
     #clear(&st.mem)
   }
+  if !st.configured {
+    if secret {
+      st.mem = region(label: label, limit: 64 * 1024, zero_on_exit: true)
+    } else {
+      st.mem = region(label: label, limit: 64 * 1024)
+    }
+    st.configured = true
+  }
+}
+
+pub fn slot_thread_reset(st: *SlotThread) {
+  slot_thread_prepare(st, "door.slot.thread", false)
 }
 
 pub fn slot_thread_release(st: *SlotThread) {
@@ -335,6 +350,7 @@ pub fn slot_thread_release(st: *SlotThread) {
     st.thread = nil
   }
   release_region(&st.mem)
+  st.configured = false
 }
 
 // Releases a struct-owned region handle (callable from defer blocks).

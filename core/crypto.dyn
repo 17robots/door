@@ -3,7 +3,6 @@
 use "core/crypto/ed25519"
 use "core/crypto/hmac"
 use "core/crypto/sha256"
-use "core/fmt"
 use "core/io"
 use "core/slice"
 use "heap/encoding/base64"
@@ -93,25 +92,34 @@ pub fn generate_key32() [32]u8!io.IoErr {
   return k
 }
 
-pub fn mint_door_token(key: *const [32]u8, token_id: str, subject: str) str!io.IoErr in region {
-  nonce_buf: [24]u8
-  nonce := random_hex_buf(nonce_buf[..], 12)
-  if nonce.len == 0 { fail .Unsupported }
-  mac: [32]u8
-  mac_hex_buf: [32]u8
-  if 5 + token_id.len + 1 + subject.len + 1 + nonce.len + 1 + 32 <= 256 {
-    stack: [256]u8
-    fb := fmt.buffer(stack[..])
-    fmt.print(&fb, "drt1.{}.{}.{}", token_id, subject, nonce)
-    body := fmt.text(&fb)
-    _ = hmac.sha256(mac[..], key.*[..], body)
-    fmt.write_byte(&fb, '.')
-    fmt.write_str(&fb, hex_encode_buf(mac_hex_buf[..], mac[..16]))
-    return #clone(fmt.text(&fb))
+pub fn mint_door_token(key: *const [32]u8, token_id: str, subject: str) str!io.IoErr in region out {
+  sec_buf: [2048]u8
+  if 5 + token_id.len + 1 + subject.len + 1 + 24 + 1 + 32 <= 1024 {
+    region sec(sec_buf[..], label: "door.crypto.mint_token", zero_on_exit: true) {
+      nonce_buf := #alloc([]u8, 24)
+      nonce := random_hex_buf(nonce_buf, 12)
+      if nonce.len == 0 { fail .Unsupported }
+      body := strings.format("drt1.{}.{}.{}", token_id, subject, nonce)
+      mac := #alloc([]u8, 32)
+      mac_hex := #alloc([]u8, 32)
+      _ = hmac.sha256(mac, key.*[..], body)
+      in out {
+        return strings.format("{}.{}", body, hex_encode_buf(mac_hex, mac[..16]))
+      }
+    }
   }
-  body := strings.format("drt1.{}.{}.{}", token_id, subject, nonce)
-  _ = hmac.sha256(mac[..], key.*[..], body)
-  return strings.format("{}.{}", body, hex_encode_buf(mac_hex_buf[..], mac[..16]))
+  region sec_big(label: "door.crypto.mint_token", limit: 64 * 1024, zero_on_exit: true) {
+    nonce_buf := #alloc([]u8, 24)
+    nonce := random_hex_buf(nonce_buf, 12)
+    if nonce.len == 0 { fail .Unsupported }
+    body := strings.format("drt1.{}.{}.{}", token_id, subject, nonce)
+    mac := #alloc([]u8, 32)
+    mac_hex := #alloc([]u8, 32)
+    _ = hmac.sha256(mac, key.*[..], body)
+    in out {
+      return strings.format("{}.{}", body, hex_encode_buf(mac_hex, mac[..16]))
+    }
+  }
 }
 
 pub struct VerifiedAccessCert {
@@ -133,7 +141,7 @@ struct CachedCaPubkey {
 
 ca_pubkey_cache: CachedCaPubkey = .{}
 
-fn decode_ca_pubkey(ca_pub_b64: str, out: *[32]u8) str in region {
+fn decode_ca_pubkey(ca_pub_b64: str, out: *[32]u8) str {
   trimmed := trim_ascii(ca_pub_b64)
   if trimmed.len > 0 && trimmed.len <= ca_pubkey_cache.b64.len {
     sync.lock(&ca_pubkey_cache.lock)
@@ -144,13 +152,17 @@ fn decode_ca_pubkey(ca_pub_b64: str, out: *[32]u8) str in region {
     }
     sync.unlock(&ca_pubkey_cache.lock)
   }
-  pub_bytes := base64.decode_str(trimmed) catch {
-    return "invalid base64 dial CA public key"
+  if trimmed.len > 256 { return "invalid base64 dial CA public key" }
+  scratch_buf: [512]u8
+  region scratch(scratch_buf[..], label: "door.crypto.ca_pubkey") {
+    pub_bytes := base64.decode_str(trimmed) catch {
+      return "invalid base64 dial CA public key"
+    }
+    if pub_bytes.len != 32 || !ed25519.valid_public_key(pub_bytes) {
+      return "malformed Ed25519 dial CA public key"
+    }
+    _ = slice.copy(out.*[..], pub_bytes)
   }
-  if pub_bytes.len != 32 || !ed25519.valid_public_key(pub_bytes) {
-    return "malformed Ed25519 dial CA public key"
-  }
-  _ = slice.copy(out.*[..], pub_bytes)
   if trimmed.len <= ca_pubkey_cache.b64.len {
     sync.lock(&ca_pubkey_cache.lock)
     ca_pubkey_cache.b64_len = copy_into(ca_pubkey_cache.b64[..], trimmed)
@@ -163,64 +175,70 @@ fn decode_ca_pubkey(ca_pub_b64: str, out: *[32]u8) str in region {
 
 // Verifies a `dial-access-cert-v1` Ed25519 certificate issued by `dial` (`POST /v1/pki/access-cert`)
 // against `ca_pub_b64` (base64-encoded 32-byte Ed25519 CA public key).
-pub fn verify_dial_access_cert(cert_json: []const u8, ca_pub_b64: str, now_secs: i64) VerifiedAccessCert in region {
+pub fn verify_dial_access_cert(cert_json: []const u8, ca_pub_b64: str, now_secs: i64) VerifiedAccessCert in region out {
   if ca_pub_b64.len == 0 { return .{ ok: false, error: "no dial CA public key configured" } }
   pub_key: [32]u8
   ca_err := decode_ca_pubkey(ca_pub_b64, &pub_key)
   if ca_err.len > 0 { return .{ ok: false, error: ca_err } }
-  parsed := json.parse_borrowed_bytes(cert_json) catch {
-    return .{ ok: false, error: "invalid access certificate JSON" }
-  }
-  payload_b64 := json.get<str>(parsed, "payload_b64") catch ""
-  sig_b64 := json.get<str>(parsed, "signature") catch ""
-  payload := base64.decode_str(payload_b64) catch {
-    return .{ ok: false, error: "invalid payload_b64" }
-  }
-  sig := base64.decode_str(sig_b64) catch {
-    return .{ ok: false, error: "invalid signature base64" }
-  }
-  if sig.len != 64 || !ed25519.verify(sig, payload, pub_key[..]) {
-    return .{ ok: false, error: "Ed25519 access certificate signature verification FAILED" }
-  }
-  pp := json.parse_borrowed_bytes(payload) catch {
-    return .{ ok: false, error: "invalid access certificate payload JSON" }
-  }
-  ctype := json.get<str>(pp, "type") catch ""
-  if ctype != "dial-access-cert-v1" { return .{ ok: false, error: "unexpected certificate type" } }
-  exp := json.get<i64>(pp, "exp") catch 0
-  if exp <= 0 || now_secs > exp { return .{ ok: false, error: "access certificate expired" } }
-  nbf := json.get<i64>(pp, "nbf") catch 0
-  if nbf > 0 && now_secs < nbf { return .{ ok: false, error: "access certificate not yet valid" } }
-  subj := trim_ascii(json.get<str>(pp, "subject") catch "")
-  if subj.len == 0 { return .{ ok: false, error: "access certificate missing subject" } }
-  princ := json.get<str>(pp, "principal") catch subj
-  tarr := json.object_get(pp, "targets")
-  tcount: usize = 0
-  if json.is_array(tarr) {
-    ti := tarr.first
-    for ti != nil {
-      if json.is_string(ti) && ti.text.len > 0 { tcount += 1 }
-      ti = ti.next
+  region scratch(label: "door.crypto.verify_cert", limit: 256 * 1024) {
+    parsed := json.parse_borrowed_bytes(cert_json) catch {
+      return .{ ok: false, error: "invalid access certificate JSON" }
     }
-  }
-  targets := #alloc([]str, tcount)
-  if tcount > 0 {
-    ti := tarr.first
-    idx: usize = 0
-    for ti != nil {
-      if json.is_string(ti) && ti.text.len > 0 {
-        targets[idx] = ti.text
-        idx += 1
+    payload_b64 := json.get<str>(parsed, "payload_b64") catch ""
+    sig_b64 := json.get<str>(parsed, "signature") catch ""
+    payload := base64.decode_str(payload_b64) catch {
+      return .{ ok: false, error: "invalid payload_b64" }
+    }
+    sig := base64.decode_str(sig_b64) catch {
+      return .{ ok: false, error: "invalid signature base64" }
+    }
+    if sig.len != 64 || !ed25519.verify(sig, payload, pub_key[..]) {
+      return .{ ok: false, error: "Ed25519 access certificate signature verification FAILED" }
+    }
+    pp := json.parse_borrowed_bytes(payload) catch {
+      return .{ ok: false, error: "invalid access certificate payload JSON" }
+    }
+    ctype := json.get<str>(pp, "type") catch ""
+    if ctype != "dial-access-cert-v1" { return .{ ok: false, error: "unexpected certificate type" } }
+    exp := json.get<i64>(pp, "exp") catch 0
+    if exp <= 0 || now_secs > exp { return .{ ok: false, error: "access certificate expired" } }
+    nbf := json.get<i64>(pp, "nbf") catch 0
+    if nbf > 0 && now_secs < nbf { return .{ ok: false, error: "access certificate not yet valid" } }
+    subj := trim_ascii(json.get<str>(pp, "subject") catch "")
+    if subj.len == 0 { return .{ ok: false, error: "access certificate missing subject" } }
+    princ := json.get<str>(pp, "principal") catch subj
+    tarr := json.object_get(pp, "targets")
+    tcount: usize = 0
+    if json.is_array(tarr) {
+      ti := tarr.first
+      for ti != nil {
+        if json.is_string(ti) && ti.text.len > 0 { tcount += 1 }
+        ti = ti.next
       }
-      ti = ti.next
     }
-  }
-  return .{
-    ok: true,
-    subject: subj,
-    principal: princ,
-    targets: targets,
-    expires_at: exp,
+    in out {
+      targets := #try_alloc([]str, tcount) catch {
+        return .{ ok: false, error: "too many targets in access certificate" }
+      }
+      if tcount > 0 {
+        ti := tarr.first
+        idx: usize = 0
+        for ti != nil {
+          if json.is_string(ti) && ti.text.len > 0 {
+            targets[idx] = #clone(ti.text)
+            idx += 1
+          }
+          ti = ti.next
+        }
+      }
+      return .{
+        ok: true,
+        subject: #clone(subj),
+        principal: #clone(princ),
+        targets: targets,
+        expires_at: exp,
+      }
+    }
   }
 }
 
@@ -285,7 +303,7 @@ pub fn native_http_do_tls(
   if tls_opts == nil || !strings.starts_with(url, "https://") {
     return try native_http_do(method, url, headers, body, tls_verify, timeout_secs)
   }
-  region req {
+  region req(label: "door.http.tls_pool", limit: 8 * 1024 * 1024) {
     t_ns := if timeout_secs > 0 { timeout_secs * time.Second } else { 30 * time.Second }
     pool := http.ClientPool{ tls_insecure_skip_verify: !tls_verify, timeout_ns: t_ns }
     defer http.pool_close(&pool)
@@ -324,15 +342,21 @@ pub fn door_api_request(server_url: str, token: str, cert_b64: str, method: str,
 }
 
 // Auto-fetches the Root CA Ed25519 public key from a live `dial` server (`GET /v1/pki/ca`).
-pub fn fetch_dial_ca_pubkey(dial_addr: str) str in region {
+pub fn fetch_dial_ca_pubkey(dial_addr: str) str in region out {
   base := trim_ascii(dial_addr)
   if base.len == 0 { return "" }
   for base.len > 0 && base[base.len - 1] == '/' { base = base[..base.len - 1] }
-  resp := native_http_do("GET", strings.format("{}/v1/pki/ca", base), [], "", true, 10) catch .{}
-  if !resp.ok { return "" }
-  parsed := json.parse_borrowed_bytes(resp.body) catch nil
-  if parsed == nil { return "" }
-  return json.get<str>(parsed, "pub_key_b64") catch ""
+  region scratch(label: "door.dial.fetch_ca", limit: 256 * 1024) {
+    resp := native_http_do("GET", strings.format("{}/v1/pki/ca", base), [], "", true, 10) catch .{}
+    if !resp.ok { return "" }
+    parsed := json.parse_borrowed_bytes(resp.body) catch nil
+    if parsed == nil { return "" }
+    pk := json.get<str>(parsed, "pub_key_b64") catch ""
+    if pk.len == 0 { return "" }
+    in out {
+      return #clone(pk)
+    }
+  }
 }
 
 pub struct MintCertResult {
@@ -349,7 +373,7 @@ pub fn mint_dial_access_cert(
   subject: str,
   target: str,
   ttl_secs: i64,
-) MintCertResult in region {
+) MintCertResult in region out {
   base := trim_ascii(dial_addr)
   if base.len == 0 {
     return .{ ok: false, error: "DIAL_ADDR (or --dial-addr) is required for --via-dial" }
@@ -360,29 +384,33 @@ pub fn mint_dial_access_cert(
   for base.len > 0 && base[base.len - 1] == '/' { base = base[..base.len - 1] }
   ttl := if ttl_secs > 0 { ttl_secs } else { 300 }
   subj := if subject.len > 0 { subject } else { "operator" }
-  body := strings.format(
-    "{{\"subject\":{},\"principal\":{},\"targets\":[{}],\"ttl_secs\":{}}}",
-    json.write_string(subj),
-    json.write_string(subj),
-    json.write_string(target),
-    ttl,
-  )
-  resp := native_http_do(
-    "POST",
-    strings.format("{}/v1/pki/access-cert", base),
-    [
-      .{ name: "Authorization", value: strings.format("Bearer {}", dial_token) },
-      .{ name: "Content-Type", value: "application/json" },
-    ],
-    body,
-    true,
-    15,
-  ) catch .{}
-  if !resp.ok {
-    return .{
-      ok: false,
-      error: strings.format("dial access-cert mint failed (HTTP {}): {}", resp.status, trim_ascii(#cast(str, resp.body))),
+  region scratch(label: "door.dial.mint_cert", limit: 256 * 1024, zero_on_exit: true) {
+    body := strings.format(
+      "{{\"subject\":{},\"principal\":{},\"targets\":[{}],\"ttl_secs\":{}}}",
+      json.write_string(subj),
+      json.write_string(subj),
+      json.write_string(target),
+      ttl,
+    )
+    resp := native_http_do(
+      "POST",
+      strings.format("{}/v1/pki/access-cert", base),
+      [
+        .{ name: "Authorization", value: strings.format("Bearer {}", dial_token) },
+        .{ name: "Content-Type", value: "application/json" },
+      ],
+      body,
+      true,
+      15,
+    ) catch .{}
+    if !resp.ok {
+      err_msg := strings.format("dial access-cert mint failed (HTTP {}): {}", resp.status, trim_ascii(#cast(str, resp.body)))
+      in out {
+        return .{ ok: false, error: #clone(err_msg) }
+      }
+    }
+    in out {
+      return .{ ok: true, cert_b64: base64_encode_str(resp.body) }
     }
   }
-  return .{ ok: true, cert_b64: base64_encode_str(resp.body) }
 }

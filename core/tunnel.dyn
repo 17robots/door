@@ -451,46 +451,52 @@ struct TargetSessionSnap {
 
 // Re-checks live user sessions on `target_name` after the target is deleted or updated:
 // cuts any session whose target was deleted or whose backing token's roles are no longer allowed.
-pub fn tunnel_recheck_target_sessions(ts: *TunnelServer, target_name: str) usize in region {
+pub fn tunnel_recheck_target_sessions(ts: *TunnelServer, target_name: str) usize {
   if ts == nil || target_name.len == 0 { return 0 }
-  live := #alloc([]TargetSessionSnap, ts.slots.len)
-  live_count: usize = 0
   sync.lock(&ts.slots_lock)
-  for i in 0..ts.slots.len {
-    sl := &ts.slots[i]
-    if !sl.in_use || sl.origin_len > 0 { continue }
-    if fixed_str(sl.target_name[..], sl.target_name_len) != target_name { continue }
-    live[live_count] = .{ sid: sl.session_id, sid_len: sl.session_id_len, token_id: sl.token_id, token_id_len: sl.token_id_len }
-    live_count += 1
-  }
+  active := ts.active_slots
   sync.unlock(&ts.slots_lock)
+  if active == 0 { return 0 }
   n: usize = 0
-  for i in 0..live_count {
-    region {
-      sid := fixed_str(live[i].sid[..], live[i].sid_len)
-      tid := fixed_str(live[i].token_id[..], live[i].token_id_len)
-      why: str = ""
-      sq.checkout(ts.store_lock)
-      sess := get_session_summary(ts.store, sid) catch .{}
-      if sess.id.len > 0 && sess.status == "active" {
-        tgt := get_target(ts.store, target_name) catch .{}
-        if tgt.name.len == 0 {
-          why = "target deleted"
-        } else if tid.len > 0 {
-          tok := get_usable_door_token(ts.store, tid) catch .{}
-          if tok.id.len == 0 {
-            why = "token revoked or expired"
-          } else if !roles_csv_allows(tok.roles, tgt.allowed_roles) {
-            why = "target allowed_roles changed"
+  region snap(label: "door.tunnel.recheck_target_snap", limit: 512 * 1024, block: 64 * 1024) {
+    live := #alloc([]TargetSessionSnap, ts.slots.len)
+    live_count: usize = 0
+    sync.lock(&ts.slots_lock)
+    for i in 0..ts.slots.len {
+      sl := &ts.slots[i]
+      if !sl.in_use || sl.origin_len > 0 { continue }
+      if fixed_str(sl.target_name[..], sl.target_name_len) != target_name { continue }
+      live[live_count] = .{ sid: sl.session_id, sid_len: sl.session_id_len, token_id: sl.token_id, token_id_len: sl.token_id_len }
+      live_count += 1
+    }
+    sync.unlock(&ts.slots_lock)
+    for i in 0..live_count {
+      region scratch(label: "door.tunnel.recheck_target", limit: 128 * 1024) {
+        sid := fixed_str(live[i].sid[..], live[i].sid_len)
+        tid := fixed_str(live[i].token_id[..], live[i].token_id_len)
+        why: str = ""
+        sq.checkout(ts.store_lock)
+        sess := get_session_summary(ts.store, sid) catch .{}
+        if sess.id.len > 0 && sess.status == "active" {
+          tgt := get_target(ts.store, target_name) catch .{}
+          if tgt.name.len == 0 {
+            why = "target deleted"
+          } else if tid.len > 0 {
+            tok := get_usable_door_token(ts.store, tid) catch .{}
+            if tok.id.len == 0 {
+              why = "token revoked or expired"
+            } else if !roles_csv_allows(tok.roles, tgt.allowed_roles) {
+              why = "target allowed_roles changed"
+            }
           }
         }
+        if why.len > 0 {
+          update_session_state(ts.store, sid, "terminated", sess.bytes_in, sess.bytes_out, "", now_unix_secs()) catch {}
+          record_door_audit(ts.store, "system", "session_terminate", target_name, "ok", strings.format("sid={} subject={} {}", sid, sess.subject, why)) catch {}
+        }
+        sq.checkin(ts.store_lock)
+        if why.len > 0 && tunnel_kill_session(ts, sid) { n += 1 }
       }
-      if why.len > 0 {
-        update_session_state(ts.store, sid, "terminated", sess.bytes_in, sess.bytes_out, "", now_unix_secs()) catch {}
-        record_door_audit(ts.store, "system", "session_terminate", target_name, "ok", strings.format("sid={} subject={} {}", sid, sess.subject, why)) catch {}
-      }
-      sq.checkin(ts.store_lock)
-      if why.len > 0 && tunnel_kill_session(ts, sid) { n += 1 }
     }
   }
   return n
@@ -507,35 +513,41 @@ struct OriginSession {
 // roles and its target's allow-list, and cuts (status terminated, audited) each one that is
 // no longer allowed. Call after changing a connector's roles or a target; must be called
 // without holding the store lock. Returns how many it cut.
-pub fn tunnel_recheck_connector_sessions(ts: *TunnelServer) usize in region {
+pub fn tunnel_recheck_connector_sessions(ts: *TunnelServer) usize {
   if ts == nil { return 0 }
-  live := #alloc([]OriginSession, ts.slots.len)
-  live_count: usize = 0
   sync.lock(&ts.slots_lock)
-  for i in 0..ts.slots.len {
-    sl := &ts.slots[i]
-    if !sl.in_use || sl.origin_len == 0 { continue }
-    live[live_count] = .{ sid: sl.session_id, sid_len: sl.session_id_len, origin: sl.origin, origin_len: sl.origin_len }
-    live_count += 1
-  }
+  active := ts.active_slots
   sync.unlock(&ts.slots_lock)
+  if active == 0 { return 0 }
   n: usize = 0
-  for i in 0..live_count {
-    region {
-      sid := fixed_str(live[i].sid[..], live[i].sid_len)
-      origin := fixed_str(live[i].origin[..], live[i].origin_len)
-      why: str = ""
-      sq.checkout(ts.store_lock)
-      sess := get_session_summary(ts.store, sid) catch .{}
-      if sess.id.len > 0 && sess.status == "active" {
-        why = connector_client_recheck_locked(ts.store, origin, sess.target_name)
+  region snap(label: "door.tunnel.recheck_conn_snap", limit: 512 * 1024, block: 64 * 1024) {
+    live := #alloc([]OriginSession, ts.slots.len)
+    live_count: usize = 0
+    sync.lock(&ts.slots_lock)
+    for i in 0..ts.slots.len {
+      sl := &ts.slots[i]
+      if !sl.in_use || sl.origin_len == 0 { continue }
+      live[live_count] = .{ sid: sl.session_id, sid_len: sl.session_id_len, origin: sl.origin, origin_len: sl.origin_len }
+      live_count += 1
+    }
+    sync.unlock(&ts.slots_lock)
+    for i in 0..live_count {
+      region scratch(label: "door.tunnel.recheck_conn", limit: 128 * 1024) {
+        sid := fixed_str(live[i].sid[..], live[i].sid_len)
+        origin := fixed_str(live[i].origin[..], live[i].origin_len)
+        why: str = ""
+        sq.checkout(ts.store_lock)
+        sess := get_session_summary(ts.store, sid) catch .{}
+        if sess.id.len > 0 && sess.status == "active" {
+          why = connector_client_recheck_locked(ts.store, origin, sess.target_name)
+        }
+        if why.len > 0 {
+          update_session_state(ts.store, sid, "terminated", sess.bytes_in, sess.bytes_out, "", now_unix_secs()) catch {}
+          record_door_audit(ts.store, "system", "session_terminate", sess.target_name, "ok", strings.format("sid={} subject={} {}", sid, sess.subject, why)) catch {}
+        }
+        sq.checkin(ts.store_lock)
+        if why.len > 0 && tunnel_kill_session(ts, sid) { n += 1 }
       }
-      if why.len > 0 {
-        update_session_state(ts.store, sid, "terminated", sess.bytes_in, sess.bytes_out, "", now_unix_secs()) catch {}
-        record_door_audit(ts.store, "system", "session_terminate", sess.target_name, "ok", strings.format("sid={} subject={} {}", sid, sess.subject, why)) catch {}
-      }
-      sq.checkin(ts.store_lock)
-      if why.len > 0 && tunnel_kill_session(ts, sid) { n += 1 }
     }
   }
   return n
@@ -544,12 +556,11 @@ pub fn tunnel_recheck_connector_sessions(ts: *TunnelServer) usize in region {
 fn tunnel_handle_conn(ctx: *TunnelConnSlot) {
   ts := ctx.ts
   defer tunnel_conn_slot_release(ctx)
-  cs: DoorStream
-  stream_init_plain(&cs, ctx.client)
-  client := &cs
-  defer stream_close(client)
-
-  region {
+  region conn(label: "door.tunnel.conn", limit: 2 * 1024 * 1024, block: 64 * 1024) {
+    cs: DoorStream
+    stream_init_plain(&cs, ctx.client)
+    client := &cs
+    defer stream_close(client)
     hs_held := true
     defer {
       if hs_held { _ = atomic.fetch_sub_u32(&ts.handshakes_in_flight, 1, atomic.SeqCst) }
@@ -893,7 +904,7 @@ fn tunnel_accept_loop(ts: *TunnelServer) {
       continue
     }
     s := &ts.conn_slots[#cast(usize, slot_idx)]
-    slot_thread_reset(&s.alloc)
+    slot_thread_prepare(&s.alloc, "door.tunnel.conn_slot", false)
     s.ts = ts
     s.client = client
     _ = atomic.fetch_add_u32(&ts.active_conns, 1, atomic.SeqCst)
@@ -1135,15 +1146,15 @@ fn local_tunnel_slot_release(ctx: *LocalTunnelSlot) {
 fn local_tunnel_thread(ctx: *LocalTunnelSlot) {
   lt := ctx.lt
   defer local_tunnel_slot_release(ctx)
-  local: DoorStream
-  stream_init_plain(&local, ctx.conn)
-  defer stream_close(&local)
-  region {
+  region local_tun(label: "door.tunnel.local", limit: 2 * 1024 * 1024, block: 64 * 1024) {
+    local: DoorStream
+    stream_init_plain(&local, ctx.conn)
+    defer stream_close(&local)
     local_tunnel_serve(&local, ctx.tunnel_addr, ctx.session_id, ctx.grant, ctx.tls_opts) catch {
       return
     }
+    _ = atomic.fetch_add_u32(&lt.served, 1, atomic.SeqCst)
   }
-  _ = atomic.fetch_add_u32(&lt.served, 1, atomic.SeqCst)
 }
 
 // Takes ownership of the accepted local `conn` and carries it over its own gateway session on
@@ -1173,7 +1184,7 @@ pub fn local_tunnel_spawn(
     return false
   }
   s := &lt.slots[#cast(usize, slot_idx)]
-  slot_thread_reset(&s.alloc)
+  slot_thread_prepare(&s.alloc, "door.tunnel.local_slot", true)
   s.lt = lt
   s.conn = c
   s.tls_opts = tls_opts

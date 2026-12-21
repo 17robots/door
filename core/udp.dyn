@@ -426,11 +426,6 @@ nocopy struct UdpPendingBuf {
   data: []u8,
 }
 
-fn udp_pending_buf_reset(b: *UdpPendingBuf) {
-  b.data = []
-  release_region(&b.mem)
-}
-
 pub nocopy struct UdpPeer {
   state: u8,
   addr: socket.Address,
@@ -463,12 +458,14 @@ pub fn udp_peer_table_close(t: *UdpPeerTable) {
   for i in 0..t.workers.len {
     slot_thread_release(&t.workers[i].alloc)
   }
-  sync.lock(&t.lock)
   for i in 0..t.peers.len {
+    sync.lock(&t.lock)
     t.peers[i].pending_len = 0
-    udp_pending_buf_reset(&t.peers[i].pending_buf)
+    t.peers[i].pending_buf.data = []
+    old_mem := #take(&t.peers[i].pending_buf.mem)
+    sync.unlock(&t.lock)
+    _ = old_mem
   }
-  sync.unlock(&t.lock)
 }
 
 pub const UdpOfferSent: u8 = 0
@@ -541,8 +538,10 @@ pub fn udp_peer_abandon(t: *UdpPeerTable, idx: isize) {
   p := &t.peers[#cast(usize, idx)]
   p.state = UdpPeerFree
   p.pending_len = 0
-  udp_pending_buf_reset(&p.pending_buf)
+  p.pending_buf.data = []
+  old_mem := #take(&p.pending_buf.mem)
   sync.unlock(&t.lock)
+  _ = old_mem
 }
 
 fn udp_peer_release(t: *UdpPeerTable, idx: usize) {
@@ -551,10 +550,12 @@ fn udp_peer_release(t: *UdpPeerTable, idx: usize) {
   p.state = UdpPeerFree
   p.stream = nil
   p.pending_len = 0
-  udp_pending_buf_reset(&p.pending_buf)
+  p.pending_buf.data = []
+  old_mem := #take(&p.pending_buf.mem)
   t.finished += 1
   sync.condition_broadcast(&t.cond)
   sync.unlock(&t.lock)
+  _ = old_mem
 }
 
 // Peers whose tunnel is opening or open.
@@ -591,57 +592,91 @@ pub fn udp_peer_expire(t: *UdpPeerTable, now: i64) usize {
   return n
 }
 
+fn alloc_udp_pending_buf(cap: usize) UdpPendingBuf {
+  buf := UdpPendingBuf{ mem: region(label: "door.udp.pending", limit: 128 * 1024) }
+  in buf.mem {
+    buf.data = #try_alloc([]u8, cap) catch []
+  }
+  return #take(&buf)
+}
+
 fn peer_offer_locked(t: *UdpPeerTable, idx: usize, data: []const u8, now: i64) u8 {
-  p := &t.peers[idx]
-  if p.state == UdpPeerStarting {
-    if p.pending_buf.data.len == 0 {
-      in p.pending_buf.mem {
-        p.pending_buf.data = #alloc([]u8, UdpPendingBytes)
+  for {
+    p := &t.peers[idx]
+    if p.state == UdpPeerStarting {
+      if p.pending_buf.data.len == 0 {
+        sync.unlock(&t.lock)
+        fresh := alloc_udp_pending_buf(UdpPendingBytes)
+        if fresh.data.len == 0 { return UdpOfferDropped }
+        sync.lock(&t.lock)
+        if p.state == UdpPeerStarting && p.pending_buf.data.len == 0 {
+          p.pending_buf = #take(&fresh)
+        }
+        if fresh.data.len > 0 {
+          sync.unlock(&t.lock)
+          _ = #take(&fresh)
+          sync.lock(&t.lock)
+        }
+        continue
       }
+      if p.pending_len + data.len + 2 > p.pending_buf.data.len {
+        sync.unlock(&t.lock)
+        return UdpOfferDropped
+      }
+      in p.pending_buf.mem {
+        n := udp_encode_frame(p.pending_buf.data[p.pending_len..], data)
+        p.pending_len += n
+      }
+      atomic.store_u64(&p.last_active, #cast(u64, now), atomic.Relaxed)
+      sync.unlock(&t.lock)
+      return UdpOfferQueued
     }
-    if p.pending_len + data.len + 2 > p.pending_buf.data.len {
+    if p.state != UdpPeerReady || p.stream == nil {
       sync.unlock(&t.lock)
       return UdpOfferDropped
     }
-    in p.pending_buf.mem {
-      n := udp_encode_frame(p.pending_buf.data[p.pending_len..], data)
-      p.pending_len += n
+    if p.pending_buf.data.len < MaxUdpDatagram + 2 {
+      sync.unlock(&t.lock)
+      fresh := alloc_udp_pending_buf(MaxUdpDatagram + 2)
+      if fresh.data.len < MaxUdpDatagram + 2 { return UdpOfferDropped }
+      sync.lock(&t.lock)
+      old := UdpPendingBuf{}
+      if p.state == UdpPeerReady && p.pending_buf.data.len < MaxUdpDatagram + 2 {
+        old = #take(&p.pending_buf)
+        p.pending_buf = #take(&fresh)
+      }
+      if old.data.len > 0 || fresh.data.len > 0 {
+        sync.unlock(&t.lock)
+        _ = #take(&old)
+        _ = #take(&fresh)
+        sync.lock(&t.lock)
+      }
+      continue
     }
+    p.writing = true
     atomic.store_u64(&p.last_active, #cast(u64, now), atomic.Relaxed)
+    s := p.stream
     sync.unlock(&t.lock)
-    return UdpOfferQueued
-  }
-  if p.state != UdpPeerReady || p.stream == nil {
-    sync.unlock(&t.lock)
-    return UdpOfferDropped
-  }
-  if p.pending_buf.data.len < MaxUdpDatagram + 2 {
+    // Once Ready, `p.pending_buf.data` is no longer used for queuing and `p.writing == true` keeps
+    // the peer slot alive until we finish, so encoding directly into it avoids zeroing a
+    // 16 KiB stack frame on every datagram. Bound the write to 250ms so a stalled peer cannot
+    // head-of-line block the shared UDP receive loop for all other peers.
+    ok := true
     in p.pending_buf.mem {
-      p.pending_buf.data = #alloc([]u8, MaxUdpDatagram + 2)
+      n := udp_encode_frame(p.pending_buf.data[..MaxUdpDatagram + 2], data)
+      stream_write_all_timeout(s, p.pending_buf.data[..n], 250 * time.Millisecond) catch { ok = false }
     }
+    if !ok {
+      // A partial framed write leaves the framing stream out of sync; cut this stalled peer cleanly.
+      stream_shutdown(s)
+    }
+    sync.lock(&t.lock)
+    p.writing = false
+    if p.state != UdpPeerReady { sync.condition_broadcast(&t.cond) }
+    sync.unlock(&t.lock)
+    return if ok { UdpOfferSent } else { UdpOfferDropped }
   }
-  p.writing = true
-  atomic.store_u64(&p.last_active, #cast(u64, now), atomic.Relaxed)
-  s := p.stream
-  sync.unlock(&t.lock)
-  // Once Ready, `p.pending_buf.data` is no longer used for queuing and `p.writing == true` keeps
-  // the peer slot alive until we finish, so encoding directly into it avoids zeroing a
-  // 16 KiB stack frame on every datagram. Bound the write to 250ms so a stalled peer cannot
-  // head-of-line block the shared UDP receive loop for all other peers.
-  ok := true
-  in p.pending_buf.mem {
-    n := udp_encode_frame(p.pending_buf.data[..MaxUdpDatagram + 2], data)
-    stream_write_all_timeout(s, p.pending_buf.data[..n], 250 * time.Millisecond) catch { ok = false }
-  }
-  if !ok {
-    // A partial framed write leaves the framing stream out of sync; cut this stalled peer cleanly.
-    stream_shutdown(s)
-  }
-  sync.lock(&t.lock)
-  p.writing = false
-  if p.state != UdpPeerReady { sync.condition_broadcast(&t.cond) }
-  sync.unlock(&t.lock)
-  return if ok { UdpOfferSent } else { UdpOfferDropped }
+  return UdpOfferDropped
 }
 
 // Sends one datagram from local peer `idx` toward its target: framed onto its tunnel when it
@@ -725,68 +760,71 @@ fn udp_peer_reply(t: *UdpPeerTable, idx: usize, to: *const socket.Address, dec: 
   }
 }
 
-fn udp_peer_thread(ctx: *UdpPeerSlot) {
+fn udp_peer_serve(ctx: *UdpPeerSlot) in region {
   t := ctx.t
   idx := ctx.idx
   gw: DoorStream
-
-  region {
-    opened := false
-    err_text: str = ""
-    acquired := false
-    if ctx.agent != nil {
-      agent := ctx.agent
-      err_text = agent_client_acquire(agent)
-      if err_text.len == 0 {
-        acquired = true
-        err_text = agent_client_open(agent, ctx.target, "udp", &gw)
-        opened = err_text.len == 0
-      }
-      if opened {
-        _ = atomic.fetch_add_u32(&agent.client_opened, 1, atomic.SeqCst)
-        agent_log(agent, strings.format("client tunnel udp:{}: open for {}", ctx.target, udp_addr_text(&ctx.addr)))
-      } else {
-        _ = atomic.fetch_add_u32(&agent.client_refused, 1, atomic.SeqCst)
-        agent_log(agent, strings.format("client tunnel udp:{}: refused: {}", ctx.target, err_text))
-        err_text = ""
-      }
+  opened := false
+  err_text: str = ""
+  acquired := false
+  if ctx.agent != nil {
+    agent := ctx.agent
+    err_text = agent_client_acquire(agent)
+    if err_text.len == 0 {
+      acquired = true
+      err_text = agent_client_open(agent, ctx.target, "udp", &gw)
+      opened = err_text.len == 0
+    }
+    if opened {
+      _ = atomic.fetch_add_u32(&agent.client_opened, 1, atomic.SeqCst)
+      agent_log(agent, strings.format("client tunnel udp:{}: open for {}", ctx.target, udp_addr_text(&ctx.addr)))
     } else {
-      conn_ok := true
-      gconn := dial_host_port(ctx.tunnel_addr) catch {
-        conn_ok = false
-        break .{}
-      }
-      if conn_ok {
-        stream_init_plain(&gw, gconn)
-        opened = true
-        err_text = tunnel_client_handshake(&gw, ctx.tunnel_addr, ctx.session_id, ctx.grant, ctx.tls_opts, "udp")
-      } else {
-        err_text = strings.format("cannot reach the tunnel port {}", ctx.tunnel_addr)
-      }
+      _ = atomic.fetch_add_u32(&agent.client_refused, 1, atomic.SeqCst)
+      agent_log(agent, strings.format("client tunnel udp:{}: refused: {}", ctx.target, err_text))
+      err_text = ""
     }
-    if err_text.len > 0 {
-      console.eprintln("door udp tunnel (session={}): {}", ctx.session_id, err_text)
-    } else if opened && udp_peer_flush(t, idx, &gw) {
-      dec := UdpFrameDecoder{}
-      rbuf: [16384]u8
-      for {
-        n := stream_read(&gw, rbuf[..]) catch 0
-        if n == 0 { break }
-        udp_peer_reply(t, idx, &ctx.addr, &dec, rbuf[..n])
-      }
+  } else {
+    conn_ok := true
+    gconn := dial_host_port(ctx.tunnel_addr) catch {
+      conn_ok = false
+      break .{}
     }
+    if conn_ok {
+      stream_init_plain(&gw, gconn)
+      opened = true
+      err_text = tunnel_client_handshake(&gw, ctx.tunnel_addr, ctx.session_id, ctx.grant, ctx.tls_opts, "udp")
+    } else {
+      err_text = strings.format("cannot reach the tunnel port {}", ctx.tunnel_addr)
+    }
+  }
+  if err_text.len > 0 {
+    console.eprintln("door udp tunnel (session={}): {}", ctx.session_id, err_text)
+  } else if opened && udp_peer_flush(t, idx, &gw) {
+    dec := UdpFrameDecoder{}
+    rbuf: [16384]u8
+    for {
+      n := stream_read(&gw, rbuf[..]) catch 0
+      if n == 0 { break }
+      udp_peer_reply(t, idx, &ctx.addr, &dec, rbuf[..n])
+    }
+  }
 
-    // Stop the main loop writing to the stream, then free it.
-    sync.lock(&t.lock)
-    t.peers[idx].state = UdpPeerClosing
-    t.peers[idx].stream = nil
-    for t.peers[idx].writing {
-      _ = sync.condition_wait_timeout(&t.cond, &t.lock, 100 * time.Millisecond) catch .TimedOut
-    }
-    sync.unlock(&t.lock)
-    if opened { stream_close(&gw) }
-    if acquired { agent_client_release(ctx.agent) }
-    udp_peer_release(t, idx)
+  // Stop the main loop writing to the stream, then free it.
+  sync.lock(&t.lock)
+  t.peers[idx].state = UdpPeerClosing
+  t.peers[idx].stream = nil
+  for t.peers[idx].writing {
+    _ = sync.condition_wait_timeout(&t.cond, &t.lock, 100 * time.Millisecond) catch .TimedOut
+  }
+  sync.unlock(&t.lock)
+  if opened { stream_close(&gw) }
+  if acquired { agent_client_release(ctx.agent) }
+  udp_peer_release(t, idx)
+}
+
+fn udp_peer_thread(ctx: *UdpPeerSlot) {
+  region peer(label: "door.udp.peer", limit: 2 * 1024 * 1024, block: 64 * 1024) {
+    udp_peer_serve(ctx)
   }
 }
 
@@ -796,7 +834,7 @@ pub fn udp_peer_spawn_client(t: *UdpPeerTable, idx: isize, agent: *ConnectorAgen
   if idx < 0 { return false }
   u := #cast(usize, idx)
   ctx := &t.workers[u]
-  slot_thread_reset(&ctx.alloc)
+  slot_thread_prepare(&ctx.alloc, "door.udp.client_slot", false)
   ctx.t = t
   ctx.idx = u
   sync.lock(&t.lock)
@@ -827,7 +865,7 @@ pub fn udp_peer_spawn(
   if idx < 0 { return false }
   u := #cast(usize, idx)
   ctx := &t.workers[u]
-  slot_thread_reset(&ctx.alloc)
+  slot_thread_prepare(&ctx.alloc, "door.udp.peer_slot", true)
   ctx.t = t
   ctx.idx = u
   sync.lock(&t.lock)

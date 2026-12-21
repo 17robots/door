@@ -216,6 +216,7 @@ fn serve_connect(
   spare_tport := first_tport
   spare_at := core.now_unix_secs()
   cur_cert := cert
+  cert_buf: [8192]u8
   for {
     if sig_watch.active {
       sk := signal.poll(&sig_watch) catch signal.Kind.None
@@ -235,7 +236,7 @@ fn serve_connect(
       return 1
     }
     // Per-connection scratch: a long-running listener must not grow its region forever.
-    region scratch {
+    region scratch(label: "door.connect.conn", limit: 256 * 1024) {
       sid := spare_sid
       grant := spare_grant
       tport := spare_tport
@@ -250,9 +251,13 @@ fn serve_connect(
         next_cert := cur_cert
         a := authorize_with_remint(srv, tok, &next_cert, dial_opts, target, reason)
         if next_cert != cur_cert {
-          // Clone refreshed cert into outer region so it survives subsequent iterations.
-          in out {
-            cur_cert = #clone(next_cert)
+          if next_cert.len <= cert_buf.len {
+            for ci in 0..next_cert.len { cert_buf[ci] = next_cert[ci] }
+            cur_cert = #cast(str, cert_buf[..next_cert.len])
+          } else {
+            in out {
+              cur_cert = #clone(next_cert)
+            }
           }
         }
         if a.kind == AuthUnreachable {
@@ -323,6 +328,7 @@ fn serve_connect_udp(
   spare_tport := first_tport
   spare_at := core.now_unix_secs()
   cur_cert := cert
+  cert_buf: [8192]u8
   served := false
   buf := #alloc([]u8, core.MaxUdpDatagram + 1)
   for {
@@ -345,7 +351,7 @@ fn serve_connect_udp(
     }
     if r.count == 0 { continue }
     if r.count > core.MaxUdpDatagram {
-      region scratch {
+      region scratch(label: "door.connect.udp_drop", limit: 16 * 1024) {
         console.eprintln("door: dropped an oversized datagram from {} (more than {} bytes)", core.udp_addr_text(&from), core.MaxUdpDatagram)
       }
       continue
@@ -354,7 +360,7 @@ fn serve_connect_udp(
     if core.udp_peer_find_and_offer(t, &from, buf[..r.count], now) >= 0 { continue }
     // Slow path for a new peer: authorize a session and spawn its tunnel.
     if once && served { continue }
-    region scratch {
+    region scratch(label: "door.connect.udp_peer", limit: 256 * 1024) {
       idx := core.udp_peer_claim(t, &from, now)
       if idx < 0 {
         console.eprintln("door: dropped a datagram from {}: {} peers already open", core.udp_addr_text(&from), core.MaxUdpPeers)
@@ -373,8 +379,13 @@ fn serve_connect_udp(
         next_cert := cur_cert
         a := authorize_with_remint(srv, tok, &next_cert, dial_opts, target, reason)
         if next_cert != cur_cert {
-          in out {
-            cur_cert = #clone(next_cert)
+          if next_cert.len <= cert_buf.len {
+            for ci in 0..next_cert.len { cert_buf[ci] = next_cert[ci] }
+            cur_cert = #cast(str, cert_buf[..next_cert.len])
+          } else {
+            in out {
+              cur_cert = #clone(next_cert)
+            }
           }
         }
         if a.kind == AuthUnreachable {
@@ -468,7 +479,7 @@ fn await_jit_grant(srv: str, tok: str, cert: str, rid: str, wait_secs: i64) JitG
   waited: i64 = 0
   announced := false
   for {
-    region poll_mem {
+    region poll_mem(label: "door.connect.jit_poll", limit: 256 * 1024) {
       resp := core.door_api_request(srv, tok, cert, "GET", path, "") catch {
         in out { return .{ error: strings.format("cannot reach door gateway at {}", srv) } }
       }

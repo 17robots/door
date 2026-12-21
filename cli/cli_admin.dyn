@@ -183,7 +183,7 @@ fn connector_signal_loop(ctx: *ConnectorSignalCtx) {
   }
 }
 
-fn cmd_server(args: []const str) i32 in region {
+fn cmd_server(args: []const str) i32 in region out {
   port := port_flag(args, "--port", "9200")
   tport := port_flag(args, "--tunnel-port", "9202")
   if port == 0 || tport == 0 {
@@ -222,9 +222,6 @@ fn cmd_server(args: []const str) i32 in region {
   tls_key := find_flag(args, "--tls-key", env_or("DOOR_TLS_KEY", ""))
   dev_mode := has_flag(args, "--dev")
   ui_on := (has_flag(args, "--ui") || dev_mode) && !has_flag(args, "--no-ui")
-  // The admin token may come from the environment so it stays out of the process arguments.
-  admin_tok := find_flag(args, "--admin-token", env_or("DOOR_ADMIN_TOKEN", ""))
-  if admin_tok.len == 0 && dev_mode { admin_tok = "door-dev-admin" }
   dial_addr := find_flag(args, "--dial-addr", "")
   dial_pub := find_flag(args, "--dial-ca-pubkey", "")
   if dial_pub.len == 0 && dial_addr.len > 0 {
@@ -237,9 +234,17 @@ fn cmd_server(args: []const str) i32 in region {
     }
   }
 
-  if !dev_mode && admin_tok == core.DevAdminToken {
-    console.eprintln("error: refusing the well-known dev admin token '{}' without --dev; pass a secret --admin-token", core.DevAdminToken)
-    return 2
+  // Validate admin token before opening state DB, in a tight T0 secret boot scope so any
+  // env-loaded bootstrap token copy is scrubbed before long-lived serving begins.
+  has_admin_tok := false
+  region boot_auth_check(label: "door.server.boot_auth", limit: 64 * 1024, zero_on_exit: true) {
+    admin_tok := find_flag(args, "--admin-token", env_or("DOOR_ADMIN_TOKEN", ""))
+    if admin_tok.len == 0 && dev_mode { admin_tok = "door-dev-admin" }
+    if !dev_mode && admin_tok == core.DevAdminToken {
+      console.eprintln("error: refusing the well-known dev admin token '{}' without --dev; pass a secret --admin-token", core.DevAdminToken)
+      return 2
+    }
+    has_admin_tok = admin_tok.len > 0
   }
 
   store := core.open_door_store(state_path) catch {
@@ -265,43 +270,52 @@ fn cmd_server(args: []const str) i32 in region {
     }
   }
 
-  if admin_tok.len > 0 {
-    // A revoked admin token stays revoked across restarts; only a new value replaces it.
-    installed := core.install_admin_token(&store, admin_tok) catch {
-      console.eprintln("error: failed to store the admin token in '{}'", state_path)
-      return 1
-    }
-    if !installed {
-      console.eprintln("error: the configured admin token was revoked; set a new --admin-token / DOOR_ADMIN_TOKEN")
-      return 2
-    }
-    // The API (and its UI) speak TLS exactly when the gateway has a certificate.
-    ui_scheme := if tls_cert.len > 0 || tls_key.len > 0 { "https" } else { "http" }
-    console.println("door admin token ready (ui={}://{}:{}/ui)", ui_scheme, bind_host, port)
-    if dev_mode && admin_tok == core.DevAdminToken {
-      console.println("  WARNING: --dev mode is for local development only (do not use in production)")
-      console.println("  Admin token: {}", core.DevAdminToken)
-      console.println("  CLI setup:   export DOOR_ADDR={}://{}:{} DOOR_TOKEN={}", ui_scheme, bind_host, port, core.DevAdminToken)
+  if has_admin_tok {
+    region boot_auth(label: "door.server.boot_auth", limit: 64 * 1024, zero_on_exit: true) {
+      admin_tok := find_flag(args, "--admin-token", env_or("DOOR_ADMIN_TOKEN", ""))
+      if admin_tok.len == 0 && dev_mode { admin_tok = "door-dev-admin" }
+      // A revoked admin token stays revoked across restarts; only a new value replaces it.
+      installed := core.install_admin_token(&store, admin_tok) catch {
+        console.eprintln("error: failed to store the admin token in '{}'", state_path)
+        return 1
+      }
+      if !installed {
+        console.eprintln("error: the configured admin token was revoked; set a new --admin-token / DOOR_ADMIN_TOKEN")
+        return 2
+      }
+      // The API (and its UI) speak TLS exactly when the gateway has a certificate.
+      ui_scheme := if tls_cert.len > 0 || tls_key.len > 0 { "https" } else { "http" }
+      console.println("door admin token ready (ui={}://{}:{}/ui)", ui_scheme, bind_host, port)
+      if dev_mode && admin_tok == core.DevAdminToken {
+        console.println("  WARNING: --dev mode is for local development only (do not use in production)")
+        console.println("  Admin token: {}", core.DevAdminToken)
+        console.println("  CLI setup:   export DOOR_ADDR={}://{}:{} DOOR_TOKEN={}", ui_scheme, bind_host, port, core.DevAdminToken)
+      }
     }
   }
 
   cfg_roles: []core.RoleSpec
   if cfg_file.len > 0 {
-    loaded := core.load_door_config_file(cfg_file)
-    if !loaded.ok {
-      console.eprintln("error: invalid config '{}': {}", cfg_file, loaded.error)
-      return 1
+    // T0 boot region: DCF AST, target specs, and connector specs are freed before serve_door().
+    region boot_cfg(label: "door.server.boot_cfg", limit: 16 * 1024 * 1024, block: 64 * 1024) {
+      loaded := core.load_door_config_file(cfg_file)
+      if !loaded.ok {
+        console.eprintln("error: invalid config '{}': {}", cfg_file, loaded.error)
+        return 1
+      }
+      _ = core.sync_config_connectors(&store, loaded.config.connectors, cfg_file) catch {
+        console.eprintln("error: failed to apply connectors from '{}'", cfg_file)
+        return 1
+      }
+      sync_res := core.sync_config_targets(&store, loaded.config.targets, cfg_file) catch {
+        console.eprintln("error: failed to apply targets from '{}'", cfg_file)
+        return 1
+      }
+      in out {
+        cfg_roles = #clone(loaded.config.roles)
+      }
+      console.println("door: loaded {} target(s) from '{}' ({} changed, {} unchanged, {} removed)", loaded.config.targets.len, cfg_file, sync_res.upserted, sync_res.unchanged, sync_res.deleted)
     }
-    _ = core.sync_config_connectors(&store, loaded.config.connectors, cfg_file) catch {
-      console.eprintln("error: failed to apply connectors from '{}'", cfg_file)
-      return 1
-    }
-    sync_res := core.sync_config_targets(&store, loaded.config.targets, cfg_file) catch {
-      console.eprintln("error: failed to apply targets from '{}'", cfg_file)
-      return 1
-    }
-    cfg_roles = loaded.config.roles
-    console.println("door: loaded {} target(s) from '{}' ({} changed, {} unchanged, {} removed)", loaded.config.targets.len, cfg_file, sync_res.upserted, sync_res.unchanged, sync_res.deleted)
   }
 
   scfg := core.DoorServerConfig{
@@ -634,7 +648,7 @@ fn cmd_connector_run(args: []const str) i32 in region {
     console.println("door connector {}: dialing gateway {} (outbound only; this process listens on no port)", core.door_version(), gw)
   } else {
     for i in 0..cts.items.len {
-      region scratch {
+      region scratch(label: "door.connector.banner", limit: 64 * 1024) {
         console.println("door connector: client tunnel {} (sessions ride the gateway link)", core.client_tunnel_text(&cts.items[i]))
       }
     }

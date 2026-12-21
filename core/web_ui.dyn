@@ -39,7 +39,7 @@ pub fn door_web_ui_csp() str {
 
   tmp_buf: [512]u8
   tmp_len: usize = 0
-  region {
+  region csp_mem(label: "door.web_ui.csp", limit: 2 * 1024 * 1024) {
     html := door_web_ui_html()
     b := strings.make_builder(384)
     strings.push(&b, "default-src 'self'; script-src 'self'")

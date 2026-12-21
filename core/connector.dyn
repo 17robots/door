@@ -196,7 +196,8 @@ pub fn split_via(via_csv: str) []str in region {
     if trim_ascii(via_csv[pos..e]).len > 0 { count += 1 }
     pos = e + 1
   }
-  out := #alloc([]str, count)
+  out := #try_alloc([]str, count) catch []
+  if out.len == 0 { return out }
   idx: usize = 0
   pos = 0
   for pos < via_csv.len {
@@ -764,11 +765,11 @@ fn peer_text(fd: isize) str in region {
 fn hub_handle_conn(ctx: *HubConnSlot) {
   hub := ctx.hub
   defer hub_conn_slot_release(ctx)
-  stream: DoorStream
-  stream_init_plain(&stream, ctx.conn)
-  s := &stream
-  defer stream_close(s)
-  region {
+  region conn(label: "door.connector.hub_conn", limit: 2 * 1024 * 1024, block: 64 * 1024) {
+    stream: DoorStream
+    stream_init_plain(&stream, ctx.conn)
+    s := &stream
+    defer stream_close(s)
     hs_held := true
     defer {
       if hs_held { _ = atomic.fetch_sub_u32(&hub.handshakes_in_flight, 1, atomic.SeqCst) }
@@ -918,7 +919,7 @@ fn hub_control(hub: *ConnectorHub, s: *DoorStream, args: str, remote: str) in re
       } else if strings.starts_with(line, "REFUSED ") {
         hub_refused(hub, rec.name, line[8..])
       } else if strings.starts_with(line, "CLIENT ") {
-        region req {
+        region req(label: "door.connector.client_req", limit: 256 * 1024, zero_on_exit: true) {
           hub_client_request(hub, s, rec.name, line[7..])
         }
       }
@@ -1080,7 +1081,7 @@ fn hub_accept_loop(hub: *ConnectorHub) {
       continue
     }
     s := &hub.conn_slots[#cast(usize, slot_idx)]
-    slot_thread_reset(&s.alloc)
+    slot_thread_prepare(&s.alloc, "door.connector.hub_slot", false)
     s.hub = hub
     s.conn = conn
     _ = atomic.fetch_add_u32(&hub.active_conns, 1, atomic.SeqCst)

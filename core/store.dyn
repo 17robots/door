@@ -1093,7 +1093,7 @@ fn write_anchor_file(path: str, ck: *const AuditCheckpoint, sync_dir: bool) !io.
     }
     return
   }
-  region {
+  region tmp_mem(label: "door.store.anchor_tmp", limit: 64 * 1024) {
     tmp := strings.format("{}.tmp-{}", path, rnd)
     tx := try fs.atomic_begin(path, tmp)
     defer fs.atomic_abort(&tx)

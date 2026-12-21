@@ -89,7 +89,7 @@ pub fn issue_session_in_store(store: *const DoorStore, subject: str, tgt: *const
 }
 
 fn d_session_authorize(res: *http.Response, req: *const http.Request, st: *DoorServerState) !io.IoErr {
-  region {
+  region req_mem(label: "door.api.session_authorize", limit: 256 * 1024, zero_on_exit: true) {
     sub := door_authenticate(req, st)
     if !sub.ok {
       try send_json(res, 401, json_err("unauthorized"))
@@ -200,7 +200,7 @@ fn d_session_authorize(res: *http.Response, req: *const http.Request, st: *DoorS
 }
 
 fn d_sessions_list(res: *http.Response, req: *const http.Request, st: *DoorServerState) !io.IoErr {
-  region {
+  region req_mem(label: "door.api.sessions_list", limit: 4 * 1024 * 1024, block: 64 * 1024) {
     sub := door_authenticate(req, st)
     if !sub.ok {
       try send_json(res, 401, json_err("unauthorized"))
@@ -236,7 +236,7 @@ fn d_sessions_list(res: *http.Response, req: *const http.Request, st: *DoorServe
 }
 
 fn d_session_terminate(res: *http.Response, req: *const http.Request, st: *DoorServerState) !io.IoErr {
-  region {
+  region req_mem(label: "door.api.session_terminate", limit: 256 * 1024) {
     sub := door_authenticate(req, st)
     if !sub.ok || !subject_is_admin(&sub) {
       try send_json(res, 403, json_err("admin role required"))
@@ -276,7 +276,7 @@ fn d_session_terminate(res: *http.Response, req: *const http.Request, st: *DoorS
 }
 
 fn d_session_recording(res: *http.Response, req: *const http.Request, st: *DoorServerState) !io.IoErr {
-  region {
+  region req_mem(label: "door.api.session_recording", limit: 4 * 1024 * 1024, block: 64 * 1024) {
     sub := door_authenticate(req, st)
     if !sub.ok {
       try send_json(res, 401, json_err("unauthorized"))
@@ -319,7 +319,7 @@ fn write_request_fields(w: *json.Writer, r: *const AccessRequestRecord) {
 }
 
 fn d_requests_list(res: *http.Response, req: *const http.Request, st: *DoorServerState) !io.IoErr {
-  region {
+  region req_mem(label: "door.api.requests_list", limit: 4 * 1024 * 1024, block: 64 * 1024) {
     sub := door_authenticate(req, st)
     if !sub.ok {
       try send_json(res, 401, json_err("unauthorized"))
@@ -346,7 +346,7 @@ fn d_requests_list(res: *http.Response, req: *const http.Request, st: *DoorServe
 // GET /v1/requests/:id — the request's status. When the caller is the requester and the
 // request is approved, the single-use session grant is minted and returned exactly once.
 fn d_request_get(res: *http.Response, req: *const http.Request, st: *DoorServerState) !io.IoErr {
-  region {
+  region req_mem(label: "door.api.request_get", limit: 256 * 1024, zero_on_exit: true) {
     sub := door_authenticate(req, st)
     if !sub.ok {
       try send_json(res, 401, json_err("unauthorized"))
@@ -430,7 +430,7 @@ fn d_request_get(res: *http.Response, req: *const http.Request, st: *DoorServerS
 }
 
 fn d_request_approve(res: *http.Response, req: *const http.Request, st: *DoorServerState) !io.IoErr {
-  region {
+  region req_mem(label: "door.api.request_approve", limit: 256 * 1024) {
     sub := door_authenticate(req, st)
     if !sub.ok || !subject_is_admin(&sub) {
       try send_json(res, 403, json_err("admin role required"))
@@ -549,7 +549,7 @@ fn d_request_approve(res: *http.Response, req: *const http.Request, st: *DoorSer
 }
 
 fn d_request_deny(res: *http.Response, req: *const http.Request, st: *DoorServerState) !io.IoErr {
-  region {
+  region req_mem(label: "door.api.request_deny", limit: 256 * 1024) {
     sub := door_authenticate(req, st)
     if !sub.ok || !subject_is_admin(&sub) {
       try send_json(res, 403, json_err("admin role required"))

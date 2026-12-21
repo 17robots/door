@@ -47,13 +47,16 @@ pub fn tls_stream_connect(s: *DoorStream, opts: *const ClientTlsOpts, host: str,
   if opts.has_pin {
     return "certificate pins (--pin / DOOR_PIN) need a Linux build of door; use --ca on macOS"
   }
+  s.tls = nil
   s.tls_alloc.sess = nil
-  #clear(&s.tls_alloc.mem)
+  release_region(&s.tls_alloc.mem)
   fd := s.conn.descriptor
   no_anchors := false
   hs_err: io.IoErr = .InvalidInput
   hs_failed := false
-  in s.tls_alloc.mem {
+  // Load CA trust anchors in a dedicated scratch region so they are reclaimed right after
+  // handshake and never retained inside the tight `zero_on_exit` TLS session region.
+  region ca_scratch(label: "door.tls.ca_roots", limit: 8 * 1024 * 1024) {
     anchors := client_anchors(opts)
     if anchors.len == 0 {
       no_anchors = true
@@ -62,24 +65,27 @@ pub fn tls_stream_connect(s: *DoorStream, opts: *const ClientTlsOpts, host: str,
         _ = socket.receive_timeout(fd, timeout_ns) catch {}
         _ = socket.send_timeout(fd, timeout_ns) catch {}
       }
-      sess := tls13.client_handshake(net.connection_reader(&s.conn), net.connection_writer(&s.conn), .{
-        hostname: host,
-        anchors: anchors,
-        now_unix: time.realtime_now().seconds,
-        insecure_skip_verify: false,
-      }) catch err {
-        hs_failed = true
-        hs_err = err
-        break nil
-      }
-      if !hs_failed {
-        s.tls_alloc.sess = #cast(rawptr, sess)
-        s.tls = s.tls_alloc.sess
+      s.tls_alloc.mem = region(label: "door.tls.session", limit: 512 * 1024, zero_on_exit: true)
+      in s.tls_alloc.mem {
+        sess := tls13.client_handshake(net.connection_reader(&s.conn), net.connection_writer(&s.conn), .{
+          hostname: host,
+          anchors: anchors,
+          now_unix: time.realtime_now().seconds,
+          insecure_skip_verify: false,
+        }) catch err {
+          hs_failed = true
+          hs_err = err
+          break nil
+        }
+        if !hs_failed {
+          s.tls_alloc.sess = #cast(rawptr, sess)
+          s.tls = s.tls_alloc.sess
+        }
       }
     }
   }
   if no_anchors {
-    #clear(&s.tls_alloc.mem)
+    release_region(&s.tls_alloc.mem)
     if opts.ca_file.len > 0 {
       in out {
         return strings.format("cannot load CA file '{}'", opts.ca_file)
@@ -88,7 +94,7 @@ pub fn tls_stream_connect(s: *DoorStream, opts: *const ClientTlsOpts, host: str,
     return "no system root certificates found; pass --ca"
   }
   if hs_failed {
-    #clear(&s.tls_alloc.mem)
+    release_region(&s.tls_alloc.mem)
     if hs_err == .PermissionDenied { return "server certificate not trusted" }
     return "TLS handshake failed (is the server speaking TLS?)"
   }
@@ -143,7 +149,7 @@ pub fn tls_stream_close_notify(s: *DoorStream) {
 pub fn tls_stream_free(s: *DoorStream) {
   s.tls = nil
   s.tls_alloc.sess = nil
-  #clear(&s.tls_alloc.mem)
+  release_region(&s.tls_alloc.mem)
 }
 
 pub struct ApiTls {

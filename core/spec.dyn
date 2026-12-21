@@ -443,7 +443,7 @@ fn target_same(a: *const TargetRecord, b: *const TargetRecord) bool {
 pub fn sync_config_targets(store: *const DoorStore, specs: []const TargetSpec, cfg_file: str) ConfigSyncResult!io.IoErr in region {
   res := ConfigSyncResult{}
   for i in 0..specs.len {
-    region scratch {
+    region scratch(label: "door.spec.sync_target", limit: 128 * 1024) {
       rec := target_spec_record(&specs[i])
       prev := get_target(store, rec.name) catch .{}
       if prev.name.len > 0 && target_same(&prev, &rec) {
@@ -467,7 +467,7 @@ pub fn sync_config_targets(store: *const DoorStore, specs: []const TargetSpec, c
     }
     if declared { continue }
     _ = try delete_target(store, t.name)
-    region scratch {
+    region scratch(label: "door.spec.sync_target_del", limit: 64 * 1024) {
       try record_door_audit(store, "config", "target_delete", t.name, "ok", strings.format("removed from config file={}", cfg_file))
     }
     res.deleted += 1
@@ -481,7 +481,7 @@ pub fn sync_config_targets(store: *const DoorStore, specs: []const TargetSpec, c
 pub fn sync_config_connectors(store: *const DoorStore, specs: []const ConnectorSpec, cfg_file: str) []str!io.IoErr in region {
   removed: [..]str
   for c in specs {
-    region scratch {
+    region scratch(label: "door.spec.sync_connector", limit: 128 * 1024) {
       prev := get_connector(store, c.name) catch .{}
       roles := join_csv(c.roles)
       max := if c.max_client_sessions > 0 { c.max_client_sessions } else { DefaultConnectorClientSessions }
@@ -495,7 +495,7 @@ pub fn sync_config_connectors(store: *const DoorStore, specs: []const ConnectorS
   for e in existing {
     if e.source != "config" || connector_declared(specs, e.name) { continue }
     _ = try delete_connector(store, e.name)
-    region scratch {
+    region scratch(label: "door.spec.sync_connector_del", limit: 64 * 1024) {
       try record_door_audit(store, "config", "connector_delete", e.name, "ok", strings.format("removed from config file={}", cfg_file))
     }
     #push(&removed, e.name)

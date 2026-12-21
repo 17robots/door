@@ -9,7 +9,7 @@ use "std/net/http/evented"
 use sq "vendor/sqlite"
 
 fn d_targets_list(res: *http.Response, req: *const http.Request, st: *DoorServerState) !io.IoErr {
-  region {
+  region req_mem(label: "door.api.targets_list", limit: 4 * 1024 * 1024, block: 64 * 1024) {
     sub := door_authenticate(req, st)
     if !sub.ok {
       try send_json(res, 401, json_err("unauthorized"))
@@ -25,9 +25,7 @@ fn d_targets_list(res: *http.Response, req: *const http.Request, st: *DoorServer
     json.array_begin(&w)
     for i in 0..tgts.len {
       t := &tgts[i]
-      if !is_admin && !access_allowed(sub.roles, sub.via_cert, sub.cert_targets, t) {
-        continue
-      }
+      if !is_admin && !access_allowed(sub.roles, sub.via_cert, sub.cert_targets, t) { continue }
       json.object_begin(&w)
       json.field(&w, "name", t.name)
       json.field(&w, "protocol", t.protocol)
@@ -48,7 +46,7 @@ fn d_targets_list(res: *http.Response, req: *const http.Request, st: *DoorServer
 }
 
 fn d_targets_upsert(res: *http.Response, req: *const http.Request, st: *DoorServerState) !io.IoErr {
-  region {
+  region req_mem(label: "door.api.targets_upsert", limit: 1024 * 1024, block: 64 * 1024) {
     sub := door_authenticate(req, st)
     if !sub.ok || !subject_is_admin(&sub) {
       try send_json(res, 403, json_err("admin role required"))
@@ -128,7 +126,7 @@ fn d_targets_upsert(res: *http.Response, req: *const http.Request, st: *DoorServ
 }
 
 fn d_targets_delete(res: *http.Response, req: *const http.Request, st: *DoorServerState) !io.IoErr {
-  region {
+  region req_mem(label: "door.api.targets_delete", limit: 256 * 1024) {
     sub := door_authenticate(req, st)
     if !sub.ok || !subject_is_admin(&sub) {
       try send_json(res, 403, json_err("admin role required"))
@@ -161,7 +159,7 @@ fn d_targets_delete(res: *http.Response, req: *const http.Request, st: *DoorServ
 }
 
 fn d_tokens_list(res: *http.Response, req: *const http.Request, st: *DoorServerState) !io.IoErr {
-  region {
+  region req_mem(label: "door.api.tokens_list", limit: 4 * 1024 * 1024, block: 64 * 1024) {
     sub := door_authenticate(req, st)
     if !sub.ok || !subject_is_admin(&sub) {
       try send_json(res, 403, json_err("admin role required"))
@@ -191,7 +189,7 @@ fn d_tokens_list(res: *http.Response, req: *const http.Request, st: *DoorServerS
 }
 
 fn d_token_create(res: *http.Response, req: *const http.Request, st: *DoorServerState) !io.IoErr {
-  region {
+  region req_mem(label: "door.api.token_create", limit: 256 * 1024, zero_on_exit: true) {
     sub := door_authenticate(req, st)
     if !sub.ok || !subject_is_admin(&sub) {
       try send_json(res, 403, json_err("admin role required"))
@@ -266,7 +264,7 @@ fn d_token_create(res: *http.Response, req: *const http.Request, st: *DoorServer
 }
 
 fn d_token_revoke(res: *http.Response, req: *const http.Request, st: *DoorServerState) !io.IoErr {
-  region {
+  region req_mem(label: "door.api.token_revoke", limit: 256 * 1024) {
     sub := door_authenticate(req, st)
     if !sub.ok || !subject_is_admin(&sub) {
       try send_json(res, 403, json_err("admin role required"))
@@ -296,7 +294,7 @@ fn d_token_revoke(res: *http.Response, req: *const http.Request, st: *DoorServer
 }
 
 fn d_audit_list(res: *http.Response, req: *const http.Request, st: *DoorServerState) !io.IoErr {
-  region {
+  region req_mem(label: "door.api.audit_list", limit: 4 * 1024 * 1024, block: 64 * 1024) {
     sub := door_authenticate(req, st)
     if !sub.ok {
       try send_json(res, 401, json_err("unauthorized"))
@@ -360,7 +358,7 @@ fn send_audit_verify_response(res: *http.Response, vr: *const AuditVerifyResult)
 }
 
 fn audit_verify_work(job: *AuditVerifyJob) {
-  region {
+  region work_mem(label: "door.api.audit_verify_work", limit: 1024 * 1024, block: 64 * 1024) {
     vr := verify_door_audit_chain_snapshot(job.st.store, &job.st.lock)
     job.ok = vr.ok
     job.checked = vr.checked
@@ -373,7 +371,7 @@ fn audit_verify_work(job: *AuditVerifyJob) {
 }
 
 fn audit_verify_finish(res: *http.Response, _req: *const http.Request, job: *AuditVerifyJob) !io.IoErr {
-  region {
+  region fin_mem(label: "door.api.audit_verify_finish", limit: 128 * 1024) {
     vr := AuditVerifyResult{
       ok: job.ok,
       checked: job.checked,
@@ -388,7 +386,7 @@ fn audit_verify_finish(res: *http.Response, _req: *const http.Request, job: *Aud
 }
 
 fn d_audit_verify(res: *http.Response, req: *const http.Request, st: *DoorServerState) !io.IoErr {
-  region {
+  region req_mem(label: "door.api.audit_verify", limit: 1024 * 1024, block: 64 * 1024) {
     sub := door_authenticate(req, st)
     if !sub.ok {
       try send_json(res, 401, json_err("unauthorized"))
@@ -416,7 +414,7 @@ fn d_audit_verify(res: *http.Response, req: *const http.Request, st: *DoorServer
 // Admin-only: accept the current audit log as trusted after investigating a checkpoint
 // mismatch. Body: {"confirm_head_hash": "<head_hash from /v1/audit/verify>"}.
 fn d_audit_reanchor(res: *http.Response, req: *const http.Request, st: *DoorServerState) !io.IoErr {
-  region {
+  region req_mem(label: "door.api.audit_reanchor", limit: 1024 * 1024, block: 64 * 1024) {
     sub := door_authenticate(req, st)
     if !sub.ok || !subject_is_admin(&sub) {
       try send_json(res, 403, json_err("admin role required"))

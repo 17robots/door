@@ -99,7 +99,7 @@ pub fn strip_cookie_from_header(raw_cookie_hdr: str, drop_name: str) str in regi
   if raw_cookie_hdr.len == 0 || drop_name.len == 0 || !strings.contains(raw_cookie_hdr, drop_name) {
     return raw_cookie_hdr
   }
-  out := #alloc([]u8, raw_cookie_hdr.len)
+  out := #try_alloc([]u8, raw_cookie_hdr.len) catch { return "" }
   pos: usize = 0
   rest := raw_cookie_hdr
   first := true
@@ -147,9 +147,7 @@ pub fn rewrite_proxy_location(location: str, target_name: str, upstream_host: st
   if upstream_host.len > 0 && strings.starts_with(loc, "http://") {
     rest := loc[7..]
     if rest.len >= upstream_host.len && strings.starts_with(rest, upstream_host) {
-      if rest.len == upstream_host.len {
-        return strings.format("/app/{}/", target_name)
-      }
+      if rest.len == upstream_host.len { return strings.format("/app/{}/", target_name) }
       if rest[upstream_host.len] == '/' {
         return strings.format("/app/{}{}", target_name, rest[upstream_host.len..])
       }
@@ -375,7 +373,7 @@ fn door_authenticate_app_proxy(req: *const http.Request, st: *DoorServerState) D
 // Optional body `{"target": "<name>"}` scopes both the cookie Path and server-side session
 // strictly to that single target.
 fn d_ui_session_create(res: *http.Response, req: *const http.Request, st: *DoorServerState) !io.IoErr {
-  region {
+  region req_mem(label: "door.ui.session_create", limit: 256 * 1024, zero_on_exit: true) {
     sub := door_authenticate(req, st)
     if !sub.ok {
       try send_json(res, 401, json_err("unauthorized"))
@@ -482,7 +480,7 @@ fn d_ui_session_create(res: *http.Response, req: *const http.Request, st: *DoorS
 // POST /v1/ui/logout — clears the `door_app_session` cookie (both `/app` and any
 // target-scoped `/app/<target>` cookies) and invalidates server-side sessions.
 fn d_ui_session_logout(res: *http.Response, req: *const http.Request, st: *DoorServerState) !io.IoErr {
-  region {
+  region req_mem(label: "door.ui.session_logout", limit: 256 * 1024) {
     cookie_val := http.cookie(req, AppSessionCookieName) catch ""
     sub := door_authenticate(req, st)
     targets: [32]str
@@ -831,7 +829,16 @@ fn app_proxy_do_upstream(req: *const http.Request, st: *DoorServerState, subject
     if b == '\n' { fwd_cap += 1 }
   }
   fwd_stack: [64]http.Header
-  fwd_hdrs: []http.Header = if fwd_cap <= fwd_stack.len { fwd_stack[..] } else { #alloc([]http.Header, fwd_cap) }
+  fwd_hdrs: []http.Header
+  if fwd_cap <= fwd_stack.len {
+    fwd_hdrs = fwd_stack[..]
+  } else {
+    fwd_hdrs = #try_alloc([]http.Header, fwd_cap) catch {
+      dial_failed_out.* = false
+      err_out.* = "too many request headers"
+      return false
+    }
+  }
   fwd_n: usize = 0
 
   at := find_crlf(req_head, 0) + 2
@@ -955,7 +962,7 @@ fn app_proxy_do_upstream(req: *const http.Request, st: *DoorServerState, subject
     if !reused {
       dial_ok := true
       conn := net.Connection{}
-      region dial_scratch {
+      region dial_scratch(label: "door.app_proxy.dial", limit: 256 * 1024) {
         conn = dial_host_port_timeout(upstream_addr, 10 * time.Second) catch {
           dial_ok = false
           break .{}
@@ -1029,7 +1036,15 @@ fn app_proxy_send_result(res: *http.Response, req: *const http.Request, st: *Doo
     if b == '\n' { resp_cap += 1 }
   }
   resp_stack: [64]http.Header
-  resp_hdrs: []http.Header = if resp_cap <= resp_stack.len { resp_stack[..] } else { #alloc([]http.Header, resp_cap) }
+  resp_hdrs: []http.Header
+  if resp_cap <= resp_stack.len {
+    resp_hdrs = resp_stack[..]
+  } else {
+    resp_hdrs = #try_alloc([]http.Header, resp_cap) catch {
+      try send_json(res, 502, json_err("upstream response headers too large"))
+      return
+    }
+  }
   resp_n: usize = 0
   resp_ct: str = ""
 
@@ -1057,9 +1072,7 @@ fn app_proxy_send_result(res: *http.Response, req: *const http.Request, st: *Doo
     } else if strings.equal_ascii_fold(name, "Set-Cookie") {
       val = sanitize_proxy_set_cookie(val, tgt_name)
       if val.len == 0 { continue }
-    } else if strings.equal_ascii_fold(name, "Service-Worker-Allowed") {
-      continue
-    }
+    } else if strings.equal_ascii_fold(name, "Service-Worker-Allowed") { continue }
     if resp_n < resp_hdrs.len {
       resp_hdrs[resp_n] = .{ name: name, value: val }
       resp_n += 1
@@ -1118,7 +1131,7 @@ fn app_proxy_finish(res: *http.Response, req: *const http.Request, job: *AppProx
 
 // Reverse-proxies `/app/<target>[/<rest>]` to a registered `protocol == "http"` target.
 fn d_app_proxy(res: *http.Response, req: *const http.Request, st: *DoorServerState) !io.IoErr {
-  region {
+  region req_mem(label: "door.app_proxy.req", limit: 68 * 1024 * 1024, block: 64 * 1024) {
     parsed := parse_app_proxy_path(req.path)
     if !parsed.ok {
       try send_json(res, 404, json_err("not found"))
@@ -1230,6 +1243,7 @@ fn d_app_proxy(res: *http.Response, req: *const http.Request, st: *DoorServerSta
     // evented HTTP worker threads. Falls back to inline execution outside evented (unit tests).
     job := evented.job<AppProxyJob>(res)
     if job != nil {
+      job.mem = region(label: "door.app_proxy.job", limit: 68 * 1024 * 1024, block: 64 * 1024)
       job.st = st
       job.req = req.*
       in job.mem {
@@ -1241,8 +1255,7 @@ fn d_app_proxy(res: *http.Response, req: *const http.Request, st: *DoorServerSta
         job.upstream_target = #clone(upstream_target)
       }
       evented.run<AppProxyJob>(res, job, app_proxy_work, app_proxy_finish) catch {
-        released := #take(&job.mem)
-        _ = released
+        release_region(&job.mem)
         try send_json(res, 503, json_err("proxy busy; try again"))
       }
       return
