@@ -5,7 +5,7 @@
 // OpenSSL client and is refused here with a clear message.
 
 use "core/io"
-use "heap/strings"
+use "core/strings"
 use "std/fs"
 use "std/net"
 use "std/net/http"
@@ -62,22 +62,22 @@ pub fn tls_stream_connect(s: *DoorStream, opts: *const ClientTlsOpts, host: str,
       no_anchors = true
     } else {
       if timeout_ns > 0 {
-        _ = socket.receive_timeout(fd, timeout_ns) catch {}
-        _ = socket.send_timeout(fd, timeout_ns) catch {}
+        socket.receive_timeout(fd, timeout_ns) catch {}
+        socket.send_timeout(fd, timeout_ns) catch {}
       }
       s.tls_alloc.mem = region(label: "door.tls.session", limit: 512 * 1024, zero_on_exit: true)
       in s.tls_alloc.mem {
-        sess := tls13.client_handshake(net.connection_reader(&s.conn), net.connection_writer(&s.conn), .{
-          hostname: host,
-          anchors: anchors,
-          now_unix: time.realtime_now().seconds,
-          insecure_skip_verify: false,
-        }) catch err {
-          hs_failed = true
-          hs_err = err
-          break nil
-        }
-        if !hs_failed {
+        for _ in 0..1 {
+          sess := tls13.client_handshake(net.connection_reader(&s.conn), net.connection_writer(&s.conn), .{
+            hostname: host,
+            anchors: anchors,
+            now_unix: time.realtime_now().seconds,
+            insecure_skip_verify: false,
+          }) catch err {
+            hs_failed = true
+            hs_err = err
+            break
+          }
           s.tls_alloc.sess = #cast(rawptr, sess)
           s.tls = s.tls_alloc.sess
         }
@@ -98,8 +98,8 @@ pub fn tls_stream_connect(s: *DoorStream, opts: *const ClientTlsOpts, host: str,
     if hs_err == .PermissionDenied { return "server certificate not trusted" }
     return "TLS handshake failed (is the server speaking TLS?)"
   }
-  _ = socket.receive_timeout(fd, 0) catch {}
-  _ = socket.send_timeout(fd, 0) catch {}
+  socket.receive_timeout(fd, 0) catch {}
+  socket.send_timeout(fd, 0) catch {}
   return ""
 }
 
@@ -110,9 +110,11 @@ pub fn tls_stream_read(s: *DoorStream, dst: []u8, timeout_ns: i64) StreamRead!io
   if sess.read_pos >= sess.read_len && timeout_ns >= 0 {
     ev := try socket.wait(s.conn.descriptor, socket.PollReadable, timeout_ns)
     if ev == 0 { return .{ timed_out: true } }
-    _ = socket.receive_timeout(s.conn.descriptor, if timeout_ns > 0 { timeout_ns } else { time.Millisecond }) catch {}
+    rt := time.Millisecond
+    if timeout_ns > 0 { rt = timeout_ns }
+    socket.receive_timeout(s.conn.descriptor, rt) catch {}
   } else if timeout_ns < 0 {
-    _ = socket.receive_timeout(s.conn.descriptor, 0) catch {}
+    socket.receive_timeout(s.conn.descriptor, 0) catch {}
   }
   n := tls13.read(sess, dst) catch err {
     if timeout_ns >= 0 && socket.would_block(err) { return .{ timed_out: true } }
@@ -122,10 +124,11 @@ pub fn tls_stream_read(s: *DoorStream, dst: []u8, timeout_ns: i64) StreamRead!io
 }
 
 pub fn tls_stream_write_all_timeout(s: *DoorStream, data: []const u8, timeout_ns: i64) !io.IoErr {
-  limit := if timeout_ns > 0 { timeout_ns } else { 30 * time.Second }
-  _ = socket.send_timeout(s.conn.descriptor, limit) catch {}
+  limit := 30 * time.Second
+  if timeout_ns > 0 { limit = timeout_ns }
+  socket.send_timeout(s.conn.descriptor, limit) catch {}
   defer {
-    _ = socket.send_timeout(s.conn.descriptor, 0) catch {}
+    socket.send_timeout(s.conn.descriptor, 0) catch {}
   }
   sess := #cast(*tls13.Session, s.tls)
   sent: usize = 0
@@ -142,7 +145,7 @@ pub fn tls_stream_write_all(s: *DoorStream, data: []const u8) !io.IoErr {
 
 pub fn tls_stream_close_notify(s: *DoorStream) {
   if s.tls != nil {
-    _ = tls13.close_notify(#cast(*tls13.Session, s.tls)) catch {}
+    tls13.close_notify(#cast(*tls13.Session, s.tls)) catch {}
   }
 }
 

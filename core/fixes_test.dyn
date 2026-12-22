@@ -9,8 +9,8 @@ use "core/crypto/ed25519"
 use "core/fmt"
 use "core/io"
 use "core/sync/atomic"
-use json "heap/encoding/json"
-use "heap/strings"
+use json "core/encoding/json"
+use "core/strings"
 use "std/crypto/random"
 use "std/fs"
 use "std/net"
@@ -42,7 +42,7 @@ fn test_jit_request_state_machine() {
     store := open_mem_store()
     defer close_door_store(&store)
 
-    _ = create_access_request(&store, &AccessRequestRecord{ id: "req_1", subject: "bob", target_name: "db", status: "pending", requester_roles: "dba", requester_token_id: "dtok_1" }) catch {}
+    create_access_request(&store, &AccessRequestRecord{ id: "req_1", subject: "bob", target_name: "db", status: "pending", requester_roles: "dba", requester_token_id: "dtok_1" }) catch {}
     r := get_access_request(&store, "req_1") catch .{}
     testing.expect(r.requester_token_id == "dtok_1" && r.requester_roles == "dba", "requester credential captured")
 
@@ -57,14 +57,14 @@ fn test_jit_request_state_machine() {
 
     // Single-use grant consumption is atomic.
     now := now_unix_secs()
-    _ = create_session(&store, &SessionRecord{ id: "sess_a", subject: "bob", target_name: "db", target_address: "127.0.0.1:1", protocol: "tcp", grant_hash: "", status: "authorized", expires_at: now + 60, created_at: now }) catch {}
+    create_session(&store, &SessionRecord{ id: "sess_a", subject: "bob", target_name: "db", target_address: "127.0.0.1:1", protocol: "tcp", grant_hash: "", status: "authorized", expires_at: now + 60, created_at: now }) catch {}
     g1 := set_session_grant_once(&store, "sess_a", "h1") catch false
     g2 := set_session_grant_once(&store, "sess_a", "h2") catch true
     testing.expect(g1 && !g2, "JIT grant is minted for the requester exactly once")
     a1 := activate_session(&store, "sess_a") catch false
     a2 := activate_session(&store, "sess_a") catch true
     testing.expect(a1 && !a2, "a grant can be consumed only once")
-    _ = create_session(&store, &SessionRecord{ id: "sess_t", subject: "bob", target_name: "db", target_address: "127.0.0.1:1", protocol: "tcp", grant_hash: "x", status: "terminated", expires_at: now + 60, created_at: now }) catch {}
+    create_session(&store, &SessionRecord{ id: "sess_t", subject: "bob", target_name: "db", target_address: "127.0.0.1:1", protocol: "tcp", grant_hash: "x", status: "terminated", expires_at: now + 60, created_at: now }) catch {}
     a3 := activate_session(&store, "sess_t") catch true
     testing.expect(!a3, "a terminated session cannot be activated (terminate/registration race)")
   }
@@ -98,8 +98,8 @@ fn handshake(port: u16, sid: str, grant: str) net.Connection in region {
     testing.expect(false, "connect tunnel failed")
     return .{}
   }
-  _ = net.connection_write(&c, strings.format("DOOR-V1 {} {}\n", sid, grant)) catch {}
-  return c
+  net.connection_write(&c, strings.format("DOOR-V1 {} {}\n", sid, grant)) catch {}
+  return #take(&c)
 }
 
 fn read_reply(c: *net.Connection) str in region {
@@ -125,7 +125,7 @@ fn add_session(store: *DoorStore, sid: str, grant: str, status: str, ttl: i64, a
   now := now_unix_secs()
   gh_buf: [64]u8
   gh := sha256_hex_str_buf(&gh_buf, grant)
-  _ = create_session(store, &SessionRecord{ id: sid, subject: "alice", target_name: "hold", target_address: addr, protocol: "tcp", grant_hash: gh, status: status, expires_at: now + ttl, created_at: now }) catch {}
+  create_session(store, &SessionRecord{ id: sid, subject: "alice", target_name: "hold", target_address: addr, protocol: "tcp", grant_hash: gh, status: status, expires_at: now + ttl, created_at: now }) catch {}
 }
 
 fn test_tunnel_capacity_terminate_and_deadline() {
@@ -135,17 +135,17 @@ fn test_tunnel_capacity_terminate_and_deadline() {
       testing.expect(false, "hold listen failed")
       return
     }
-    defer net.listener_close(&hl)
     haddr = socket.ipv4(127, 0, 0, 1, listening_port(hl.descriptor, 0))
     hold_addr := loopback_addr(listening_port(hl.descriptor, 0))
-    hs := HoldSrv{ lock: sync.mutex(), listener: hl }
+    hs := HoldSrv{ lock: sync.mutex(), listener: #take(&hl) }
+    defer net.listener_close(&hs.listener)
     hth := posix.spawn<HoldSrv>(hold_srv_loop, &hs, .{ stack_size: 256 * 1024 }) catch nil
     testing.expect(hth != nil, "hold thread spawned")
 
     store := open_mem_store()
     defer close_door_store(&store)
     slock := sq.gate()
-    _ = upsert_target(&store, &TargetRecord{ name: "hold", protocol: "tcp", address: hold_addr, max_session_secs: 600, allowed_roles: "admin" }) catch {}
+    upsert_target(&store, &TargetRecord{ name: "hold", protocol: "tcp", address: hold_addr, max_session_secs: 600, allowed_roles: "admin" }) catch {}
     add_session(&store, "sess_c1", "g1", "authorized", 600, hold_addr)
     add_session(&store, "sess_c2", "g2", "authorized", 600, hold_addr)
     add_session(&store, "sess_c3", "g3", "terminated", 600, hold_addr)
@@ -202,7 +202,7 @@ fn test_tunnel_capacity_terminate_and_deadline() {
     w := net.connect_tcp_ipv4(&haddr) catch .{}
     if w.descriptor > 0 { net.connection_close(&w) }
     if hth != nil {
-      _ = posix.join(hth) catch {}
+      posix.join(hth) catch {}
       sync.lock(&hs.lock)
       sync.unlock(&hs.lock)
     }
@@ -214,12 +214,12 @@ fn test_scoped_listings() {
     store := open_mem_store()
     defer close_door_store(&store)
     now := now_unix_secs()
-    _ = create_session(&store, &SessionRecord{ id: "s_bob", subject: "bob", target_name: "t", target_address: "a:1", protocol: "tcp", grant_hash: "h", status: "closed", expires_at: now + 1, created_at: now }) catch {}
-    _ = create_session(&store, &SessionRecord{ id: "s_eve", subject: "eve", target_name: "t", target_address: "a:1", protocol: "tcp", grant_hash: "h", status: "closed", expires_at: now + 1, created_at: now }) catch {}
-    _ = create_access_request(&store, &AccessRequestRecord{ id: "r_bob", subject: "bob", target_name: "t", created_at: now }) catch {}
-    _ = create_access_request(&store, &AccessRequestRecord{ id: "r_eve", subject: "eve", target_name: "t", created_at: now }) catch {}
-    _ = record_door_audit(&store, "bob", "x", "t", "ok", "") catch {}
-    _ = record_door_audit(&store, "eve", "x", "t", "ok", "") catch {}
+    create_session(&store, &SessionRecord{ id: "s_bob", subject: "bob", target_name: "t", target_address: "a:1", protocol: "tcp", grant_hash: "h", status: "closed", expires_at: now + 1, created_at: now }) catch {}
+    create_session(&store, &SessionRecord{ id: "s_eve", subject: "eve", target_name: "t", target_address: "a:1", protocol: "tcp", grant_hash: "h", status: "closed", expires_at: now + 1, created_at: now }) catch {}
+    create_access_request(&store, &AccessRequestRecord{ id: "r_bob", subject: "bob", target_name: "t", created_at: now }) catch {}
+    create_access_request(&store, &AccessRequestRecord{ id: "r_eve", subject: "eve", target_name: "t", created_at: now }) catch {}
+    record_door_audit(&store, "bob", "x", "t", "ok", "") catch {}
+    record_door_audit(&store, "eve", "x", "t", "ok", "") catch {}
 
     bs := list_sessions_scoped(&store, 100, "bob", false) catch []
     testing.expect(bs.len == 1 && bs[0].id == "s_bob", "non-admin sees only own sessions")
@@ -243,7 +243,7 @@ fn test_config_target_sync_removes_undeclared() {
   region {
     store := open_mem_store()
     defer close_door_store(&store)
-    _ = upsert_target(&store, &TargetRecord{ name: "api-made", protocol: "tcp", address: "10.0.0.9:22", max_session_secs: 60, allowed_roles: "admin" }) catch {}
+    upsert_target(&store, &TargetRecord{ name: "api-made", protocol: "tcp", address: "10.0.0.9:22", max_session_secs: 60, allowed_roles: "admin" }) catch {}
 
     two: []const TargetSpec = [spec("a", "10.0.0.1:1"), spec("b", "10.0.0.2:2")]
     r1 := sync_config_targets(&store, two, "door.dcf") catch .{}
@@ -261,7 +261,7 @@ fn test_config_target_sync_removes_undeclared() {
     testing.expect(a.source == "config", "declared target is config-sourced")
 
     // An API update of a config target keeps config ownership.
-    _ = upsert_target(&store, &TargetRecord{ name: "a", protocol: "tcp", address: "10.0.0.7:1", max_session_secs: 60, allowed_roles: "admin" }) catch {}
+    upsert_target(&store, &TargetRecord{ name: "a", protocol: "tcp", address: "10.0.0.7:1", max_session_secs: 60, allowed_roles: "admin" }) catch {}
     a2 := get_target(&store, "a") catch .{}
     testing.expect(a2.source == "config", "API edit does not steal a config target")
 
@@ -308,11 +308,11 @@ fn insert_legacy_row(store: *const DoorStore, prev: str, ts: i64, subject: str, 
     return ""
   }
   defer sq.finalize(&q.statement)
-  _ = sq.bind_str(&q.statement, 1, subject) catch {}
-  _ = sq.bind_str(&q.statement, 2, detail) catch {}
-  _ = sq.bind_i64(&q.statement, 3, ts) catch {}
-  _ = sq.bind_str(&q.statement, 4, prev) catch {}
-  _ = sq.bind_str(&q.statement, 5, eh) catch {}
+  sq.bind_str(&q.statement, 1, subject) catch {}
+  sq.bind_str(&q.statement, 2, detail) catch {}
+  sq.bind_i64(&q.statement, 3, ts) catch {}
+  sq.bind_str(&q.statement, 4, prev) catch {}
+  sq.bind_str(&q.statement, 5, eh) catch {}
   _ = sq.next(&q.statement) catch false
   return eh
 }
@@ -333,8 +333,8 @@ fn test_audit_chain_legacy_v2_and_checkpoints() {
     testing.expect(v0.checkpoint == "meta", "upgrade anchors the existing head")
 
     // New rows use v2 and chain on from the legacy head.
-    _ = record_door_audit(&store, "bob|x", "act", "t", "ok", "d") catch {}
-    _ = record_door_audit(&store, "root", "act", "t", "ok", "d2") catch {}
+    record_door_audit(&store, "bob|x", "act", "t", "ok", "d") catch {}
+    record_door_audit(&store, "root", "act", "t", "ok", "d2") catch {}
     v1 := verify_door_audit_chain(&store)
     testing.expect(v1.ok && v1.checked == 4 && v1.last_id == 4 && v1.head_hash.len == 64, v1.error)
     rows := list_door_audit(&store, 10) catch []
@@ -365,8 +365,8 @@ fn test_audit_chain_legacy_v2_and_checkpoints() {
     testing.expect(!v5.ok && strings.contains(v5.error, "truncated"), "truncation detected via meta checkpoint")
 
     // Later audited writes (e.g. a restart) must not re-anchor over the truncation.
-    _ = record_door_audit(&store, "root", "after", "t", "ok", "d3") catch {}
-    _ = record_door_audit(&store, "root", "after", "t", "ok", "d4") catch {}
+    record_door_audit(&store, "root", "after", "t", "ok", "d3") catch {}
+    record_door_audit(&store, "root", "after", "t", "ok", "d4") catch {}
     v6 := verify_door_audit_chain(&store)
     testing.expect(!v6.ok && strings.contains(v6.error, "checkpoint"), "truncation stays detected after new audit rows")
   }
@@ -392,9 +392,9 @@ fn test_audit_anchor_file_detects_meta_rewrite() {
     defer close_door_store(&store)
     path := strings.format("/tmp/door-anchor-test-{}", random_hex(6))
     set_audit_anchor_path(&store, path) catch { testing.expect(false, "set anchor path") }
-    _ = record_door_audit(&store, "root", "a", "t", "ok", "1") catch {}
-    _ = record_door_audit(&store, "root", "a", "t", "ok", "2") catch {}
-    _ = record_door_audit(&store, "root", "a", "t", "ok", "3") catch {}
+    record_door_audit(&store, "root", "a", "t", "ok", "1") catch {}
+    record_door_audit(&store, "root", "a", "t", "ok", "2") catch {}
+    record_door_audit(&store, "root", "a", "t", "ok", "3") catch {}
     ok := verify_door_audit_chain(&store)
     testing.expect(ok.ok && ok.checkpoint == "meta+file" && ok.last_id == 3, ok.error)
 
@@ -408,10 +408,10 @@ fn test_audit_anchor_file_detects_meta_rewrite() {
     testing.expect(!bad.ok && strings.contains(bad.error, "anchor file"), "sidecar anchor detects truncation hidden from meta")
 
     // A new row chains on the forged meta checkpoint, but must not rewrite the sidecar.
-    _ = record_door_audit(&store, "root", "a", "t", "ok", "4") catch {}
+    record_door_audit(&store, "root", "a", "t", "ok", "4") catch {}
     still := verify_door_audit_chain(&store)
     testing.expect(!still.ok && strings.contains(still.error, "anchor file"), "sidecar keeps reporting after later writes")
-    _ = fs.remove(path) catch {}
+    fs.remove(path) catch {}
   }
 }
 
@@ -420,7 +420,7 @@ fn test_dev_token_ttl_and_revocation() {
     store := open_mem_store()
     defer close_door_store(&store)
 
-    _ = upsert_door_token(&store, "admin", "root", "admin", DevAdminToken, 0) catch {}
+    upsert_door_token(&store, "admin", "root", "admin", DevAdminToken, 0) catch {}
     dev_ok := lookup_door_token(&store, DevAdminToken) catch .{}
     testing.expect(dev_ok.id.len > 0, "dev token works in --dev")
     n := revoke_dev_admin_token(&store) catch 0
@@ -436,7 +436,7 @@ fn test_dev_token_ttl_and_revocation() {
     big_ok := true
     upsert_door_token(&store, "t_big", "bob", "dba", "raw-big", 9223372036854775807) catch { big_ok = false }
     testing.expect(!big_ok, "overflowing TTL rejected")
-    _ = upsert_door_token(&store, "t_ok", "bob", "dba", "raw-ok", 600) catch {}
+    upsert_door_token(&store, "t_ok", "bob", "dba", "raw-ok", 600) catch {}
     t := lookup_door_token(&store, "raw-ok") catch .{}
     testing.expect(t.expires_at > now_unix_secs() && t.expires_at <= now_unix_secs() + 600, "bounded TTL expires")
 
@@ -485,9 +485,9 @@ fn test_audit_reanchor_after_investigation() {
     defer close_door_store(&store)
     path := strings.format("/tmp/door-reanchor-test-{}", random_hex(6))
     set_audit_anchor_path(&store, path) catch { testing.expect(false, "set anchor path") }
-    _ = record_door_audit(&store, "root", "a", "t", "ok", "1") catch {}
-    _ = record_door_audit(&store, "root", "a", "t", "ok", "2") catch {}
-    _ = record_door_audit(&store, "root", "a", "t", "ok", "3") catch {}
+    record_door_audit(&store, "root", "a", "t", "ok", "1") catch {}
+    record_door_audit(&store, "root", "a", "t", "ok", "2") catch {}
+    record_door_audit(&store, "root", "a", "t", "ok", "3") catch {}
 
     // An empty confirm or a consistent log: nothing to accept blindly.
     testing.expect(!reanchor_door_audit(&store, "", "root").ok, "empty confirm hash refused")
@@ -517,7 +517,7 @@ fn test_audit_reanchor_after_investigation() {
     broken := verify_door_audit_chain(&store)
     forged := reanchor_door_audit(&store, broken.head_hash, "root")
     testing.expect(!forged.ok && strings.contains(forged.error, "chain itself"), "a tampered chain cannot be re-anchored")
-    _ = fs.remove(path) catch {}
+    fs.remove(path) catch {}
   }
 }
 
@@ -542,7 +542,8 @@ fn api(st: *DoorServerState, handler: fn(*http.Response, *const http.Request, *D
   handler(&res, &req, st) catch { testing.expect(false, "handler failed") }
   out := fmt.text(&buf)
   sep := strings.find(out, "\r\n\r\n") catch out.len
-  resp_body := if sep + 4 <= out.len { #clone(out[sep + 4..]) } else { "" }
+  resp_body := ""
+  if sep + 4 <= out.len { resp_body = #clone(out[sep + 4..]) }
   return .{ status: res.status, body: resp_body }
 }
 
@@ -571,7 +572,7 @@ fn jbool(body: str, key: str) bool in region {
 }
 
 fn jit_target(store: *DoorStore, roles: str) {
-  _ = upsert_target(store, &TargetRecord{ name: "db", protocol: "tcp", address: "127.0.0.1:1", max_session_secs: 600, require_approval: true, allowed_roles: roles }) catch {}
+  upsert_target(store, &TargetRecord{ name: "db", protocol: "tcp", address: "127.0.0.1:1", max_session_secs: 600, require_approval: true, allowed_roles: roles }) catch {}
 }
 
 // Only the credential that made a JIT request may collect its grant, and only while it is
@@ -582,9 +583,9 @@ fn test_jit_pickup_bound_to_requesting_credential() {
     store := open_mem_store()
     defer close_door_store(&store)
     jit_target(&store, "dba")
-    _ = upsert_door_token(&store, "admin", "root", "admin", "raw-admin", 0) catch {}
-    _ = upsert_door_token(&store, "dtok_b1", "bob", "dba", "raw-bob-1", 600) catch {}
-    _ = upsert_door_token(&store, "dtok_b2", "bob", "dba", "raw-bob-2", 600) catch {}
+    upsert_door_token(&store, "admin", "root", "admin", "raw-admin", 0) catch {}
+    upsert_door_token(&store, "dtok_b1", "bob", "dba", "raw-bob-1", 600) catch {}
+    upsert_door_token(&store, "dtok_b2", "bob", "dba", "raw-bob-2", 600) catch {}
     st := DoorServerState{ store: &store, tunnel_port: 9202, lock: sq.gate() }
     adm := tok_auth("raw-admin")
     b1 := tok_auth("raw-bob-1")
@@ -623,7 +624,7 @@ fn test_jit_pickup_bound_to_requesting_credential() {
     testing.expect(sib.status == 403 && !strings.contains(sib.body, "grant_token"), sib.body)
 
     // A request with no recorded requester credential cannot be approved.
-    _ = create_access_request(&store, &AccessRequestRecord{ id: "req_nocred", subject: "bob", target_name: "db", status: "pending", created_at: now_unix_secs() }) catch {}
+    create_access_request(&store, &AccessRequestRecord{ id: "req_nocred", subject: "bob", target_name: "db", status: "pending", created_at: now_unix_secs() }) catch {}
     lg := api(&st, d_request_approve, "POST", "/v1/requests/:id/approve", adm, "req_nocred", "{}")
     testing.expect(lg.status == 403, lg.body)
     still := get_access_request(&store, "req_nocred") catch .{}
@@ -638,7 +639,7 @@ fn test_dial_cert_identity_and_roles() {
     store := open_mem_store()
     defer close_door_store(&store)
     jit_target(&store, "dba")
-    _ = upsert_door_token(&store, "admin", "root", "admin", "raw-admin", 0) catch {}
+    upsert_door_token(&store, "admin", "root", "admin", "raw-admin", 0) catch {}
     cfg := parse_door_config_source("roles {\n  dba { subjects = [\"root\", \"alice\"] }\n}\n")
     testing.expect(cfg.ok, cfg.error)
     seed: [32]u8
@@ -656,8 +657,8 @@ fn test_dial_cert_identity_and_roles() {
 
     // The bootstrap admin ("root" token) owns these rows; a cert subject "root" must not see them.
     now := now_unix_secs()
-    _ = create_session(&store, &SessionRecord{ id: "sess_admin", subject: "root", target_name: "db", target_address: "127.0.0.1:1", protocol: "tcp", grant_hash: "h", status: "closed", expires_at: now + 60, created_at: now }) catch {}
-    _ = record_door_audit(&store, "root", "secret_admin_action", "db", "ok", "") catch {}
+    create_session(&store, &SessionRecord{ id: "sess_admin", subject: "root", target_name: "db", target_address: "127.0.0.1:1", protocol: "tcp", grant_hash: "h", status: "closed", expires_at: now + 60, created_at: now }) catch {}
+    record_door_audit(&store, "root", "secret_admin_action", "db", "ok", "") catch {}
     rec := api(&st, d_session_recording, "GET", "/v1/sessions/:id/recording", root_cert, "sess_admin", "")
     testing.expect(rec.status == 403, rec.body)
     ls := api(&st, d_sessions_list, "GET", "/v1/sessions", root_cert, "", "")
@@ -688,10 +689,10 @@ fn test_dial_cert_identity_and_roles() {
     testing.expect(tk.status == 400, tk.body)
 
     // Cert requests stored by 0.3.0 under the bare subject are renamed on upgrade (idempotently).
-    _ = create_access_request(&store, &AccessRequestRecord{ id: "req_old_cert", subject: "carol", target_name: "db", status: "approved", created_at: now, via_cert: true }) catch {}
-    _ = set_access_request_session(&store, "req_old_cert", "sess_old_cert") catch {}
-    _ = create_session(&store, &SessionRecord{ id: "sess_old_cert", subject: "carol", target_name: "db", target_address: "127.0.0.1:1", protocol: "tcp", grant_hash: "", status: "authorized", expires_at: now + 60, created_at: now }) catch {}
-    _ = create_access_request(&store, &AccessRequestRecord{ id: "req_old_tok", subject: "carol", target_name: "db", status: "pending", created_at: now, requester_token_id: "dtok_c" }) catch {}
+    create_access_request(&store, &AccessRequestRecord{ id: "req_old_cert", subject: "carol", target_name: "db", status: "approved", created_at: now, via_cert: true }) catch {}
+    set_access_request_session(&store, "req_old_cert", "sess_old_cert") catch {}
+    create_session(&store, &SessionRecord{ id: "sess_old_cert", subject: "carol", target_name: "db", target_address: "127.0.0.1:1", protocol: "tcp", grant_hash: "", status: "authorized", expires_at: now + 60, created_at: now }) catch {}
+    create_access_request(&store, &AccessRequestRecord{ id: "req_old_tok", subject: "carol", target_name: "db", status: "pending", created_at: now, requester_token_id: "dtok_c" }) catch {}
     migrate_door_schema(&store) catch { testing.expect(false, "migrate") }
     migrate_door_schema(&store) catch { testing.expect(false, "migrate again") }
     mc := get_access_request(&store, "req_old_cert") catch .{}
@@ -722,18 +723,18 @@ fn test_terminate_inside_register_activate_window() {
       testing.expect(false, "hold listen failed")
       return
     }
-    defer net.listener_close(&hl)
     haddr = socket.ipv4(127, 0, 0, 1, listening_port(hl.descriptor, 0))
     hold_addr := loopback_addr(listening_port(hl.descriptor, 0))
-    hs := HoldSrv{ lock: sync.mutex(), listener: hl }
+    hs := HoldSrv{ lock: sync.mutex(), listener: #take(&hl) }
+    defer net.listener_close(&hs.listener)
     hth := posix.spawn<HoldSrv>(hold_srv_loop, &hs, .{ stack_size: 256 * 1024 }) catch nil
 
     store := open_mem_store()
     defer close_door_store(&store)
-    _ = upsert_target(&store, &TargetRecord{ name: "hold", protocol: "tcp", address: hold_addr, max_session_secs: 600, allowed_roles: "admin" }) catch {}
-    _ = upsert_door_token(&store, "admin", "root", "admin", "raw-admin", 0) catch {}
+    upsert_target(&store, &TargetRecord{ name: "hold", protocol: "tcp", address: hold_addr, max_session_secs: 600, allowed_roles: "admin" }) catch {}
+    upsert_door_token(&store, "admin", "root", "admin", "raw-admin", 0) catch {}
     now := now_unix_secs()
-    _ = create_session(&store, &SessionRecord{ id: "sess_race", subject: "alice", target_name: "hold", target_address: hold_addr, protocol: "tcp", grant_hash: sha256_hex("g-race"), status: "authorized", expires_at: now + 600, created_at: now }) catch {}
+    create_session(&store, &SessionRecord{ id: "sess_race", subject: "alice", target_name: "hold", target_address: hold_addr, protocol: "tcp", grant_hash: sha256_hex("g-race"), status: "authorized", expires_at: now + 600, created_at: now }) catch {}
 
     st := DoorServerState{ store: &store, lock: sq.gate() }
     ts := start_tunnel_server(&store, &st.lock, "127.0.0.1", 0) catch {
@@ -791,7 +792,7 @@ fn test_terminate_inside_register_activate_window() {
     w := net.connect_tcp_ipv4(&haddr) catch .{}
     if w.descriptor > 0 { net.connection_close(&w) }
     if hth != nil {
-      _ = posix.join(hth) catch {}
+      posix.join(hth) catch {}
       sync.lock(&hs.lock)
       sync.unlock(&hs.lock)
     }
@@ -810,7 +811,7 @@ fn test_admin_token_revocation_survives_restart() {
     _ = revoke_door_token(&store, "admin") catch false
     i2 := install_admin_token(&store, "s3cret") catch true
     testing.expect(!i2, "restart with the revoked admin token is refused")
-    _ = upsert_door_token(&store, "admin", "root", "admin", "s3cret", 0) catch {}
+    upsert_door_token(&store, "admin", "root", "admin", "s3cret", 0) catch {}
     t2 := lookup_door_token(&store, "s3cret") catch .{}
     testing.expect(t2.id.len == 0, "re-storing the same value never clears the revocation")
     i3 := install_admin_token(&store, "n3w-secret") catch false
@@ -831,9 +832,9 @@ fn make_anchor_dir() str in region {
 fn remove_test_dir(dir: str) in region {
   entries := fs.list(dir) catch []
   for e in entries {
-    _ = fs.remove(strings.format("{}/{}", dir, e.name)) catch {}
+    fs.remove(strings.format("{}/{}", dir, e.name)) catch {}
   }
-  _ = fs.remove_directory(dir) catch {}
+  fs.remove_directory(dir) catch {}
 }
 
 fn head_row_hash(store: *const DoorStore) str in region {
@@ -859,10 +860,10 @@ fn test_audit_anchor_staleness() {
     dir := make_anchor_dir()
     path := strings.format("{}/audit.anchor", dir)
     set_audit_anchor_path(&store, path) catch { testing.expect(false, "set anchor path") }
-    _ = record_door_audit(&store, "root", "a", "t", "ok", "1") catch {}
-    _ = record_door_audit(&store, "root", "a", "t", "ok", "2") catch {}
+    record_door_audit(&store, "root", "a", "t", "ok", "1") catch {}
+    record_door_audit(&store, "root", "a", "t", "ok", "2") catch {}
     h2 := head_row_hash(&store)
-    _ = record_door_audit(&store, "root", "a", "t", "ok", "3") catch {}
+    record_door_audit(&store, "root", "a", "t", "ok", "3") catch {}
     ok := verify_door_audit_chain(&store)
     testing.expect(ok.ok && ok.checkpoint == "meta+file", ok.error)
 
@@ -872,7 +873,7 @@ fn test_audit_anchor_staleness() {
     testing.expect(!stale.ok && strings.contains(stale.error, "audit anchor file is stale: at id 2, log head at id 3 (run `door audit reanchor` after investigating)"), stale.error)
     testing.expect(stale.checked == 3 && stale.head_hash.len == 64, "stale anchor still reports the chain")
     // Later writes do not quietly advance a stale anchor.
-    _ = record_door_audit(&store, "root", "a", "t", "ok", "4") catch {}
+    record_door_audit(&store, "root", "a", "t", "ok", "4") catch {}
     stale2 := verify_door_audit_chain(&store)
     testing.expect(!stale2.ok && strings.contains(stale2.error, "at id 2, log head at id 4"), stale2.error)
 
@@ -891,8 +892,8 @@ fn test_audit_anchor_staleness() {
     // The meta checkpoint lagging the head is reported the same way.
     store2 := open_mem_store()
     defer close_door_store(&store2)
-    _ = record_door_audit(&store2, "root", "a", "t", "ok", "1") catch {}
-    _ = record_door_audit(&store2, "root", "a", "t", "ok", "2") catch {}
+    record_door_audit(&store2, "root", "a", "t", "ok", "1") catch {}
+    record_door_audit(&store2, "root", "a", "t", "ok", "2") catch {}
     append_unchecked_row(&store2, 3, head_row_hash(&store2))
     lag := verify_door_audit_chain(&store2)
     testing.expect(!lag.ok && strings.contains(lag.error, "audit checkpoint (meta) is stale: at id 2, log head at id 3"), lag.error)
@@ -900,7 +901,7 @@ fn test_audit_anchor_staleness() {
     store3 := open_mem_store()
     defer close_door_store(&store3)
     for i in 0..5 {
-      _ = record_door_audit(&store3, "root", "a", "t", "ok", strings.format("{}", i)) catch {}
+      record_door_audit(&store3, "root", "a", "t", "ok", strings.format("{}", i)) catch {}
     }
     testing.expect(verify_door_audit_chain(&store3).ok, "meta tracks the head")
   }
@@ -913,8 +914,8 @@ fn test_audit_anchor_empty_file_and_unreadable() {
     dir := make_anchor_dir()
     store := open_mem_store()
     defer close_door_store(&store)
-    _ = record_door_audit(&store, "root", "a", "t", "ok", "1") catch {}
-    _ = record_door_audit(&store, "root", "a", "t", "ok", "2") catch {}
+    record_door_audit(&store, "root", "a", "t", "ok", "1") catch {}
+    record_door_audit(&store, "root", "a", "t", "ok", "2") catch {}
     path := strings.format("{}/empty.anchor", dir)
     fs.write_text(path, "") catch {}
     set_audit_anchor_path(&store, path) catch { testing.expect(false, "set empty anchor path") }
@@ -935,12 +936,12 @@ fn test_audit_anchor_empty_file_and_unreadable() {
     set_audit_anchor_path(&fresh, fp) catch { testing.expect(false, "set fresh anchor path") }
     v3 := verify_door_audit_chain(&fresh)
     testing.expect(v3.ok && v3.checked == 0, v3.error)
-    _ = record_door_audit(&fresh, "root", "a", "t", "ok", "1") catch {}
+    record_door_audit(&fresh, "root", "a", "t", "ok", "1") catch {}
     v4 := verify_door_audit_chain(&fresh)
     testing.expect(v4.ok && v4.checkpoint == "meta+file" && v4.last_id == 1, v4.error)
 
     // The anchor disappears: the chain is still walked and reported alongside the problem.
-    _ = fs.remove(ws) catch {}
+    fs.remove(ws) catch {}
     gone := verify_door_audit_chain(&store)
     testing.expect(!gone.ok && gone.checked == 2 && gone.last_id == 2 && gone.head_hash.len == 64 && strings.contains(gone.error, "missing"), gone.error)
     exec_test_sql(&store, "UPDATE audit_log SET detail = 'forged' WHERE id = 1;")
@@ -954,14 +955,14 @@ fn test_audit_hardening_rbac_tokens_certs_and_peek() {
   region {
     store := open_mem_store()
     defer close_door_store(&store)
-    _ = upsert_door_token(&store, "admin", "root", "admin", "raw-admin", 0) catch {}
-    _ = upsert_door_token(&store, "dtok_bob", "bob", "dba", "raw-bob", 600) catch {}
-    _ = upsert_target(&store, &TargetRecord{ name: "db-1", protocol: "postgres", address: "10.0.0.1:5432", max_session_secs: 600, require_approval: true, allowed_roles: "dba" }) catch {}
-    _ = upsert_target(&store, &TargetRecord{ name: "secret-ssh", protocol: "ssh", address: "10.0.0.99:22", max_session_secs: 600, allowed_roles: "admin", via: "edge-1" }) catch {}
+    upsert_door_token(&store, "admin", "root", "admin", "raw-admin", 0) catch {}
+    upsert_door_token(&store, "dtok_bob", "bob", "dba", "raw-bob", 600) catch {}
+    upsert_target(&store, &TargetRecord{ name: "db-1", protocol: "postgres", address: "10.0.0.1:5432", max_session_secs: 600, require_approval: true, allowed_roles: "dba" }) catch {}
+    upsert_target(&store, &TargetRecord{ name: "secret-ssh", protocol: "ssh", address: "10.0.0.99:22", max_session_secs: 600, allowed_roles: "admin", via: "edge-1" }) catch {}
 
     // Ed25519 CA for cert tests (short 60s cert, empty subject, future nbf).
     seed: [32]u8
-    _ = random.fill(seed[..]) catch {}
+    random.fill(seed[..]) catch {}
     pub_k: [32]u8
     ed25519.public_key(pub_k[..], seed[..]) catch {}
     ca_b64 := base64_encode_str(pub_k[..])
@@ -995,7 +996,7 @@ fn test_audit_hardening_rbac_tokens_certs_and_peek() {
     testing.expect(arr_tok.status == 200 && jstr(arr_tok.body, "roles") == "dba,sre", arr_tok.body)
     carol_id := jstr(arr_tok.body, "id")
     carol_raw := jstr(arr_tok.body, "token")
-    _ = upsert_target(&store, &TargetRecord{ name: "open-db", protocol: "tcp", address: "127.0.0.1:1", max_session_secs: 600, allowed_roles: "dba" }) catch {}
+    upsert_target(&store, &TargetRecord{ name: "open-db", protocol: "tcp", address: "127.0.0.1:1", max_session_secs: 600, allowed_roles: "dba" }) catch {}
     authz := api(&st, d_session_authorize, "POST", "/v1/sessions/authorize", tok_auth(carol_raw), "", "{\"target\":\"open-db\"}")
     testing.expect(authz.status == 200, authz.body)
     csid := jstr(authz.body, "session_id")
@@ -1006,8 +1007,8 @@ fn test_audit_hardening_rbac_tokens_certs_and_peek() {
 
     // 5. Terminating an already-closed session returns 409 without clobbering status/ended_at.
     now := now_unix_secs()
-    _ = create_session(&store, &SessionRecord{ id: "sess_closed1", subject: "bob", target_name: "open-db", target_address: "127.0.0.1:1", protocol: "tcp", grant_hash: "h", status: "closed", expires_at: now + 60, created_at: now - 20, ended_at: now - 10 }) catch {}
-    _ = update_session_state(&store, "sess_closed1", "closed", 10, 20, "", now - 10) catch {}
+    create_session(&store, &SessionRecord{ id: "sess_closed1", subject: "bob", target_name: "open-db", target_address: "127.0.0.1:1", protocol: "tcp", grant_hash: "h", status: "closed", expires_at: now + 60, created_at: now - 20, ended_at: now - 10 }) catch {}
+    update_session_state(&store, "sess_closed1", "closed", 10, 20, "", now - 10) catch {}
     term_closed := api(&st, d_session_terminate, "POST", "/v1/sessions/:id/terminate", adm, "sess_closed1", "{}")
     testing.expect(term_closed.status == 409, term_closed.body)
     sc := get_session_summary(&store, "sess_closed1") catch .{}
@@ -1110,10 +1111,10 @@ fn test_audit_verify_wal_snapshot_and_offload() {
     db_path := strings.format("/tmp/door-wal-snap-{}.db", tag)
     anchor_path := strings.format("/tmp/door-wal-snap-{}.anchor", tag)
     defer {
-      _ = fs.remove(db_path) catch {}
-      _ = fs.remove(strings.format("{}-wal", db_path)) catch {}
-      _ = fs.remove(strings.format("{}-shm", db_path)) catch {}
-      _ = fs.remove(anchor_path) catch {}
+      fs.remove(db_path) catch {}
+      fs.remove(strings.format("{}-wal", db_path)) catch {}
+      fs.remove(strings.format("{}-shm", db_path)) catch {}
+      fs.remove(anchor_path) catch {}
     }
 
     store := open_door_store(db_path) catch {
@@ -1126,7 +1127,7 @@ fn test_audit_verify_wal_snapshot_and_offload() {
       return
     }
     for i in 0..25 {
-      _ = record_door_audit(&store, "root", "test_event", "t1", "ok", strings.format("row={}", i)) catch {}
+      record_door_audit(&store, "root", "test_event", "t1", "ok", strings.format("row={}", i)) catch {}
     }
 
     // 1. Without an anchor file, verify_door_audit_chain_snapshot runs completely outside `lock`
@@ -1142,7 +1143,7 @@ fn test_audit_verify_wal_snapshot_and_offload() {
       testing.expect(false, "set_audit_anchor_path")
       return
     }
-    _ = record_door_audit(&store, "root", "test_event", "t1", "ok", "after-anchor") catch {}
+    record_door_audit(&store, "root", "test_event", "t1", "ok", "after-anchor") catch {}
     snap_anc := verify_door_audit_chain_snapshot(&store, &lock)
     testing.expect(snap_anc.ok && snap_anc.checked == 26 && snap_anc.checkpoint == "meta+file", snap_anc.error)
 

@@ -6,8 +6,8 @@
 use "core/crypto/ed25519"
 use "core/fmt"
 use "core/io"
-use json "heap/encoding/json"
-use "heap/strings"
+use json "core/encoding/json"
+use "core/strings"
 use "std/crypto/random"
 use "std/fs"
 use "std/net"
@@ -41,9 +41,9 @@ fn test_starter_config_and_init() {
     rand_b: [8]u8
     random.fill(rand_b[..]) catch {}
     path := strings.format("/tmp/door-init-test-{}.dcf", sha256_hex(rand_b[..])[..16])
-    _ = fs.remove(path) catch {}
+    fs.remove(path) catch {}
     defer {
-      _ = fs.remove(path) catch {}
+      fs.remove(path) catch {}
     }
 
     testing.expect(write_starter_config(path) == InitOk, "init writes new starter config")
@@ -89,8 +89,8 @@ fn echo_srv_once(e: *EchoSrv) {
   buf: [256]u8
   n := net.connection_read(&c, buf[..]) catch 0
   if n > 0 {
-    _ = net.connection_write(&c, "ECHO:") catch {}
-    _ = net.connection_write(&c, buf[..n]) catch {}
+    net.connection_write(&c, "ECHO:") catch {}
+    net.connection_write(&c, buf[..n]) catch {}
   }
   sync.lock(&e.lock)
   sync.unlock(&e.lock)
@@ -104,9 +104,9 @@ fn test_live_audited_zero_trust_tunnel_and_audit_chain() {
       testing.expect(false, "echo listen failed")
       return
     }
-    defer net.listener_close(&el)
     echo_addr := loopback_addr(listening_port(el.descriptor, 0))
-    es := EchoSrv{ lock: sync.mutex(), listener: el }
+    es := EchoSrv{ lock: sync.mutex(), listener: #take(&el) }
+    defer net.listener_close(&es.listener)
     eth := posix.spawn<EchoSrv>(echo_srv_once, &es, .{ stack_size: 256 * 1024 }) catch nil
     testing.expect(eth != nil, "echo thread spawned")
 
@@ -117,7 +117,7 @@ fn test_live_audited_zero_trust_tunnel_and_audit_chain() {
     defer close_door_store(&store)
     slock := sq.gate()
 
-    _ = upsert_target(&store, &TargetRecord{
+    upsert_target(&store, &TargetRecord{
       name: "private-echo",
       protocol: "tcp",
       address: echo_addr,
@@ -128,7 +128,7 @@ fn test_live_audited_zero_trust_tunnel_and_audit_chain() {
 
     grant := "gr_test_single_use_secret"
     now := now_unix_secs()
-    _ = create_session(&store, &SessionRecord{
+    create_session(&store, &SessionRecord{
       id: "sess_test_1",
       subject: "alice",
       target_name: "private-echo",
@@ -152,12 +152,12 @@ fn test_live_audited_zero_trust_tunnel_and_audit_chain() {
       testing.expect(false, "connect tunnel failed")
       return
     }
-    _ = net.connection_write(&cli, "DOOR-V1 sess_test_1 gr_test_single_use_secret\n") catch {}
+    net.connection_write(&cli, "DOOR-V1 sess_test_1 gr_test_single_use_secret\n") catch {}
     lbuf: [64]u8
     ln := read_line_conn(&cli, lbuf[..])
     testing.expect(#cast(str, lbuf[..ln]) == "OK", "tunnel handshake OK")
 
-    _ = net.connection_write(&cli, "SELECT 1;") catch {}
+    net.connection_write(&cli, "SELECT 1;") catch {}
     rbuf: [64]u8
     rn: usize = 0
     for rn < rbuf.len {
@@ -169,7 +169,7 @@ fn test_live_audited_zero_trust_tunnel_and_audit_chain() {
     testing.expect(#cast(str, rbuf[..rn]) == "ECHO:SELECT 1;", "proxied payload through zero-trust tunnel")
 
     if eth != nil {
-      _ = posix.join(eth) catch {}
+      posix.join(eth) catch {}
       sync.lock(&es.lock)
       sync.unlock(&es.lock)
     }
@@ -194,14 +194,14 @@ fn test_live_audited_zero_trust_tunnel_and_audit_chain() {
       return
     }
     defer net.connection_close(&cli2)
-    _ = net.connection_write(&cli2, "DOOR-V1 sess_test_1 gr_test_single_use_secret\n") catch {}
+    net.connection_write(&cli2, "DOOR-V1 sess_test_1 gr_test_single_use_secret\n") catch {}
     ln2 := read_line_conn(&cli2, lbuf[..])
     testing.expect(strings.starts_with(#cast(str, lbuf[..ln2]), "ERR"), "single-use grant replay rejected")
 
     // Verify SHA-256 audit hash chain + tamper detection
     vr := verify_door_audit_chain(&store)
     testing.expect(vr.ok && vr.checked >= 2, vr.error)
-    _ = sq.execute_str(store.db, "UPDATE audit_log SET detail = 'forged' WHERE id = 1;") catch {}
+    sq.execute_str(store.db, "UPDATE audit_log SET detail = 'forged' WHERE id = 1;") catch {}
     vr_bad := verify_door_audit_chain(&store)
     testing.expect(!vr_bad.ok && vr_bad.broken_id == 1, "door audit tamper detected")
 
@@ -261,8 +261,8 @@ fn echo_srv_n(e: *EchoSrvN) {
     buf: [256]u8
     n := net.connection_read(&c, buf[..]) catch 0
     if n > 0 {
-      _ = net.connection_write(&c, "ECHO:") catch {}
-      _ = net.connection_write(&c, buf[..n]) catch {}
+      net.connection_write(&c, "ECHO:") catch {}
+      net.connection_write(&c, buf[..n]) catch {}
     }
     net.connection_close(&c)
   }
@@ -272,7 +272,7 @@ fn echo_srv_n(e: *EchoSrvN) {
 
 fn add_test_session(store: *DoorStore, id: str, grant: str, addr: str) in region {
   now := now_unix_secs()
-  _ = create_session(store, &SessionRecord{
+  create_session(store, &SessionRecord{
     id: id,
     subject: "alice",
     target_name: "multi-echo",
@@ -304,9 +304,9 @@ fn test_local_tunnels_run_concurrently_one_session_each() {
       testing.expect(false, "echo listen failed")
       return
     }
-    defer net.listener_close(&el)
     echo_addr := loopback_addr(listening_port(el.descriptor, 0))
-    es := EchoSrvN{ lock: sync.mutex(), listener: el, count: 2 }
+    es := EchoSrvN{ lock: sync.mutex(), listener: #take(&el), count: 2 }
+    defer net.listener_close(&es.listener)
     eth := posix.spawn<EchoSrvN>(echo_srv_n, &es, .{ stack_size: 256 * 1024 }) catch nil
     testing.expect(eth != nil, "echo thread spawned")
 
@@ -316,7 +316,7 @@ fn test_local_tunnels_run_concurrently_one_session_each() {
     }
     defer close_door_store(&store)
     slock := sq.gate()
-    _ = upsert_target(&store, &TargetRecord{ name: "multi-echo", protocol: "tcp", address: echo_addr, max_session_secs: 600, allowed_roles: "admin" }) catch {}
+    upsert_target(&store, &TargetRecord{ name: "multi-echo", protocol: "tcp", address: echo_addr, max_session_secs: 600, allowed_roles: "admin" }) catch {}
     add_test_session(&store, "sess_m1", "gr_m1", echo_addr)
     add_test_session(&store, "sess_m2", "gr_m2", echo_addr)
 
@@ -352,10 +352,10 @@ fn test_local_tunnels_run_concurrently_one_session_each() {
       testing.expect(false, "accept 2 failed")
       return
     }
-    testing.expect(local_tunnel_spawn(lt, a1, tun_addr, "sess_m1", "gr_m1", nil), "tunnel 1 spawned")
-    testing.expect(local_tunnel_spawn(lt, a2, tun_addr, "sess_m2", "gr_m2", nil), "tunnel 2 spawned")
-    _ = net.connection_write(&c2, "two") catch {}
-    _ = net.connection_write(&c1, "one") catch {}
+    testing.expect(local_tunnel_spawn(lt, #take(&a1), tun_addr, "sess_m1", "gr_m1", nil), "tunnel 1 spawned")
+    testing.expect(local_tunnel_spawn(lt, #take(&a2), tun_addr, "sess_m2", "gr_m2", nil), "tunnel 2 spawned")
+    net.connection_write(&c2, "two") catch {}
+    net.connection_write(&c1, "one") catch {}
     b1: [64]u8
     b2: [64]u8
     n1 := read_all_conn(&c1, b1[..])
@@ -373,7 +373,7 @@ fn test_local_tunnels_run_concurrently_one_session_each() {
       testing.expect(false, "accept 3 failed")
       return
     }
-    testing.expect(local_tunnel_spawn(lt, a3, tun_addr, "sess_m1", "gr_m1", nil), "tunnel 3 spawned")
+    testing.expect(local_tunnel_spawn(lt, #take(&a3), tun_addr, "sess_m1", "gr_m1", nil), "tunnel 3 spawned")
     b3: [64]u8
     n3 := read_all_conn(&c3, b3[..])
     net.connection_close(&c3)
@@ -385,7 +385,7 @@ fn test_local_tunnels_run_concurrently_one_session_each() {
     }
     testing.expect(local_tunnels_active(lt) == 0 && local_tunnels_served(lt) == 2, "tunnel threads finished; two served")
     if eth != nil {
-      _ = posix.join(eth) catch {}
+      posix.join(eth) catch {}
       sync.lock(&es.lock)
       sync.unlock(&es.lock)
     }

@@ -18,14 +18,14 @@ permissions:
 
 jobs:
   release:
-    uses: 17robots/kit/.github/workflows/release.yml@v0.11.9
+    uses: 17robots/kit/.github/workflows/release.yml@v0.11.10
     # Signs SHA256SUMS.txt; a tag without it fails. A secret of this repository's `release`
     # environment (only v* tags), which kit's publish job runs in; it must be passed by name.
     secrets:
       RELEASE_SIGNING_KEY: ${{ secrets.RELEASE_SIGNING_KEY }}
     with:
       tool: door
-      dyn_version: 0.1.0-preview.90
+      dyn_version: 0.1.0-preview.91
       apt_packages: libsqlite3-dev
       files: LICENSE README.md SECURITY.md
       sbom: true

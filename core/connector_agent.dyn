@@ -16,7 +16,7 @@
 use "core/fmt"
 use "core/parse"
 use "core/sync/atomic"
-use "heap/strings"
+use "core/strings"
 use "std/console"
 use "std/crypto/random"
 use "std/net"
@@ -106,10 +106,10 @@ pub fn parse_client_tunnels(text: str) ClientTunnelList in region {
     if strings.equal_ascii_fold(host, "localhost") {
       ip = (127 << 24) | 1
     } else {
-      ip_ok := true
-      ip = parse_ipv4_u32(host) catch {
-        ip_ok = false
-        break 0
+      ip_ok := false
+      for _ in 0..1 {
+        ip = parse_ipv4_u32(host) catch { break }
+        ip_ok = true
       }
       if !ip_ok || (ip >> 24) != 127 {
         return .{ error: strings.format("client tunnel '{}': listen address '{}' must be loopback (127.0.0.0/8 or localhost)", entry, host) }
@@ -136,7 +136,8 @@ pub fn parse_client_tunnels(text: str) ClientTunnelList in region {
 
 // "udp:wazuh=127.0.0.1:1514" (for logs).
 pub fn client_tunnel_text(sp: *const ClientTunnelSpec) str in region {
-  proto := if sp.udp { "udp" } else { "tcp" }
+  proto := "tcp"
+  if sp.udp { proto = "udp" }
   return strings.format("{} -> {}:{}.{}.{}.{}:{}", sp.target, proto, sp.ip[0], sp.ip[1], sp.ip[2], sp.ip[3], sp.port)
 }
 
@@ -262,7 +263,7 @@ fn agent_dial_gateway(agent: *ConnectorAgent, s: *DoorStream) str in region {
   conn := dial_host_port(agent.cfg.gateway) catch {
     return strings.format("cannot reach gateway {}", agent.cfg.gateway)
   }
-  stream_init_plain(s, conn)
+  stream_init_plain(s, #take(&conn))
   if agent.cfg.use_tls {
     terr := tls_stream_connect(s, &agent.cfg.tls_opts, host_of(agent.cfg.gateway), 15 * time.Second)
     if terr.len > 0 {
@@ -318,7 +319,8 @@ fn agent_open_thread(ctx: *OpenSlot) {
     }
     // "udp:host:port" asks for a UDP session.
     want_udp := strings.starts_with(ctx.target, "udp:")
-    taddr := if want_udp { ctx.target[4..] } else { ctx.target }
+    taddr := ctx.target
+    if want_udp { taddr = ctx.target[4..] }
     host: str = ""
     port := split_target_address(taddr, &host)
     if host.len == 0 || port == 0 {
@@ -333,10 +335,10 @@ fn agent_open_thread(ctx: *OpenSlot) {
     if !is_v6_literal {
       resolved := dns.lookup_ipv4(host, 5 * time.Second) catch []
       if resolved.len > 0 {
-        ips = if resolved.len <= ips_stack.len {
-          ips_stack[..resolved.len]
+        if resolved.len <= ips_stack.len {
+          ips = ips_stack[..resolved.len]
         } else {
-          #try_alloc([]u32, resolved.len) catch ips_stack[..ips_stack.len]
+          ips = #try_alloc([]u32, resolved.len) catch ips_stack[..ips_stack.len]
         }
         for i in 0..ips.len {
           r := resolved[i]
@@ -362,8 +364,7 @@ fn agent_open_thread(ctx: *OpenSlot) {
       agent_open_udp(ctx, &d0, port, &link_held)
       return
     }
-    empty_c := net.Connection{}
-    tconn := empty_c
+    tconn := net.Connection{}
     dial_ok := false
     dialed: str = ""
     // Cap total dial time across all resolved IPs to 10s so unreachable multi-A/AAAA hosts
@@ -375,14 +376,15 @@ fn agent_open_thread(ctx: *OpenSlot) {
       left := dial_budget - (time.monotonic_ns() - dial_start)
       if left <= 0 { break }
       rem_cands := cands.count - ci
-      per_try := if rem_cands > 1 && left > 5 * time.Second { 5 * time.Second } else { left }
+      per_try := left
+      if rem_cands > 1 && left > 5 * time.Second { per_try = 5 * time.Second }
       cand := cands.addrs[ci]
-      ok_one := true
+      ok_one := false
       if cand.is_v6 {
         sa6 := socket.ipv6(cand.ip6, port, 0)
-        tconn = connect_tcp_ipv6_timeout(&sa6, per_try) catch {
-          ok_one = false
-          break empty_c
+        for _ in 0..1 {
+          tconn = connect_tcp_ipv6_timeout(&sa6, per_try) catch { break }
+          ok_one = true
         }
         if ok_one {
           dial_ok = true
@@ -391,9 +393,9 @@ fn agent_open_thread(ctx: *OpenSlot) {
         }
       } else {
         sa := socket.ipv4((cand.ip >> 24) & 255, (cand.ip >> 16) & 255, (cand.ip >> 8) & 255, cand.ip & 255, port)
-        tconn = connect_tcp_ipv4_timeout(&sa, per_try) catch {
-          ok_one = false
-          break empty_c
+        for _ in 0..1 {
+          tconn = connect_tcp_ipv4_timeout(&sa, per_try) catch { break }
+          ok_one = true
         }
         if ok_one {
           dial_ok = true
@@ -407,7 +409,7 @@ fn agent_open_thread(ctx: *OpenSlot) {
       return
     }
     target: DoorStream
-    stream_init_plain(&target, tconn)
+    stream_init_plain(&target, #take(&tconn))
     defer stream_close(&target)
 
     data: DoorStream
@@ -660,10 +662,13 @@ fn agent_link_serve(agent: *ConnectorAgent, link: *AgentLink) LinkResult in regi
 // "CLIENT-OK <id> <sid> <grant>" or "CLIENT-ERR <id> <reason>": completes the request.
 fn agent_client_answer(agent: *ConnectorAgent, line: str) {
   ok := strings.starts_with(line, "CLIENT-OK ")
-  rest := trim_ascii(if ok { line[10..] } else { line[11..] })
+  raw_rest := line[11..]
+  if ok { raw_rest = line[10..] }
+  rest := trim_ascii(raw_rest)
   sp := find_byte(rest, ' ')
   id := rest[..sp]
-  tail := if sp < rest.len { trim_ascii(rest[sp + 1..]) } else { "" }
+  tail := ""
+  if sp < rest.len { tail = trim_ascii(rest[sp + 1..]) }
   sync.lock(&agent.lock)
   for i in 0..agent.reqs.len {
     r := &agent.reqs[i]
@@ -769,7 +774,8 @@ fn agent_client_open(agent: *ConnectorAgent, target: str, transport: str, gw: *D
   grant := fixed_str(snap.grant[..], snap.grant_len)
   if !wrote { return "the gateway link dropped" }
   if !snap.done {
-    return if agent_stopped(agent) { "connector stopping" } else { "no answer from the gateway" }
+    if agent_stopped(agent) { return "connector stopping" }
+    return "no answer from the gateway"
   }
   if !snap.ok { return #clone(fixed_str(snap.err[..], snap.err_len)) }
 
@@ -840,7 +846,7 @@ fn agent_ct_conn_serve(ctx: *CtConnSlot) in region {
   agent := ctx.agent
   local: DoorStream
   gw: DoorStream
-  stream_init_plain(&local, ctx.conn)
+  stream_init_plain(&local, #take(&ctx.conn))
   defer stream_close(&local)
   target := ctx.spec.target
   why := agent_client_acquire(agent)
@@ -908,17 +914,17 @@ fn agent_ct_accept_loop(ctx: *CtListenCtx) {
     slot_thread_prepare(&c.alloc, "door.connector.ct_slot", false)
     c.agent = agent
     c.spec = spec
-    c.conn = conn
+    c.conn = #take(&conn)
     _ = atomic.fetch_add_u32(&agent.ct_conns, 1, atomic.SeqCst)
     in c.alloc.mem {
       c.alloc.thread = posix.spawn<CtConnSlot>(agent_ct_conn_thread, c, .{ stack_size: 256 * 1024 }) catch nil
     }
     if c.alloc.thread == nil {
       _ = atomic.fetch_sub_u32(&agent.ct_conns, 1, atomic.SeqCst)
+      net.connection_close(&c.conn)
       sync.lock(&agent.ct_conn_lock)
       c.in_use = false
       sync.unlock(&agent.ct_conn_lock)
-      net.connection_close(&conn)
     }
   }
 }
@@ -969,20 +975,20 @@ pub fn connector_client_tunnels_bind(agent: *ConnectorAgent) str in region {
   if specs.len > agent.ct_listeners.len { return "too many client tunnels" }
   for i in 0..specs.len {
     sp := &specs[i]
-    ok := true
+    ok := false
     if sp.udp {
-      fd := udp_bind_ip4(sp.ip, sp.port) catch {
-        ok = false
-        break -1
+      for _ in 0..1 {
+        fd := udp_bind_ip4(sp.ip, sp.port) catch { break }
+        agent.ct_udp_fds[i] = fd
+        ok = true
       }
-      agent.ct_udp_fds[i] = fd
     } else {
       addr := socket.ipv4(sp.ip[0], sp.ip[1], sp.ip[2], sp.ip[3], sp.port)
-      l := net.listen_tcp_ipv4(&addr, 16) catch {
-        ok = false
-        break .{}
+      for _ in 0..1 {
+        l := net.listen_tcp_ipv4(&addr, 16) catch { break }
+        agent.ct_listeners[i] = #take(&l)
+        ok = true
       }
-      agent.ct_listeners[i] = l
     }
     if !ok {
       agent.ct_count = i
@@ -1011,10 +1017,10 @@ fn agent_ct_start(agent: *ConnectorAgent, ct_threads: []*posix.Thread) in region
     ctx := #alloc(CtListenCtx)
     ctx.agent = agent
     ctx.idx = i
-    ct_threads[i] = if agent.cfg.client_tunnels[i].udp {
-      posix.spawn<CtListenCtx>(agent_ct_udp_loop, ctx, .{ stack_size: 256 * 1024 }) catch nil
+    if agent.cfg.client_tunnels[i].udp {
+      ct_threads[i] = posix.spawn<CtListenCtx>(agent_ct_udp_loop, ctx, .{ stack_size: 256 * 1024 }) catch nil
     } else {
-      posix.spawn<CtListenCtx>(agent_ct_accept_loop, ctx, .{ stack_size: 256 * 1024 }) catch nil
+      ct_threads[i] = posix.spawn<CtListenCtx>(agent_ct_accept_loop, ctx, .{ stack_size: 256 * 1024 }) catch nil
     }
     if ct_threads[i] == nil {
       console.println("door connector[{}]: client tunnel {}: cannot start its thread", fixed_str(agent.name[..], agent.name_len), agent.cfg.client_tunnels[i].target)
@@ -1027,7 +1033,7 @@ fn agent_ct_start(agent: *ConnectorAgent, ct_threads: []*posix.Thread) in region
 fn agent_ct_shutdown(agent: *ConnectorAgent, ct_threads: []*posix.Thread) {
   for i in 0..agent.ct_count {
     if ct_threads[i] != nil {
-      _ = posix.join(ct_threads[i]) catch {}
+      posix.join(ct_threads[i]) catch {}
       ct_threads[i] = nil
     }
   }
@@ -1082,7 +1088,8 @@ pub fn run_connector(agent: *ConnectorAgent) i32 in region {
 }
 
 fn run_connector_links(agent: *ConnectorAgent) i32 {
-  cap := if agent.cfg.max_backoff_secs > 0 { agent.cfg.max_backoff_secs } else { 30 }
+  cap: i64 = 30
+  if agent.cfg.max_backoff_secs > 0 { cap = agent.cfg.max_backoff_secs }
   backoff: i64 = 1
   for !agent_stopped(agent) {
     delay: i64 = 0

@@ -1,7 +1,7 @@
 // DCF configuration loader for door (`door.dcf`): targets, protocols, JIT approval rules, and RBAC roles.
 
 use "core/io"
-use "heap/strings"
+use "core/strings"
 use "std/fs"
 use "std/net/dns"
 use dcf "../deps/dcf"
@@ -235,6 +235,8 @@ pub fn parse_door_config_source(src: str) DoorLoadResult in region {
       require_approval := fr_bool(&r, it, "require_approval", false)
       record_session := fr_bool(&r, it, "record_session", true)
       if r.error.len > 0 { return .{ ok: false, error: r.error } }
+      allowed_roles := default_admin
+      if roles.present { allowed_roles = roles.items }
       tlist[tidx] = .{
         name: it.key,
         protocol: protocol,
@@ -243,7 +245,7 @@ pub fn parse_door_config_source(src: str) DoorLoadResult in region {
         max_session_secs: max_session_secs,
         require_approval: require_approval,
         record_session: record_session,
-        allowed_roles: if roles.present { roles.items } else { default_admin },
+        allowed_roles: allowed_roles,
         via: via.items,
       }
       tidx += 1
@@ -484,7 +486,8 @@ pub fn sync_config_connectors(store: *const DoorStore, specs: []const ConnectorS
     region scratch(label: "door.spec.sync_connector", limit: 128 * 1024) {
       prev := get_connector(store, c.name) catch .{}
       roles := join_csv(c.roles)
-      max := if c.max_client_sessions > 0 { c.max_client_sessions } else { DefaultConnectorClientSessions }
+      max := DefaultConnectorClientSessions
+      if c.max_client_sessions > 0 { max = c.max_client_sessions }
       if prev.name.len > 0 && prev.source == "config" && prev.description == c.description && prev.roles == roles && prev.max_client_sessions == max { continue }
       try upsert_config_connector(store, c.name, c.description, roles, max)
       try record_door_audit(store, "config", "connector_upsert", c.name, "ok", strings.format("source=config file={} roles={} max_client_sessions={}", cfg_file, roles, max))

@@ -5,7 +5,7 @@
 use "core/fmt"
 use "core/io"
 use "core/sync/atomic"
-use "heap/strings"
+use "core/strings"
 use "std/net"
 use "std/net/dns"
 use "std/net/http"
@@ -74,7 +74,8 @@ fn api_named(st: *DoorServerState, handler: fn(*http.Response, *const http.Reque
   handler(&res, &req, st) catch { testing.expect(false, "handler failed") }
   out := fmt.text(&buf)
   sep := strings.find(out, "\r\n\r\n") catch out.len
-  resp_body := if sep + 4 <= out.len { #clone(out[sep + 4..]) } else { "" }
+  resp_body := ""
+  if sep + 4 <= out.len { resp_body = #clone(out[sep + 4..]) }
   return .{ status: res.status, body: resp_body }
 }
 
@@ -103,8 +104,8 @@ fn test_connector_api_and_target_via() {
   region {
     store := open_mem_store()
     defer close_door_store(&store)
-    _ = upsert_door_token(&store, "admin", "root", "admin", "raw-admin", 0) catch {}
-    _ = upsert_door_token(&store, "dtok_b", "bob", "dba", "raw-bob", 600) catch {}
+    upsert_door_token(&store, "admin", "root", "admin", "raw-admin", 0) catch {}
+    upsert_door_token(&store, "dtok_b", "bob", "dba", "raw-bob", 600) catch {}
     st := DoorServerState{ store: &store, lock: sq.gate() }
     adm := tok_auth("raw-admin")
 
@@ -327,7 +328,7 @@ fn multi_echo_loop(e: *MultiEcho) {
       // One write, so the reply arrives in one read.
       for k in 0..5 { out[k] = "ECHO:"[k] }
       for k in 0..n { out[5 + k] = buf[k] }
-      _ = net.connection_write(&c, out[..5 + n]) catch {}
+      net.connection_write(&c, out[..5 + n]) catch {}
     }
     // Hold the line open until the peer closes, like a real service.
     _ = net.connection_read(&c, buf[..]) catch 0
@@ -392,7 +393,7 @@ fn echo_via(port: u16, sid: str, grant: str) str in region {
   defer net.connection_close(&c)
   r := read_reply(&c)
   if r != "OK" { return r }
-  _ = net.connection_write(&c, "ping") catch {}
+  net.connection_write(&c, "ping") catch {}
   buf: [64]u8
   n := net.connection_read(&c, buf[..]) catch 0
   return #clone(#cast(str, buf[..n]))
@@ -405,13 +406,13 @@ fn test_live_connectors_route_failover_refuse_and_revoke() {
       testing.expect(false, "echo listen failed")
       return
     }
-    defer net.listener_close(&el)
     eport := listening_port(el.descriptor, 0)
     eaddr = socket.ipv4(127, 0, 0, 1, eport)
     echo_addr := loopback_addr(eport)
     // Nothing listens here: a target outside the connector's allowlist.
     outside_addr := loopback_addr(free_port())
-    echo := MultiEcho{ lock: sync.mutex(), listener: el }
+    echo := MultiEcho{ lock: sync.mutex(), listener: #take(&el) }
+    defer net.listener_close(&echo.listener)
     eth := posix.spawn<MultiEcho>(multi_echo_loop, &echo, .{ stack_size: 256 * 1024 }) catch nil
 
     store := open_mem_store()
@@ -419,8 +420,8 @@ fn test_live_connectors_route_failover_refuse_and_revoke() {
     slock := sq.gate()
     _ = issue_connector_token(&store, "ca", "tok-a") catch false
     _ = issue_connector_token(&store, "cb", "tok-b") catch false
-    _ = upsert_target(&store, &TargetRecord{ name: "priv", protocol: "tcp", address: echo_addr, max_session_secs: 600, allowed_roles: "admin", via: "ca,cb" }) catch {}
-    _ = upsert_target(&store, &TargetRecord{ name: "outside", protocol: "tcp", address: outside_addr, max_session_secs: 600, allowed_roles: "admin", via: "cb" }) catch {}
+    upsert_target(&store, &TargetRecord{ name: "priv", protocol: "tcp", address: echo_addr, max_session_secs: 600, allowed_roles: "admin", via: "ca,cb" }) catch {}
+    upsert_target(&store, &TargetRecord{ name: "outside", protocol: "tcp", address: outside_addr, max_session_secs: 600, allowed_roles: "admin", via: "cb" }) catch {}
 
     hub := start_connector_hub(&store, &slock, "127.0.0.1", 0, nil, 1) catch {
       testing.expect(false, "start_connector_hub failed")
@@ -482,7 +483,7 @@ fn test_live_connectors_route_failover_refuse_and_revoke() {
     add_via_session(&store, &slock, "sess_k", "g", strings.format("UPDATE sessions SET target_name = 'priv', target_address = '{}' WHERE id = 'sess_k';", echo_addr))
     ck := handshake(ts.port, "sess_k", "g")
     testing.expect(read_reply(&ck) == "OK", "via tunnel opens")
-    _ = net.connection_write(&ck, "hi") catch {}
+    net.connection_write(&ck, "hi") catch {}
     kb: [32]u8
     _ = net.connection_read(&ck, kb[..]) catch 0
     testing.expect(tunnel_kill_session(ts, "sess_k"), "kill switch finds the via tunnel")
@@ -510,10 +511,10 @@ fn test_live_connectors_route_failover_refuse_and_revoke() {
 
     connector_agent_stop(&rb.agent)
     if tha != nil {
-      _ = posix.join(tha) catch {}
+      posix.join(tha) catch {}
     }
     if thb != nil {
-      _ = posix.join(thb) catch {}
+      posix.join(thb) catch {}
     }
     stop_tunnel_server(ts)
     stop_connector_hub(hub)
@@ -521,7 +522,7 @@ fn test_live_connectors_route_failover_refuse_and_revoke() {
     w := net.connect_tcp_ipv4(&eaddr) catch .{}
     if w.descriptor > 0 { net.connection_close(&w) }
     if eth != nil {
-      _ = posix.join(eth) catch {}
+      posix.join(eth) catch {}
     }
   }
 }

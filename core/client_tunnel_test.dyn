@@ -4,7 +4,7 @@
 // (direct, through the other connector, UDP), RBAC denial, limits, and revocation.
 
 use "core/sync/atomic"
-use "heap/strings"
+use "core/strings"
 use "std/net"
 use "std/net/socket"
 use "std/sync"
@@ -105,8 +105,8 @@ fn test_connector_roles_api() {
   region {
     store := open_mem_store()
     defer close_door_store(&store)
-    _ = upsert_door_token(&store, "admin", "root", "admin", "raw-admin", 0) catch {}
-    _ = upsert_door_token(&store, "dtok_b", "bob", "dba", "raw-bob", 600) catch {}
+    upsert_door_token(&store, "admin", "root", "admin", "raw-admin", 0) catch {}
+    upsert_door_token(&store, "dtok_b", "bob", "dba", "raw-bob", 600) catch {}
     st := DoorServerState{ store: &store, lock: sq.gate() }
     adm := tok_auth("raw-admin")
 
@@ -164,18 +164,18 @@ fn local_conn(port: u16) net.Connection {
     return .{}
   }
   socket.receive_timeout(c.descriptor, 15 * time.Second) catch {}
-  return c
+  return #take(&c)
 }
 
 // Writes `msg` to a local client tunnel and returns the first reply ("" when the tunnel was
 // refused and closed). Leaves the connection open in `out` when it is not nil.
 fn tunnel_echo(port: u16, msg: str, out: *net.Connection) str in region {
   c := local_conn(port)
-  _ = net.connection_write(&c, msg) catch {}
+  net.connection_write(&c, msg) catch {}
   buf: [128]u8
   n := net.connection_read(&c, buf[..]) catch 0
   if out != nil {
-    out.* = c
+    out.* = #take(&c)
   } else {
     net.connection_close(&c)
   }
@@ -214,10 +214,10 @@ fn test_live_connector_client_tunnels() {
       testing.expect(false, "echo listen failed")
       return
     }
-    defer net.listener_close(&el)
     eaddr = socket.ipv4(127, 0, 0, 1, listening_port(el.descriptor, 0))
     echo_addr := loopback_addr(listening_port(el.descriptor, 0))
-    echo := MultiEcho{ lock: sync.mutex(), listener: el }
+    echo := MultiEcho{ lock: sync.mutex(), listener: #take(&el) }
+    defer net.listener_close(&echo.listener)
     eth := posix.spawn<MultiEcho>(multi_echo_loop, &echo, .{ stack_size: 256 * 1024 }) catch nil
 
     ufd := socket.open(socket.AddressFamilyIpv4, socket.SocketDatagram, 0) catch -1
@@ -235,10 +235,10 @@ fn test_live_connector_client_tunnels() {
     _ = issue_connector_token(&store, "ship", "tok-ship") catch false
     _ = set_connector_roles(&store, "ship", "shipper") catch false
     exec_test_sql(&store, "UPDATE connectors SET max_client_sessions = 2 WHERE name = 'ship';")
-    _ = upsert_target(&store, &TargetRecord{ name: "siem", protocol: "tcp", address: echo_addr, max_session_secs: 600, record_session: true, allowed_roles: "shipper" }) catch {}
-    _ = upsert_target(&store, &TargetRecord{ name: "remote", protocol: "tcp", address: echo_addr, max_session_secs: 600, allowed_roles: "shipper", via: "srv" }) catch {}
-    _ = upsert_target(&store, &TargetRecord{ name: "secret", protocol: "tcp", address: echo_addr, max_session_secs: 600, allowed_roles: "dba,admin" }) catch {}
-    _ = upsert_target(&store, &TargetRecord{ name: "syslog", protocol: "udp", address: udp_echo_addr, max_session_secs: 600, allowed_roles: "shipper" }) catch {}
+    upsert_target(&store, &TargetRecord{ name: "siem", protocol: "tcp", address: echo_addr, max_session_secs: 600, record_session: true, allowed_roles: "shipper" }) catch {}
+    upsert_target(&store, &TargetRecord{ name: "remote", protocol: "tcp", address: echo_addr, max_session_secs: 600, allowed_roles: "shipper", via: "srv" }) catch {}
+    upsert_target(&store, &TargetRecord{ name: "secret", protocol: "tcp", address: echo_addr, max_session_secs: 600, allowed_roles: "dba,admin" }) catch {}
+    upsert_target(&store, &TargetRecord{ name: "syslog", protocol: "udp", address: udp_echo_addr, max_session_secs: 600, allowed_roles: "shipper" }) catch {}
 
     hub := start_connector_hub(&store, &slock, "127.0.0.1", 0, nil, 1) catch {
       testing.expect(false, "start_connector_hub failed")
@@ -309,7 +309,7 @@ fn test_live_connector_client_tunnels() {
     cx_gh := sha256_hex_str_buf(&cx_gh_buf, "gcx")
     sq.checkout(&slock)
     now := now_unix_secs()
-    _ = create_session(&store, &SessionRecord{ id: "sess_cx", subject: "connector:ship", target_name: "siem", target_address: echo_addr, protocol: "tcp", grant_hash: cx_gh, status: "authorized", expires_at: now + 60, created_at: now }) catch {}
+    create_session(&store, &SessionRecord{ id: "sess_cx", subject: "connector:ship", target_name: "siem", target_address: echo_addr, protocol: "tcp", grant_hash: cx_gh, status: "authorized", expires_at: now + 60, created_at: now }) catch {}
     sq.checkin(&slock)
     cx := handshake(ts.port, "sess_cx", "gcx")
     testing.expect(strings.contains(read_reply(&cx), "unauthorized"), "connector grants are refused on the tunnel port")
@@ -317,7 +317,7 @@ fn test_live_connector_client_tunnels() {
     // Nor an unknown grant on the connector port.
     sa := socket.ipv4(127, 0, 0, 1, hub.port)
     cc := net.connect_tcp_ipv4(&sa) catch .{}
-    _ = net.connection_write(&cc, "DOOR-CONN-CLIENT sess_cx gcx tcp\n") catch {}
+    net.connection_write(&cc, "DOOR-CONN-CLIENT sess_cx gcx tcp\n") catch {}
     testing.expect(strings.contains(read_reply(&cc), "unknown or expired client session"), "only grants issued over the link attach")
     net.connection_close(&cc)
 
@@ -377,10 +377,10 @@ fn test_live_connector_client_tunnels() {
 
     connector_agent_stop(&rs.agent)
     if ths != nil {
-      _ = posix.join(ths) catch {}
+      posix.join(ths) catch {}
     }
     if thp != nil {
-      _ = posix.join(thp) catch {}
+      posix.join(thp) catch {}
     }
     hub_set_tunnel(hub, nil)
     stop_tunnel_server(ts)
@@ -389,11 +389,11 @@ fn test_live_connector_client_tunnels() {
     w := net.connect_tcp_ipv4(&eaddr) catch .{}
     if w.descriptor > 0 { net.connection_close(&w) }
     if eth != nil {
-      _ = posix.join(eth) catch {}
+      posix.join(eth) catch {}
     }
     atomic.store_u32(&ues.stop, 1, atomic.SeqCst)
     if uth != nil {
-      _ = posix.join(uth) catch {}
+      posix.join(uth) catch {}
     }
   }
 }

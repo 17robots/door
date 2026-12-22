@@ -23,7 +23,7 @@ use "core/fmt"
 use "core/sync/atomic"
 use "core/io"
 use "core/parse"
-use "heap/strings"
+use "core/strings"
 use "std/console"
 use "std/net"
 use "std/net/dns"
@@ -174,7 +174,7 @@ pub fn dial_host_port_timeout(addr: str, timeout_ns: i64) net.Connection!io.IoEr
       last = err
       continue
     }
-    return c
+    return #take(&c)
   }
   ips6 := dns.lookup_ipv6(hp.host, 5 * time.Second) catch []
   for ip6 in ips6 {
@@ -183,7 +183,7 @@ pub fn dial_host_port_timeout(addr: str, timeout_ns: i64) net.Connection!io.IoEr
       last = err
       continue
     }
-    return c
+    return #take(&c)
   }
   fail last
 }
@@ -207,7 +207,8 @@ fn read_line_conn(conn: *net.Connection, buf: []u8) usize {
     if got == 0 { break }
     nl := bytes.find_byte(peek[..got], '\n') catch got
     hit_nl := nl < got
-    consume := if hit_nl { nl + 1 } else { got }
+    consume := got
+    if hit_nl { consume = nl + 1 }
     // Consume exact bytes up to (and including) '\n' so bytes after '\n' stay in the socket.
     done: usize = 0
     for done < consume {
@@ -318,8 +319,8 @@ pub fn tunnel_reap_expired(ts: *TunnelServer, now: i64) usize {
     if !ts.slots[i].in_use { continue }
     seen += 1
     if !ts.slots[i].expired && ts.slots[i].deadline > 0 && now >= ts.slots[i].deadline {
-      _ = socket.shutdown(ts.slots[i].client_fd, socket.ShutdownBoth) catch {}
-      _ = socket.shutdown(ts.slots[i].upstream_fd, socket.ShutdownBoth) catch {}
+      socket.shutdown(ts.slots[i].client_fd, socket.ShutdownBoth) catch {}
+      socket.shutdown(ts.slots[i].upstream_fd, socket.ShutdownBoth) catch {}
       ts.slots[i].expired = true
       n += 1
     }
@@ -348,8 +349,8 @@ fn tunnel_reaper_loop(ts: *TunnelServer) {
         d := ts.slots[i].deadline
         if d > 0 {
           if now >= d {
-            _ = socket.shutdown(ts.slots[i].client_fd, socket.ShutdownBoth) catch {}
-            _ = socket.shutdown(ts.slots[i].upstream_fd, socket.ShutdownBoth) catch {}
+            socket.shutdown(ts.slots[i].client_fd, socket.ShutdownBoth) catch {}
+            socket.shutdown(ts.slots[i].upstream_fd, socket.ShutdownBoth) catch {}
             ts.slots[i].expired = true
           } else if next_deadline == 0 || d < next_deadline {
             next_deadline = d
@@ -365,10 +366,9 @@ fn tunnel_reaper_loop(ts: *TunnelServer) {
       continue
     }
     rem_secs := next_deadline - now
-    wait_ns: i64 = if rem_secs <= 1 {
-      200 * time.Millisecond
-    } else {
-      (rem_secs - 1) * time.Second + 200 * time.Millisecond
+    wait_ns: i64 = 200 * time.Millisecond
+    if rem_secs > 1 {
+      wait_ns = (rem_secs - 1) * time.Second + 200 * time.Millisecond
     }
     if wait_ns > 5 * time.Second { wait_ns = 5 * time.Second }
     _ = sync.condition_wait_timeout(&ts.reaper_cond, &ts.slots_lock, wait_ns) catch .TimedOut
@@ -396,8 +396,8 @@ pub fn tunnel_kill_session(ts: *TunnelServer, sid: str) bool {
     if !ts.slots[i].in_use { continue }
     cur := fixed_str(ts.slots[i].session_id[..], ts.slots[i].session_id_len)
     if cur == sid {
-      _ = socket.shutdown(ts.slots[i].client_fd, socket.ShutdownBoth) catch {}
-      _ = socket.shutdown(ts.slots[i].upstream_fd, socket.ShutdownBoth) catch {}
+      socket.shutdown(ts.slots[i].client_fd, socket.ShutdownBoth) catch {}
+      socket.shutdown(ts.slots[i].upstream_fd, socket.ShutdownBoth) catch {}
       killed = true
     }
   }
@@ -558,7 +558,7 @@ fn tunnel_handle_conn(ctx: *TunnelConnSlot) {
   defer tunnel_conn_slot_release(ctx)
   region conn(label: "door.tunnel.conn", limit: 2 * 1024 * 1024, block: 64 * 1024) {
     cs: DoorStream
-    stream_init_plain(&cs, ctx.client)
+    stream_init_plain(&cs, #take(&ctx.client))
     client := &cs
     defer stream_close(client)
     hs_held := true
@@ -589,7 +589,8 @@ fn tunnel_handle_conn(ctx: *TunnelConnSlot) {
     tail := trim_ascii(rest[sp + 1..])
     sp2 := find_byte(tail, ' ')
     grant := tail[..sp2]
-    transport := if sp2 < tail.len { trim_ascii(tail[sp2 + 1..]) } else { "tcp" }
+    transport := "tcp"
+    if sp2 < tail.len { transport = trim_ascii(tail[sp2 + 1..]) }
     // Handshake complete; release handshake concurrency budget before serving the session.
     _ = atomic.fetch_sub_u32(&ts.handshakes_in_flight, 1, atomic.SeqCst)
     hs_held = false
@@ -636,14 +637,14 @@ pub fn tunnel_serve_session(ts: *TunnelServer, client: *DoorStream, sid: str, gr
   if sess.token_id.len > 0 {
     btok := get_usable_door_token(ts.store, sess.token_id) catch .{}
     if btok.id.len == 0 {
-      _ = update_session_state(ts.store, sid, "terminated", 0, 0, "", now_unix_secs()) catch {}
+      update_session_state(ts.store, sid, "terminated", 0, 0, "", now_unix_secs()) catch {}
       sq.checkin(ts.store_lock)
       stream_write_str(client, "ERR session token revoked or expired\n") catch {}
       return
     }
   }
   if now_unix_secs() >= sess.expires_at {
-    _ = update_session_state(ts.store, sid, "expired", 0, 0, "", now_unix_secs()) catch {}
+    update_session_state(ts.store, sid, "expired", 0, 0, "", now_unix_secs()) catch {}
     sq.checkin(ts.store_lock)
     stream_write_str(client, "ERR session grant expired\n") catch {}
     return
@@ -663,10 +664,11 @@ pub fn tunnel_serve_session(ts: *TunnelServer, client: *DoorStream, sid: str, gr
     update_session_state(ts.store, sid, "failed", 0, 0, "", now_unix_secs()) catch {}
     record_door_audit(ts.store, sess.subject, "session_connect", sess.target_name, "denied", strings.format("sid={} transport={} protocol={}", sid, transport, tgt.protocol)) catch {}
     sq.checkin(ts.store_lock)
-    wrong_transport := if bad_udp {
-      strings.format("ERR target '{}' does not carry UDP (protocol {})\n", tgt.name, tgt.protocol)
+    wrong_transport := ""
+    if bad_udp {
+      wrong_transport = strings.format("ERR target '{}' does not carry UDP (protocol {})\n", tgt.name, tgt.protocol)
     } else {
-      strings.format("ERR target '{}' is UDP only (protocol udp); use a door that speaks UDP tunnels\n", tgt.name)
+      wrong_transport = strings.format("ERR target '{}' is UDP only (protocol udp); use a door that speaks UDP tunnels\n", tgt.name)
     }
     stream_write_str(client, wrong_transport) catch {}
     return
@@ -674,7 +676,8 @@ pub fn tunnel_serve_session(ts: *TunnelServer, client: *DoorStream, sid: str, gr
   record_on := tgt.record_session
   via := tgt.via
   // Dial the target's current address rather than a potentially stale address from authorize time.
-  target_addr := if tgt.address.len > 0 { tgt.address } else { sess.target_address }
+  target_addr := sess.target_address
+  if tgt.address.len > 0 { target_addr = tgt.address }
   sq.checkin(ts.store_lock)
 
   // 3. Open the upstream: through a connector for a `via` target, else a direct dial.
@@ -693,10 +696,9 @@ pub fn tunnel_serve_session(ts: *TunnelServer, client: *DoorStream, sid: str, gr
   }
   if via.len > 0 {
     oa_buf: [256]u8
-    open_addr := if use_udp {
-      fmt.format_to(oa_buf[..], "udp:{}", target_addr) catch strings.format("udp:{}", target_addr)
-    } else {
-      target_addr
+    open_addr := target_addr
+    if use_udp {
+      open_addr = fmt.format_to(oa_buf[..], "udp:{}", target_addr) catch strings.format("udp:{}", target_addr)
     }
     cu := connector_open(ts.hub, sess.subject, sess.target_name, sid, via, open_addr)
     if !cu.ok {
@@ -715,9 +717,8 @@ pub fn tunnel_serve_session(ts: *TunnelServer, client: *DoorStream, sid: str, gr
       update_session_state(ts.store, sid, "failed", 0, 0, "", now_unix_secs()) catch {}
       sq.checkin(ts.store_lock)
       stream_write_str(client, "ERR backend target unreachable\n") catch {}
-      break -1
+      return
     }
-    if udp_fd < 0 { return }
   } else {
     dconn := dial_host_port_timeout(target_addr, 10 * time.Second) catch {
       sq.checkout(ts.store_lock)
@@ -726,13 +727,14 @@ pub fn tunnel_serve_session(ts: *TunnelServer, client: *DoorStream, sid: str, gr
       stream_write_str(client, "ERR backend target unreachable\n") catch {}
       return
     }
-    stream_init_plain(&direct, dconn)
+    stream_init_plain(&direct, #take(&dconn))
     direct_open = true
   }
 
   // 3b. Register with the kill switch / deadline reaper BEFORE consuming the grant.
   // Never stream an unregistered tunnel.
-  up_fd := if udp_fd >= 0 { #cast(socket.Descriptor, udp_fd) } else { stream_fd(upstream) }
+  up_fd := stream_fd(upstream)
+  if udp_fd >= 0 { up_fd = #cast(socket.Descriptor, udp_fd) }
   slot := tunnel_register_active(ts, sid, stream_fd(client), up_fd, sess.expires_at, via_name, origin, sess.token_id, sess.target_name)
   if slot < 0 {
     stream_write_str(client, "ERR gateway at capacity\n") catch {}
@@ -807,12 +809,12 @@ pub fn tunnel_serve_session(ts: *TunnelServer, client: *DoorStream, sid: str, gr
 
   if use_udp {
     // 4u. Datagrams both ways until either side ends or the session is cut.
-    up_stream: *DoorStream = if via_name.len > 0 { upstream } else { nil }
+    up_stream: *DoorStream = nil
+    if via_name.len > 0 { up_stream = upstream }
     rr := udp_relay(client, up_stream, udp_fd, record_on)
-    urec := if record_on && (rr.rec_in.len > 0 || rr.rec_out.len > 0) {
-      strings.format("--- CLIENT -> TARGET (udp) ---\n{}\n--- TARGET -> CLIENT (udp) ---\n{}", rr.rec_in, rr.rec_out)
-    } else {
-      ""
+    urec := ""
+    if record_on && (rr.rec_in.len > 0 || rr.rec_out.len > 0) {
+      urec = strings.format("--- CLIENT -> TARGET (udp) ---\n{}\n--- TARGET -> CLIENT (udp) ---\n{}", rr.rec_in, rr.rec_out)
     }
     ex_buf: [160]u8
     ex := fmt.format_to(ex_buf[..], " transport=udp datagrams_in={} datagrams_out={} dropped={}", rr.datagrams_in, rr.datagrams_out, rr.dropped) catch ""
@@ -841,7 +843,7 @@ pub fn tunnel_serve_session(ts: *TunnelServer, client: *DoorStream, sid: str, gr
   tunnel_pipe_loop(&p_out)
   stream_shutdown(client)
   stream_shutdown(upstream)
-  _ = posix.join(th) catch {}
+  posix.join(th) catch {}
 
   rec_str: str = ""
   if record_on && (p_in.rec_len > 0 || p_out.rec_len > 0) {
@@ -858,17 +860,16 @@ fn tunnel_finish(ts: *TunnelServer, sid: str, sess: *const SessionRecord, bytes_
   now := now_unix_secs()
   sq.checkout(ts.store_lock)
   is_term := session_is_terminated(ts.store, sid) catch false
-  final_st := if is_term {
-    "terminated"
+  final_st := "closed"
+  if is_term {
+    final_st = "terminated"
   } else if now >= sess.expires_at {
-    "expired"
-  } else {
-    "closed"
+    final_st = "expired"
   }
-  _ = update_session_state(ts.store, sid, final_st, bytes_in, bytes_out, rec_str, now) catch {}
+  update_session_state(ts.store, sid, final_st, bytes_in, bytes_out, rec_str, now) catch {}
   cd_buf: [384]u8
   detail := fmt.format_to(cd_buf[..], "sid={} in={} out={} status={}{}", sid, bytes_in, bytes_out, final_st, extra) catch ""
-  _ = record_door_audit(ts.store, sess.subject, "session_close", sess.target_name, "ok", detail) catch {}
+  record_door_audit(ts.store, sess.subject, "session_close", sess.target_name, "ok", detail) catch {}
   sq.checkin(ts.store_lock)
 }
 
@@ -906,7 +907,7 @@ fn tunnel_accept_loop(ts: *TunnelServer) {
     s := &ts.conn_slots[#cast(usize, slot_idx)]
     slot_thread_prepare(&s.alloc, "door.tunnel.conn_slot", false)
     s.ts = ts
-    s.client = client
+    s.client = #take(&client)
     _ = atomic.fetch_add_u32(&ts.active_conns, 1, atomic.SeqCst)
     in s.alloc.mem {
       s.alloc.thread = posix.spawn<TunnelConnSlot>(tunnel_handle_conn, s, .{ stack_size: 256 * 1024 }) catch nil
@@ -914,10 +915,10 @@ fn tunnel_accept_loop(ts: *TunnelServer) {
     if s.alloc.thread == nil {
       _ = atomic.fetch_sub_u32(&ts.handshakes_in_flight, 1, atomic.SeqCst)
       _ = atomic.fetch_sub_u32(&ts.active_conns, 1, atomic.SeqCst)
+      net.connection_close(&s.client)
       sync.lock(&ts.conn_lock)
       s.in_use = false
       sync.unlock(&ts.conn_lock)
-      net.connection_close(&client)
     }
   }
 }
@@ -948,7 +949,7 @@ pub fn start_tunnel_server_with(
   ts.store_lock = store_lock
   ts.bind = bind
   ts.port = listening_port(listener.descriptor, port)
-  ts.listener = listener
+  ts.listener = #take(&listener)
   ts.slots_lock = sync.mutex()
   ts.reaper_cond = sync.condition()
   ts.active_slots = 0
@@ -969,9 +970,9 @@ pub fn start_tunnel_server_with(
     atomic.store_u32(&ts.running, 0, atomic.SeqCst)
     if ts.thread != nil {
       bind_wake(&bind, ts.port)
-      _ = posix.join(ts.thread) catch {}
+      posix.join(ts.thread) catch {}
     }
-    net.listener_close(&listener)
+    net.listener_close(&ts.listener)
     fail .InvalidInput
   }
   return ts
@@ -984,18 +985,18 @@ pub fn stop_tunnel_server(ts: *TunnelServer) {
   sync.lock(&ts.slots_lock)
   for i in 0..ts.slots.len {
     if ts.slots[i].in_use {
-      _ = socket.shutdown(ts.slots[i].client_fd, socket.ShutdownBoth) catch {}
-      _ = socket.shutdown(ts.slots[i].upstream_fd, socket.ShutdownBoth) catch {}
+      socket.shutdown(ts.slots[i].client_fd, socket.ShutdownBoth) catch {}
+      socket.shutdown(ts.slots[i].upstream_fd, socket.ShutdownBoth) catch {}
     }
   }
   sync.condition_broadcast(&ts.reaper_cond)
   sync.unlock(&ts.slots_lock)
   bind_wake(&ts.bind, ts.port)
   if ts.thread != nil {
-    _ = posix.join(ts.thread) catch {}
+    posix.join(ts.thread) catch {}
   }
   if ts.reaper != nil {
-    _ = posix.join(ts.reaper) catch {}
+    posix.join(ts.reaper) catch {}
   }
   for _ in 0..200 {
     if atomic.load_u32(&ts.active_conns, atomic.SeqCst) == 0 { break }
@@ -1024,7 +1025,7 @@ fn local_tunnel_serve(
 ) !io.IoErr in region {
   gconn := try dial_host_port(tunnel_addr)
   gw: DoorStream
-  stream_init_plain(&gw, gconn)
+  stream_init_plain(&gw, #take(&gconn))
   defer stream_close(&gw)
   herr := tunnel_client_handshake(&gw, tunnel_addr, session_id, grant_token, tls_opts, "")
   if herr != "" {
@@ -1050,10 +1051,11 @@ pub fn tunnel_client_handshake(
     if terr.len > 0 { return terr }
   }
   hs_buf: [256]u8
-  hs := if transport.len > 0 {
-    fmt.format_to(hs_buf[..], "DOOR-V1 {} {} {}\n", session_id, grant_token, transport) catch ""
+  hs := ""
+  if transport.len > 0 {
+    hs = fmt.format_to(hs_buf[..], "DOOR-V1 {} {} {}\n", session_id, grant_token, transport) catch ""
   } else {
-    fmt.format_to(hs_buf[..], "DOOR-V1 {} {}\n", session_id, grant_token) catch ""
+    hs = fmt.format_to(hs_buf[..], "DOOR-V1 {} {}\n", session_id, grant_token) catch ""
   }
   stream_write_str(gw, hs) catch { return "gateway closed the tunnel connection" }
   rbuf: [256]u8
@@ -1078,7 +1080,7 @@ pub fn run_local_tunnel_once(
 
   lconn := try net.listener_accept(&listener)
   local: DoorStream
-  stream_init_plain(&local, lconn)
+  stream_init_plain(&local, #take(&lconn))
   defer stream_close(&local)
   try local_tunnel_serve(&local, tunnel_addr, session_id, grant_token, tls_opts)
 }
@@ -1148,7 +1150,7 @@ fn local_tunnel_thread(ctx: *LocalTunnelSlot) {
   defer local_tunnel_slot_release(ctx)
   region local_tun(label: "door.tunnel.local", limit: 2 * 1024 * 1024, block: 64 * 1024) {
     local: DoorStream
-    stream_init_plain(&local, ctx.conn)
+    stream_init_plain(&local, #take(&ctx.conn))
     defer stream_close(&local)
     local_tunnel_serve(&local, ctx.tunnel_addr, ctx.session_id, ctx.grant, ctx.tls_opts) catch {
       return
@@ -1168,7 +1170,7 @@ pub fn local_tunnel_spawn(
   grant_token: str,
   tls_opts: *const ClientTlsOpts,
 ) bool {
-  c := conn
+  c := #take(&conn)
   slot_idx: isize = -1
   sync.lock(&lt.lock)
   for i in 0..lt.slots.len {
@@ -1186,7 +1188,7 @@ pub fn local_tunnel_spawn(
   s := &lt.slots[#cast(usize, slot_idx)]
   slot_thread_prepare(&s.alloc, "door.tunnel.local_slot", true)
   s.lt = lt
-  s.conn = c
+  s.conn = #take(&c)
   s.tls_opts = tls_opts
   _ = atomic.fetch_add_u32(&lt.active, 1, atomic.SeqCst)
   in s.alloc.mem {
@@ -1197,10 +1199,10 @@ pub fn local_tunnel_spawn(
   }
   if s.alloc.thread == nil {
     _ = atomic.fetch_sub_u32(&lt.active, 1, atomic.SeqCst)
+    net.connection_close(&s.conn)
     sync.lock(&lt.lock)
     s.in_use = false
     sync.unlock(&lt.lock)
-    net.connection_close(&c)
     return false
   }
   return true

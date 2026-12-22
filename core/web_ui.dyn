@@ -3,9 +3,9 @@
 // (`gzip -9 -n -c core/web_ui.html > core/web_ui.html.gz`).
 
 use "core/crypto/sha256"
-use "heap/encoding/base64"
-use gzip "heap/compress/gzip"
-use "heap/strings"
+use "core/encoding/base64"
+use gzip "core/compress/gzip"
+use "core/strings"
 use "std/sync"
 
 pub const DoorWebUiHtmlGz: []const u8 = #load("web_ui.html.gz")

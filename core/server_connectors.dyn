@@ -3,8 +3,8 @@
 // server.dyn; the connector hub and wire protocol are in connector.dyn.
 
 use "core/io"
-use json "heap/encoding/json"
-use "heap/strings"
+use json "core/encoding/json"
+use "core/strings"
 use "std/crypto/random"
 use "std/net/http"
 use sq "vendor/sqlite"
@@ -19,14 +19,13 @@ fn write_connector_json(w: *json.Writer, st: *DoorServerState, c: *const Connect
     version = live.version
     remote = live.remote
   }
-  status := if c.revoked {
-    "revoked"
+  status := "disconnected"
+  if c.revoked {
+    status = "revoked"
   } else if c.token_hash.len == 0 {
-    "no token"
+    status = "no token"
   } else if live.connected {
-    "connected"
-  } else {
-    "disconnected"
+    status = "connected"
   }
   json.object_begin(w)
   json.field(w, "name", c.name)
@@ -124,12 +123,14 @@ fn d_connector_create(res: *http.Response, req: *const http.Request, st: *DoorSe
     }
     has_desc := bc_present(parsed, "description")
     has_roles := bc_present(parsed, "roles")
-    detail: str = if has_roles { strings.format("token issued roles={}", roles) } else { "token issued" }
+    detail: str = "token issued"
+    if has_roles { detail = strings.format("token issued roles={}", roles) }
     sq.checkout(&st.lock)
-    failed := false
-    issued := issue_connector_token(st.store, name, tok) catch {
-      failed = true
-      break false
+    failed := true
+    issued := false
+    for _ in 0..1 {
+      issued = issue_connector_token(st.store, name, tok) catch { break }
+      failed = false
     }
     if issued {
       if has_desc {

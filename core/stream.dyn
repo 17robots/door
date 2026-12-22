@@ -13,7 +13,7 @@
 use "core/io"
 use "core/slice"
 use "core/sync/atomic"
-use "heap/strings"
+use "core/strings"
 use "std/net"
 use "std/net/socket"
 use "std/thread/posix"
@@ -55,7 +55,7 @@ pub struct ClientTlsOpts {
 }
 
 pub fn stream_init_plain(s: *DoorStream, conn: net.Connection) {
-  s.conn = conn
+  s.conn = #take(&conn)
   s.tls = nil
   s.tls_alloc.sess = nil
   #clear(&s.tls_alloc.mem)
@@ -85,7 +85,8 @@ fn stream_read_raw_timeout(s: *DoorStream, dst: []u8, timeout_ns: i64) StreamRea
 pub fn stream_read_timeout(s: *DoorStream, dst: []u8, timeout_ns: i64) StreamRead!io.IoErr {
   if s.rx_pos < s.rx_len {
     avail := s.rx_len - s.rx_pos
-    n := if avail > dst.len { dst.len } else { avail }
+    n := avail
+    if n > dst.len { n = dst.len }
     _ = slice.copy(dst[..n], s.rx_buf[s.rx_pos..s.rx_pos + n])
     s.rx_pos += n
     if s.rx_pos == s.rx_len {
@@ -181,7 +182,8 @@ pub struct LineRead {
 // `s.rx_buf` and are drained first by subsequent stream_read / stream_read_line calls.
 pub fn stream_read_line(s: *DoorStream, buf: []u8, timeout_ns: i64) LineRead {
   n: usize = 0
-  start: i64 = if timeout_ns >= 0 { time.monotonic_ns() } else { 0 }
+  start: i64 = 0
+  if timeout_ns >= 0 { start = time.monotonic_ns() }
   for {
     for s.rx_pos < s.rx_len {
       c := s.rx_buf[s.rx_pos]
@@ -273,7 +275,8 @@ pub fn line_buf_read(s: *DoorStream, lb: *LineBuf, timeout_ns: i64) LineRead {
     lb.len = 0
     lb.ready = false
   }
-  start: i64 = if timeout_ns >= 0 { time.monotonic_ns() } else { 0 }
+  start: i64 = 0
+  if timeout_ns >= 0 { start = time.monotonic_ns() }
   for {
     for lb.rx_pos < lb.rx_len {
       c := lb.rx[lb.rx_pos]
@@ -326,7 +329,7 @@ pub nocopy struct SlotThread {
 
 pub fn slot_thread_prepare(st: *SlotThread, label: str, secret: bool) {
   if st.thread != nil {
-    _ = posix.join(st.thread) catch {}
+    posix.join(st.thread) catch {}
     st.thread = nil
     #clear(&st.mem)
   }
@@ -346,7 +349,7 @@ pub fn slot_thread_reset(st: *SlotThread) {
 
 pub fn slot_thread_release(st: *SlotThread) {
   if st.thread != nil {
-    _ = posix.join(st.thread) catch {}
+    posix.join(st.thread) catch {}
     st.thread = nil
   }
   release_region(&st.mem)

@@ -2,9 +2,9 @@
 
 use "core/fmt"
 use "core/io"
-use "heap/encoding/base64"
-use json "heap/encoding/json"
-use "heap/strings"
+use "core/encoding/base64"
+use json "core/encoding/json"
+use "core/strings"
 use "std/console"
 use "std/net"
 use "std/net/http"
@@ -58,12 +58,19 @@ pub fn door_server_evented_config(cfg: *const DoorServerConfig, spawner: *const 
   ecfg.spawner = spawner
   ecfg.pool = pool
   ecfg.job_size = 1024
-  ecfg.connections_per_worker = if cfg != nil && cfg.connections_per_worker > 0 { cfg.connections_per_worker } else { DoorDefaultConnsPerWorker }
+  ecfg.connections_per_worker = DoorDefaultConnsPerWorker
   ecfg.send_size = DoorDefaultSendSize
-  ecfg.overflow_send_size = if cfg != nil && cfg.overflow_send_size > 0 { cfg.overflow_send_size } else { DoorDefaultOverflowSendSize }
-  ecfg.overflow_send_count = if cfg != nil && cfg.overflow_send_count > 0 { cfg.overflow_send_count } else { DoorDefaultOverflowSendCount }
-  ecfg.upload_size = if cfg != nil && cfg.upload_size > 0 { cfg.upload_size } else { DoorDefaultUploadSize }
-  ecfg.upload_count = if cfg != nil && cfg.upload_count > 0 { cfg.upload_count } else { DoorDefaultUploadCount }
+  ecfg.overflow_send_size = DoorDefaultOverflowSendSize
+  ecfg.overflow_send_count = DoorDefaultOverflowSendCount
+  ecfg.upload_size = DoorDefaultUploadSize
+  ecfg.upload_count = DoorDefaultUploadCount
+  if cfg != nil {
+    if cfg.connections_per_worker > 0 { ecfg.connections_per_worker = cfg.connections_per_worker }
+    if cfg.overflow_send_size > 0 { ecfg.overflow_send_size = cfg.overflow_send_size }
+    if cfg.overflow_send_count > 0 { ecfg.overflow_send_count = cfg.overflow_send_count }
+    if cfg.upload_size > 0 { ecfg.upload_size = cfg.upload_size }
+    if cfg.upload_count > 0 { ecfg.upload_count = cfg.upload_count }
+  }
   ecfg.inbox_messages = 64
   ecfg.inbox_bytes = 8 * 1024
   ecfg.request_arena_size = DoorDefaultRequestArenaSize
@@ -179,10 +186,9 @@ fn door_authenticate(req: *const http.Request, st: *DoorServerState) DoorAuthSub
   }
   // 2. Bearer token (or X-Door-Token) lookup in SQLite (hash outside the gate).
   auth := http.header(req.raw, "Authorization") catch ""
-  raw_tok := if strings.starts_with(auth, "Bearer ") || strings.starts_with(auth, "bearer ") {
-    trim_ascii(auth[7..])
-  } else {
-    ""
+  raw_tok := ""
+  if strings.starts_with(auth, "Bearer ") || strings.starts_with(auth, "bearer ") {
+    raw_tok = trim_ascii(auth[7..])
   }
   if raw_tok.len == 0 {
     raw_tok = trim_ascii(http.header(req.raw, "X-Door-Token") catch "")
@@ -576,7 +582,8 @@ pub fn serve_door(store: *DoorStore, cfg: *const DoorServerConfig) !io.IoErr {
     defer app_proxy_pool_close(&st.proxy_pool, st.hub)
 
     spawner := posix.spawner()
-    pool_workers := if cfg.pool_workers > 0 { cfg.pool_workers } else { DoorDefaultPoolWorkers }
+    pool_workers := DoorDefaultPoolWorkers
+    if cfg.pool_workers > 0 { pool_workers = cfg.pool_workers }
     pool := tasks.start_spawned(pool_workers, DoorDefaultPoolQueue, 256 * 1024, &spawner) catch {
       console.eprintln("error: cannot start the app-proxy thread pool")
       fail .Unsupported

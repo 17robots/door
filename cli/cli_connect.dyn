@@ -2,8 +2,8 @@
 // Dial Ed25519 access-certificate minting, and JIT break-glass approval polling.
 
 use "core/parse"
-use json "heap/encoding/json"
-use "heap/strings"
+use json "core/encoding/json"
+use "core/strings"
 use "std/console"
 use "std/net"
 use "std/net/socket"
@@ -144,7 +144,10 @@ fn cmd_connect(args: []const str) i32 in region {
   if host.len == 0 { host = "127.0.0.1" }
   taddr := strings.format("{}:{}", host, tport)
   // The tunnel port speaks TLS exactly when the API does (one --tls-cert covers both).
-  tunnel_tls: *const core.ClientTlsOpts = if strings.starts_with(strings.trim(srv), "https://") { core.get_client_tls_options() } else { nil }
+  tunnel_tls: *const core.ClientTlsOpts = nil
+  if strings.starts_with(strings.trim(srv), "https://") {
+    tunnel_tls = core.get_client_tls_options()
+  }
 
   // UDP: always for a udp-only target; for tcp+udp only when asked with --udp.
   if want_udp && !core.protocol_allows_udp(protocol) {
@@ -200,7 +203,7 @@ fn serve_connect(
   first_tport: i64,
   tunnel_tls: *const core.ClientTlsOpts,
 ) i32 in region out {
-  sig_watch := signal.watch(.{ interrupt: true, terminate: true }) catch signal.Watch{}
+  sig_watch := signal.watch(.{ interrupt: true, terminate: true }) catch .{}
   defer signal.close(&sig_watch)
   listener := core.local_tunnel_listen(lport) catch {
     console.eprintln("error: cannot listen on 127.0.0.1:{}", lport)
@@ -219,7 +222,7 @@ fn serve_connect(
   cert_buf: [8192]u8
   for {
     if sig_watch.active {
-      sk := signal.poll(&sig_watch) catch signal.Kind.None
+      sk := signal.poll(&sig_watch) catch .None
       if sk == .Interrupt || sk == .Terminate {
         console.println("door: shutting down local tunnel listener...")
         return 0
@@ -279,7 +282,7 @@ fn serve_connect(
         tport = a.tunnel_port
       }
       taddr := strings.format("{}:{}", host, tport)
-      if core.local_tunnel_spawn(lt, conn, taddr, sid, grant, tunnel_tls) {
+      if core.local_tunnel_spawn(lt, #take(&conn), taddr, sid, grant, tunnel_tls) {
         console.println("door: connection -> session {} ({} open)", sid, core.local_tunnels_active(lt))
       } else {
         console.eprintln("door: dropped a connection: {} tunnels already open", core.MaxLocalTunnels)
@@ -308,7 +311,7 @@ fn serve_connect_udp(
   once: bool,
   idle_secs: i64,
 ) i32 in region out {
-  sig_watch := signal.watch(.{ interrupt: true, terminate: true }) catch signal.Watch{}
+  sig_watch := signal.watch(.{ interrupt: true, terminate: true }) catch .{}
   defer signal.close(&sig_watch)
   fd := core.udp_local_bind(lport) catch {
     console.eprintln("error: cannot listen on udp 127.0.0.1:{}", lport)
@@ -333,7 +336,7 @@ fn serve_connect_udp(
   buf := #alloc([]u8, core.MaxUdpDatagram + 1)
   for {
     if sig_watch.active {
-      sk := signal.poll(&sig_watch) catch signal.Kind.None
+      sk := signal.poll(&sig_watch) catch .None
       if sk == .Interrupt || sk == .Terminate {
         console.println("door: shutting down local UDP tunnel...")
         return 0

@@ -1,4 +1,4 @@
-use "heap/strings"
+use "core/strings"
 
 // Raw contents of core/VERSION, embedded at build time. VERSION is the single
 // source of truth for the release version: release CI fails when the pushed
