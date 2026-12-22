@@ -1,7 +1,7 @@
 // Pure-Dyn static documentation site generator for Door.
 // Usage: door-site ROOT OUTPUT
 
-use "heap/strings"
+use "core/strings"
 use kitsite "../deps/kit/site"
 
 const Tagline: str = "DCF-native Zero-Trust Identity-Aware Access Gateway for SSH, PostgreSQL, Redis, HTTP & TCP — Ed25519 Dial certs, JIT approvals, live kill-switch, and audited session recordings."

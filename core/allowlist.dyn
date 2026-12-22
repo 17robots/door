@@ -4,7 +4,7 @@
 // Rules allow TCP unless prefixed with "udp:", which allows UDP (and only UDP) instead.
 
 use "core/parse"
-use "heap/strings"
+use "core/strings"
 use "std/net/dns"
 
 pub struct AllowRule {
@@ -78,7 +78,8 @@ fn mask6(a: [16]u8, bits: u8) [16]u8 {
 }
 
 fn hex_digit(v: u8) u8 {
-  return if v < 10 { '0' + v } else { 'a' + (v - 10) }
+  if v < 10 { return '0' + v }
+  return 'a' + (v - 10)
 }
 
 // Uncompressed lower-case text of an IPv6 address (for logs).
@@ -230,10 +231,11 @@ pub fn parse_allowlist(text: str) Allowlist in region {
       r.mask = mask
       r.net = ip & mask
     } else {
-      ip_ok := true
-      ip := parse_ipv4_u32(addr) catch {
-        ip_ok = false
-        break 0
+      ip_ok := false
+      ip: u32 = 0
+      for _ in 0..1 {
+        ip = parse_ipv4_u32(addr) catch { break }
+        ip_ok = true
       }
       if ip_ok {
         r.is_cidr = true
@@ -317,7 +319,8 @@ pub fn allow_decide_candidates_proto(al: *const Allowlist, host: str, port: u16,
     out.ok = true
     return out
   }
-  return .{ reason: if udp { "not in connector allowlist (udp)" } else { "not in connector allowlist" } }
+  if udp { return .{ reason: "not in connector allowlist (udp)" } }
+  return .{ reason: "not in connector allowlist" }
 }
 
 // Like allow_decide_ips for TCP (`udp` false) or UDP (`udp` true): only rules of that

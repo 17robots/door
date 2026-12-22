@@ -3,7 +3,7 @@
 // `connector`, `audit`) and cli_connect.dyn (`connect`).
 
 use "core/parse"
-use "heap/strings"
+use "core/strings"
 use "std/console"
 use "std/fs"
 use core "../core"
@@ -16,7 +16,8 @@ const SelfUpdateMinSigned: str = "0.8.1"
 
 fn find_flag(args: []const str, flag: str, fallback: str) str {
   v := kit.find_flag(args, flag)
-  return if v.len > 0 { v } else { fallback }
+  if v.len > 0 { return v }
+  return fallback
 }
 
 // A port flag's value (1-65535), or 0 when it is not a port number.
@@ -30,17 +31,20 @@ fn has_flag(args: []const str, flag: str) bool {
 
 fn env_or(key: str, fallback: str) str in region {
   v := strings.trim(kit.env_or(key, ""))
-  return if v.len > 0 { v } else { fallback }
+  if v.len > 0 { return v }
+  return fallback
 }
 
 fn resolve_server(args: []const str) str in region {
   s := find_flag(args, "--server", "")
-  return if s.len > 0 { s } else { env_or("DOOR_ADDR", "http://127.0.0.1:9200") }
+  if s.len > 0 { return s }
+  return env_or("DOOR_ADDR", "http://127.0.0.1:9200")
 }
 
 fn resolve_token(args: []const str) str in region {
   t := find_flag(args, "--token", "")
-  return if t.len > 0 { t } else { env_or("DOOR_TOKEN", "") }
+  if t.len > 0 { return t }
+  return env_or("DOOR_TOKEN", "")
 }
 
 fn resolve_cert_b64(args: []const str) str in region {
@@ -83,24 +87,24 @@ pub fn run(args: []const str) i32 in region {
     console.println("door {}", core.door_version())
     return 0
   }
-  return case cmd {
-    "self-update" => kit.run_self_update("17robots/door", "door", core.door_version(), SelfUpdateMinSigned, rest, "Restart running door servers to pick up the new binary.")
-    "init" => cmd_init(rest)
-    "server" => cmd_server(rest)
-    "targets" => cmd_targets(rest)
-    "connect" => cmd_connect(rest)
-    "sessions" => cmd_sessions(rest)
-    "requests" => cmd_requests(rest)
-    "token" => cmd_token(rest)
-    "connector" => cmd_connector(rest)
-    "audit" => cmd_audit(rest)
-    "schemas" => cmd_schemas(rest)
-    "validate" => cmd_validate(rest)
-    "completions" => cmd_completions(rest)
+  case cmd {
+    "self-update" => return kit.run_self_update("17robots/door", "door", core.door_version(), SelfUpdateMinSigned, rest, "Restart running door servers to pick up the new binary.")
+    "init" => return cmd_init(rest)
+    "server" => return cmd_server(rest)
+    "targets" => return cmd_targets(rest)
+    "connect" => return cmd_connect(rest)
+    "sessions" => return cmd_sessions(rest)
+    "requests" => return cmd_requests(rest)
+    "token" => return cmd_token(rest)
+    "connector" => return cmd_connector(rest)
+    "audit" => return cmd_audit(rest)
+    "schemas" => return cmd_schemas(rest)
+    "validate" => return cmd_validate(rest)
+    "completions" => return cmd_completions(rest)
     _ => {
       console.eprintln("error: unknown command '{}'", cmd)
       print_usage()
-      break 2
+      return 2
     }
   }
 }

@@ -4,8 +4,8 @@
 
 use "core/io"
 use "core/slice"
-use json "heap/encoding/json"
-use "heap/strings"
+use json "core/encoding/json"
+use "core/strings"
 use "std/net/http"
 use sq "vendor/sqlite"
 
@@ -29,7 +29,8 @@ pub fn prepare_session(subject: str, tgt: *const TargetRecord, reason: str, with
   sid_rnd: [16]u8
   if random_hex_buf(sid_rnd[..], 8).len != 16 { return .{ ok: false } }
   // Layout: "sess_" (5) + 16 = 21 | "sid=" (4) + 21 = 25 | optional "gr_" (3) + 32 = 35 | hash 64
-  total: usize = if with_grant { 21 + 25 + 35 + 64 } else { 21 + 25 }
+  total: usize = 21 + 25
+  if with_grant { total = 21 + 25 + 35 + 64 }
   buf := #alloc([]u8, total)
   _ = slice.copy(buf[0..5], "sess_")
   _ = slice.copy(buf[5..21], sid_rnd[..])
@@ -55,7 +56,7 @@ pub fn prepare_session(subject: str, tgt: *const TargetRecord, reason: str, with
   if ttl > MaxSessionSecs { ttl = MaxSessionSecs }
   return .{
     ok: true,
-    rec: SessionRecord{
+    rec: .{
       id: sid,
       subject: subject,
       target_name: tgt.name,
@@ -76,7 +77,7 @@ pub fn prepare_session(subject: str, tgt: *const TargetRecord, reason: str, with
 pub fn commit_prepared_session_locked(store: *const DoorStore, prep: *const PreparedSession) bool {
   if !prep.ok { return false }
   create_session(store, &prep.rec) catch { return false }
-  _ = record_door_audit(store, prep.rec.subject, "session_authorize", prep.rec.target_name, "ok", prep.audit_detail) catch {}
+  record_door_audit(store, prep.rec.subject, "session_authorize", prep.rec.target_name, "ok", prep.audit_detail) catch {}
   return true
 }
 
@@ -120,7 +121,7 @@ fn d_session_authorize(res: *http.Response, req: *const http.Request, st: *DoorS
     // Enforce identity policy: `dial-access-cert-v1` target scope AND RBAC role match.
     if !access_allowed(sub.roles, sub.via_cert, sub.cert_targets, &tgt) {
       sq.checkout(&st.lock)
-      _ = record_door_audit(st.store, sub.subject, "session_authorize", tgt.name, "denied", "RBAC/cert target scope denied") catch {}
+      record_door_audit(st.store, sub.subject, "session_authorize", tgt.name, "denied", "RBAC/cert target scope denied") catch {}
       sq.checkin(&st.lock)
       try send_json(res, 403, json_err(strings.format("access denied to target '{}'", tgt.name)))
       return
@@ -150,7 +151,7 @@ fn d_session_authorize(res: *http.Response, req: *const http.Request, st: *DoorS
       ar_ok := true
       create_access_request(st.store, &ar) catch { ar_ok = false }
       if ar_ok {
-        _ = record_door_audit(st.store, sub.subject, "jit_request", tgt.name, "pending", rid) catch {}
+        record_door_audit(st.store, sub.subject, "jit_request", tgt.name, "pending", rid) catch {}
       }
       sq.checkin(&st.lock)
       if !ar_ok {
@@ -249,8 +250,8 @@ fn d_session_terminate(res: *http.Response, req: *const http.Request, st: *DoorS
     s := get_session_summary(st.store, sid) catch .{}
     if s.id.len > 0 {
       if s.status == "authorized" || s.status == "active" {
-        _ = update_session_state(st.store, sid, "terminated", s.bytes_in, s.bytes_out, "", now_unix_secs()) catch {}
-        _ = record_door_audit(st.store, sub.subject, "session_terminate", s.target_name, "ok", sid) catch {}
+        update_session_state(st.store, sid, "terminated", s.bytes_in, s.bytes_out, "", now_unix_secs()) catch {}
+        record_door_audit(st.store, sub.subject, "session_terminate", s.target_name, "ok", sid) catch {}
       } else {
         already_ended = true
         ended_status = s.status
@@ -385,7 +386,7 @@ fn d_request_get(res: *http.Response, req: *const http.Request, st: *DoorServerS
         if !is_requesting_credential(&sub, &ar) {
           denied_detail := strings.format("req={} not the requesting credential", ar.id)
           sq.checkout(&st.lock)
-          _ = record_door_audit(st.store, sub.subject, "jit_grant_pickup", ar.target_name, "denied", denied_detail) catch {}
+          record_door_audit(st.store, sub.subject, "jit_grant_pickup", ar.target_name, "denied", denied_detail) catch {}
           sq.checkin(&st.lock)
           try send_json(res, 403, json_err("the grant can only be collected with the credential that made the request"))
           return
@@ -393,7 +394,7 @@ fn d_request_get(res: *http.Response, req: *const http.Request, st: *DoorServerS
         if tgt.name.len == 0 || !access_allowed(sub.roles, sub.via_cert, sub.cert_targets, &tgt) {
           denied_detail := strings.format("req={} requester no longer allowed", ar.id)
           sq.checkout(&st.lock)
-          _ = record_door_audit(st.store, sub.subject, "jit_grant_pickup", ar.target_name, "denied", denied_detail) catch {}
+          record_door_audit(st.store, sub.subject, "jit_grant_pickup", ar.target_name, "denied", denied_detail) catch {}
           sq.checkin(&st.lock)
           try send_json(res, 403, json_err(strings.format("requester is no longer allowed to access target '{}'", ar.target_name)))
           return
@@ -411,7 +412,7 @@ fn d_request_get(res: *http.Response, req: *const http.Request, st: *DoorServerS
         sq.checkout(&st.lock)
         claimed := set_session_grant_once(st.store, s.id, grant_hash) catch false
         if claimed {
-          _ = record_door_audit(st.store, sub.subject, "jit_grant_pickup", ar.target_name, "ok", ok_detail) catch {}
+          record_door_audit(st.store, sub.subject, "jit_grant_pickup", ar.target_name, "ok", ok_detail) catch {}
         }
         sq.checkin(&st.lock)
         if claimed {
@@ -471,7 +472,7 @@ fn d_request_approve(res: *http.Response, req: *const http.Request, st: *DoorSer
       if tok.id.len == 0 || tok.subject != ar.subject {
         denied_detail := strings.format("req={} requester credential no longer valid", rid)
         sq.checkout(&st.lock)
-        _ = record_door_audit(st.store, sub.subject, "jit_approve", ar.target_name, "denied", denied_detail) catch {}
+        record_door_audit(st.store, sub.subject, "jit_approve", ar.target_name, "denied", denied_detail) catch {}
         sq.checkin(&st.lock)
         try send_json(res, 403, json_err("requester's token is revoked, expired or unknown"))
         return
@@ -481,7 +482,7 @@ fn d_request_approve(res: *http.Response, req: *const http.Request, st: *DoorSer
     if !access_allowed(roles, ar.via_cert, cert_targets, &tgt) {
       denied_detail := strings.format("req={} requester no longer allowed", rid)
       sq.checkout(&st.lock)
-      _ = record_door_audit(st.store, sub.subject, "jit_approve", ar.target_name, "denied", denied_detail) catch {}
+      record_door_audit(st.store, sub.subject, "jit_approve", ar.target_name, "denied", denied_detail) catch {}
       sq.checkin(&st.lock)
       try send_json(res, 403, json_err(strings.format("requester is not allowed to access target '{}'", tgt.name)))
       return
@@ -498,7 +499,7 @@ fn d_request_approve(res: *http.Response, req: *const http.Request, st: *DoorSer
     approve_detail := strings.format("req={} sid={}", rid, prep.rec.id)
     sq.checkout(&st.lock)
     tx_ok := true
-    sq.begin(st.store.db, sq.TransactionMode.Immediate) catch { tx_ok = false }
+    sq.begin(st.store.db, .Immediate) catch { tx_ok = false }
     claimed := false
     committed := false
     if tx_ok {
@@ -512,15 +513,15 @@ fn d_request_approve(res: *http.Response, req: *const http.Request, st: *DoorSer
           }
           if linked {
             committed = true
-            _ = record_door_audit(st.store, sub.subject, "jit_approve", ar.target_name, "ok", approve_detail) catch {}
+            record_door_audit(st.store, sub.subject, "jit_approve", ar.target_name, "ok", approve_detail) catch {}
           } else {
-            _ = sq.rollback(st.store.db) catch {}
+            sq.rollback(st.store.db) catch {}
           }
         } else {
-          _ = sq.rollback(st.store.db) catch {}
+          sq.rollback(st.store.db) catch {}
         }
       } else {
-        _ = sq.rollback(st.store.db) catch {}
+        sq.rollback(st.store.db) catch {}
       }
     }
     sq.checkin(&st.lock)
@@ -568,7 +569,7 @@ fn d_request_deny(res: *http.Response, req: *const http.Request, st: *DoorServer
       sq.checkout(&st.lock)
       ok := transition_access_request(st.store, rid, "pending", "denied", sub.subject) catch false
       if ok {
-        _ = record_door_audit(st.store, sub.subject, "jit_deny", ar.target_name, "denied", deny_detail) catch {}
+        record_door_audit(st.store, sub.subject, "jit_deny", ar.target_name, "denied", deny_detail) catch {}
       }
       sq.checkin(&st.lock)
       if !ok {
@@ -595,9 +596,9 @@ fn d_request_deny(res: *http.Response, req: *const http.Request, st: *DoorServer
       }
       s := get_session_summary(st.store, ar.session_id) catch .{}
       if s.id.len > 0 && (s.status == "authorized" || s.status == "active") {
-        _ = update_session_state(st.store, s.id, "terminated", s.bytes_in, s.bytes_out, "", now_unix_secs()) catch {}
+        update_session_state(st.store, s.id, "terminated", s.bytes_in, s.bytes_out, "", now_unix_secs()) catch {}
       }
-      _ = record_door_audit(st.store, sub.subject, "jit_revoke", ar.target_name, "ok", revoke_detail) catch {}
+      record_door_audit(st.store, sub.subject, "jit_revoke", ar.target_name, "ok", revoke_detail) catch {}
       sq.checkin(&st.lock)
       if ar.session_id.len > 0 { _ = tunnel_kill_session(st.tunnel, ar.session_id) }
       w := json.region_writer(128)

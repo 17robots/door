@@ -3,7 +3,7 @@
 // carrying datagrams to a UDP echo target (oversized frames, wrong transports, kill switch).
 
 use "core/sync/atomic"
-use "heap/strings"
+use "core/strings"
 use "std/net"
 use "std/net/dns"
 use "std/net/socket"
@@ -235,19 +235,20 @@ fn udp_handshake(port: u16, sid: str, grant: str, transport: str) net.Connection
     testing.expect(false, "connect tunnel failed")
     return .{}
   }
-  line := if transport.len > 0 {
-    strings.format("DOOR-V1 {} {} {}\n", sid, grant, transport)
+  line := ""
+  if transport.len > 0 {
+    line = strings.format("DOOR-V1 {} {} {}\n", sid, grant, transport)
   } else {
-    strings.format("DOOR-V1 {} {}\n", sid, grant)
+    line = strings.format("DOOR-V1 {} {}\n", sid, grant)
   }
-  _ = net.connection_write(&c, line) catch {}
-  return c
+  net.connection_write(&c, line) catch {}
+  return #take(&c)
 }
 
 fn send_frame(c: *net.Connection, payload: str) {
   buf: [2100]u8
   n := udp_encode_frame(buf[..], payload)
-  _ = net.connection_write(c, buf[..n]) catch {}
+  net.connection_write(c, buf[..n]) catch {}
 }
 
 fn read_exact(c: *net.Connection, dst: []u8) bool {
@@ -274,7 +275,7 @@ fn recv_frame(c: *net.Connection, ok: *bool) str in region {
 
 fn add_udp_session(store: *DoorStore, sid: str, grant: str, target: str, addr: str, protocol: str) in region {
   now := now_unix_secs()
-  _ = create_session(store, &SessionRecord{ id: sid, subject: "alice", target_name: target, target_address: addr, protocol: protocol, grant_hash: sha256_hex_str(grant), status: "authorized", expires_at: now + 600, created_at: now }) catch {}
+  create_session(store, &SessionRecord{ id: sid, subject: "alice", target_name: target, target_address: addr, protocol: protocol, grant_hash: sha256_hex_str(grant), status: "authorized", expires_at: now + 600, created_at: now }) catch {}
 }
 
 fn audit_has(store: *DoorStore, slock: *sq.Gate, needle: str) bool in region {
@@ -304,8 +305,8 @@ fn test_live_udp_tunnel_direct_target() {
     store := open_mem_store()
     defer close_door_store(&store)
     slock := sq.gate()
-    _ = upsert_target(&store, &TargetRecord{ name: "syslog", protocol: "udp", address: echo_addr, max_session_secs: 600, record_session: true, allowed_roles: "admin" }) catch {}
-    _ = upsert_target(&store, &TargetRecord{ name: "ssh", protocol: "ssh", address: echo_addr, max_session_secs: 600, allowed_roles: "admin" }) catch {}
+    upsert_target(&store, &TargetRecord{ name: "syslog", protocol: "udp", address: echo_addr, max_session_secs: 600, record_session: true, allowed_roles: "admin" }) catch {}
+    upsert_target(&store, &TargetRecord{ name: "ssh", protocol: "ssh", address: echo_addr, max_session_secs: 600, allowed_roles: "admin" }) catch {}
     add_udp_session(&store, "sess_u1", "gu1", "syslog", echo_addr, "udp")
     add_udp_session(&store, "sess_u2", "gu2", "syslog", echo_addr, "udp")
     add_udp_session(&store, "sess_u3", "gu3", "ssh", echo_addr, "ssh")
@@ -333,9 +334,9 @@ fn test_live_udp_tunnel_direct_target() {
     send_frame(&c, "one")
     testing.expect(recv_frame(&c, &ok) == "UDP-ECHO:one", "a datagram goes to the target and its reply comes back")
     // An oversized frame from the client is skipped; the frame after it still works.
-    _ = net.connection_write(&c, [0x50, 0x00]) catch {}
+    net.connection_write(&c, [0x50, 0x00]) catch {}
     junk := #alloc([]u8, 0x5000)
-    _ = net.connection_write(&c, junk) catch {}
+    net.connection_write(&c, junk) catch {}
     send_frame(&c, "two")
     testing.expect(recv_frame(&c, &ok) == "UDP-ECHO:two", "framing stays in sync after an oversized frame")
     // An oversized reply from the target is dropped too.
@@ -399,7 +400,7 @@ fn test_live_udp_tunnel_direct_target() {
 
     atomic.store_u32(&es.stop, 1, atomic.SeqCst)
     if eth != nil {
-      _ = posix.join(eth) catch {}
+      posix.join(eth) catch {}
       sync.lock(&es.lock)
       sync.unlock(&es.lock)
     }

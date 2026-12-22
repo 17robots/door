@@ -46,7 +46,7 @@ use "core/fmt"
 use "core/io"
 use "core/slice"
 use "core/sync/atomic"
-use "heap/strings"
+use "core/strings"
 use "std/console"
 use "std/net"
 use "std/net/socket"
@@ -173,7 +173,8 @@ pub struct ConnectorUpstream {
 }
 
 fn copy_into(dst: []u8, src: str) usize {
-  n := if src.len > dst.len { dst.len } else { src.len }
+  n := src.len
+  if n > dst.len { n = dst.len }
   if n > 0 { _ = slice.copy(dst[..n], src[..n]) }
   return n
 }
@@ -545,7 +546,8 @@ fn hub_client_data(hub: *ConnectorHub, s: *DoorStream, args: str) in region {
   f3 := next_field(f2.rest)
   sid := f1.value
   grant := f2.value
-  transport := if f3.value.len > 0 { f3.value } else { "tcp" }
+  transport := "tcp"
+  if f3.value.len > 0 { transport = f3.value }
   gh_buf: [64]u8
   gh := sha256_hex_str_buf(&gh_buf, grant)
   now := time.monotonic_ns()
@@ -699,7 +701,8 @@ pub fn connector_open(hub: *ConnectorHub, subject: str, target: str, sid: str, v
       p.in_use = false
     }
     sync.unlock(&hub.lock)
-    why := if refused { fixed_str(reason_buf[..], reason_len) } else { "timed out" }
+    why := "timed out"
+    if refused { why = fixed_str(reason_buf[..], reason_len) }
     ad_buf: [384]u8
     audit_open(hub, subject, target, "failed", fmt.format_to(ad_buf[..], "sid={} connector={} reason={}", sid, name, why) catch "")
     last_err = strings.format("connector '{}' {}", name, why)
@@ -767,7 +770,7 @@ fn hub_handle_conn(ctx: *HubConnSlot) {
   defer hub_conn_slot_release(ctx)
   region conn(label: "door.connector.hub_conn", limit: 2 * 1024 * 1024, block: 64 * 1024) {
     stream: DoorStream
-    stream_init_plain(&stream, ctx.conn)
+    stream_init_plain(&stream, #take(&ctx.conn))
     s := &stream
     defer stream_close(s)
     hs_held := true
@@ -1083,7 +1086,7 @@ fn hub_accept_loop(hub: *ConnectorHub) {
     s := &hub.conn_slots[#cast(usize, slot_idx)]
     slot_thread_prepare(&s.alloc, "door.connector.hub_slot", false)
     s.hub = hub
-    s.conn = conn
+    s.conn = #take(&conn)
     _ = atomic.fetch_add_u32(&hub.active_conns, 1, atomic.SeqCst)
     in s.alloc.mem {
       s.alloc.thread = posix.spawn<HubConnSlot>(hub_handle_conn, s, .{ stack_size: 256 * 1024 }) catch nil
@@ -1091,10 +1094,10 @@ fn hub_accept_loop(hub: *ConnectorHub) {
     if s.alloc.thread == nil {
       _ = atomic.fetch_sub_u32(&hub.handshakes_in_flight, 1, atomic.SeqCst)
       _ = atomic.fetch_sub_u32(&hub.active_conns, 1, atomic.SeqCst)
+      net.connection_close(&s.conn)
       sync.lock(&hub.conn_lock)
       s.in_use = false
       sync.unlock(&hub.conn_lock)
-      net.connection_close(&conn)
     }
   }
 }
@@ -1119,17 +1122,18 @@ pub fn start_connector_hub(
   for i in 0..hub.pending.len {
     hub.pending[i].cond = sync.condition()
   }
-  hub.heartbeat_secs = if heartbeat_secs > 0 { heartbeat_secs } else { DefaultConnectorHeartbeatSecs }
+  hub.heartbeat_secs = DefaultConnectorHeartbeatSecs
+  if heartbeat_secs > 0 { hub.heartbeat_secs = heartbeat_secs }
   hub.tls_ctx = tls_ctx
   hub.bind = bind
   hub.port = listening_port(listener.descriptor, port)
-  hub.listener = listener
+  hub.listener = #take(&listener)
   atomic.store_u32(&hub.running, 1, atomic.SeqCst)
   atomic.store_u32(&hub.active_conns, 0, atomic.SeqCst)
   atomic.store_u32(&hub.handshakes_in_flight, 0, atomic.SeqCst)
   hub.thread = posix.spawn<ConnectorHub>(hub_accept_loop, hub, .{ stack_size: 256 * 1024 }) catch nil
   if hub.thread == nil {
-    net.listener_close(&listener)
+    net.listener_close(&hub.listener)
     fail .InvalidInput
   }
   return hub

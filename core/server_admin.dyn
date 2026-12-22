@@ -2,8 +2,8 @@
 // and tamper-evident audit chain (`/v1/audit*`). Routing, auth, and BodyCheck live in server.dyn.
 
 use "core/io"
-use json "heap/encoding/json"
-use "heap/strings"
+use json "core/encoding/json"
+use "core/strings"
 use "std/net/http"
 use "std/net/http/evented"
 use sq "vendor/sqlite"
@@ -26,17 +26,25 @@ fn d_targets_list(res: *http.Response, req: *const http.Request, st: *DoorServer
     for i in 0..tgts.len {
       t := &tgts[i]
       if !is_admin && !access_allowed(sub.roles, sub.via_cert, sub.cert_targets, t) { continue }
+      addr_s := ""
+      roles_s := ""
+      via_s := ""
+      if is_admin {
+        addr_s = t.address
+        roles_s = t.allowed_roles
+        via_s = t.via
+      }
       json.object_begin(&w)
       json.field(&w, "name", t.name)
       json.field(&w, "protocol", t.protocol)
-      json.field(&w, "address", if is_admin { t.address } else { "" })
+      json.field(&w, "address", addr_s)
       json.field(&w, "description", t.description)
       json.field(&w, "max_session_secs", t.max_session_secs)
       json.field(&w, "require_approval", t.require_approval)
       json.field(&w, "record_session", t.record_session)
-      json.field(&w, "allowed_roles", if is_admin { t.allowed_roles } else { "" })
+      json.field(&w, "allowed_roles", roles_s)
       json.field(&w, "source", t.source)
-      json.field(&w, "via", if is_admin { t.via } else { "" })
+      json.field(&w, "via", via_s)
       json.object_end(&w)
     }
     json.array_end(&w)
@@ -111,7 +119,7 @@ fn d_targets_upsert(res: *http.Response, req: *const http.Request, st: *DoorServ
     ok := true
     upsert_target(st.store, &rec) catch { ok = false }
     if ok {
-      _ = record_door_audit(st.store, sub.subject, "target_upsert", rec.name, "ok", rec.address) catch {}
+      record_door_audit(st.store, sub.subject, "target_upsert", rec.name, "ok", rec.address) catch {}
     }
     sq.checkin(&st.lock)
     if !ok {
@@ -145,7 +153,7 @@ fn d_targets_delete(res: *http.Response, req: *const http.Request, st: *DoorServ
     sq.checkout(&st.lock)
     existed := delete_target(st.store, name) catch false
     if existed {
-      _ = record_door_audit(st.store, sub.subject, "target_delete", name, "ok", "deleted") catch {}
+      record_door_audit(st.store, sub.subject, "target_delete", name, "ok", "deleted") catch {}
     }
     sq.checkin(&st.lock)
     if !existed {
@@ -243,14 +251,15 @@ fn d_token_create(res: *http.Response, req: *const http.Request, st: *DoorServer
     ok := true
     upsert_door_token(st.store, tid, subject, roles, raw, ttl) catch { ok = false }
     if ok {
-      _ = record_door_audit(st.store, sub.subject, "token_create", subject, "ok", audit_detail) catch {}
+      record_door_audit(st.store, sub.subject, "token_create", subject, "ok", audit_detail) catch {}
     }
     sq.checkin(&st.lock)
     if !ok {
       try send_json(res, 500, json_err("failed to store token"))
       return
     }
-    exp: i64 = if ttl > 0 { now_unix_secs() + ttl } else { 0 }
+    exp: i64 = 0
+    if ttl > 0 { exp = now_unix_secs() + ttl }
     w := json.region_writer(256)
     json.object_begin(&w)
     json.field(&w, "id", tid)
@@ -275,7 +284,7 @@ fn d_token_revoke(res: *http.Response, req: *const http.Request, st: *DoorServer
     found := revoke_door_token(st.store, tid) catch false
     if found {
       _ = terminate_sessions_for_token(st.store, tid, now_unix_secs()) catch 0
-      _ = record_door_audit(st.store, sub.subject, "token_revoke", tid, "ok", "revoked") catch {}
+      record_door_audit(st.store, sub.subject, "token_revoke", tid, "ok", "revoked") catch {}
     }
     sq.checkin(&st.lock)
     if !found {
@@ -353,7 +362,8 @@ fn send_audit_verify_response(res: *http.Response, vr: *const AuditVerifyResult)
   json.field(&w, "checkpoint", vr.checkpoint)
   if !vr.ok { json.field(&w, "error", vr.error) }
   json.object_end(&w)
-  status: u16 = if vr.ok { 200 } else { 409 }
+  status: u16 = 409
+  if vr.ok { status = 200 }
   try send_json(res, status, json.finish(&w) catch "{}")
 }
 

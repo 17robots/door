@@ -1,7 +1,7 @@
 // `door server --bind`: the one address the API, tunnel and connector ports listen on.
 
 use "core/io"
-use "heap/strings"
+use "core/strings"
 use "std/net"
 use dns "std/net/dns"
 use "std/net/socket"
@@ -105,7 +105,8 @@ pub fn bind_wake(b: *const BindAddr, port: u16) {
     a6 := socket.ipv6(raw, port, 0)
     w = net.connect_tcp_ipv6(&a6) catch .{}
   } else {
-    a4 := if bind_is_wildcard(b) { socket.ipv4(127, 0, 0, 1, port) } else { bind_ipv4(b, port) }
+    a4 := bind_ipv4(b, port)
+    if bind_is_wildcard(b) { a4 = socket.ipv4(127, 0, 0, 1, port) }
     w = net.connect_tcp_ipv4(&a4) catch .{}
   }
   if w.descriptor > 0 { net.connection_close(&w) }

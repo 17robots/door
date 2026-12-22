@@ -14,8 +14,8 @@
 use "core/fmt"
 use "core/io"
 use "core/slice"
-use json "heap/encoding/json"
-use "heap/strings"
+use json "core/encoding/json"
+use "core/strings"
 use "std/net"
 use "std/net/http"
 use "std/net/http/evented"
@@ -67,8 +67,12 @@ pub fn parse_app_proxy_path(path: str) AppProxyPath {
   rest := path[5..]
   if rest.len == 0 { return .{} }
   slash := find_byte(rest, '/')
-  target := if slash >= rest.len { rest } else { rest[..slash] }
-  up_path := if slash >= rest.len { "/" } else { rest[slash..] }
+  target := rest
+  up_path := "/"
+  if slash < rest.len {
+    target = rest[..slash]
+    up_path = rest[slash..]
+  }
   if target.len == 0 || target == "." || target == ".." { return .{} }
   for c in target {
     if c <= 0x20 || c >= 0x7f || c == '\\' || c == '?' || c == '#' { return .{} }
@@ -236,14 +240,21 @@ pub fn sanitize_proxy_set_cookie(val: str, target_name: str) str in region {
 
   b := strings.make_builder(s.len + target_name.len + 24)
   strings.push(&b, first)
-  rest := if semi < s.len { s[semi + 1..] } else { "" }
+  rest := ""
+  if semi < s.len { rest = s[semi + 1..] }
   for rest.len > 0 {
     nxt := find_byte(rest, ';')
     attr := trim_ascii(rest[..nxt])
-    rest = if nxt < rest.len { rest[nxt + 1..] } else { rest[rest.len..] }
+    if nxt < rest.len {
+      rest = rest[nxt + 1..]
+    } else {
+      rest = rest[rest.len..]
+    }
     if attr.len == 0 { continue }
     aeq := find_byte(attr, '=')
-    aname := trim_ascii(if aeq < attr.len { attr[..aeq] } else { attr })
+    raw_aname := attr
+    if aeq < attr.len { raw_aname = attr[..aeq] }
+    aname := trim_ascii(raw_aname)
     // Strip upstream Domain and Path attributes; we enforce Path=/app/<target> below.
     if strings.equal_ascii_fold(aname, "Domain") || strings.equal_ascii_fold(aname, "Path") {
       continue
@@ -274,7 +285,8 @@ pub fn referer_cross_target(referer: str, target_name: str) bool {
   if rest.len == 0 { return false }
   sl := find_byte(rest, '/')
   q := find_byte(rest, '?')
-  end := if sl < q { sl } else { q }
+  end := q
+  if sl < q { end = sl }
   ref_target := rest[..end]
   return ref_target.len > 0 && ref_target != target_name
 }
@@ -433,10 +445,13 @@ fn d_ui_session_create(res: *http.Response, req: *const http.Request, st: *DoorS
     }
     raw_cookie := strings.format("das_{}", rnd)
     cert_csv := join_csv(sub.cert_targets)
-    audit_detail := if scope_target.len > 0 {
-      strings.format("ttl={} target={}", ttl, scope_target)
+    audit_detail := ""
+    audit_target := "app_proxy"
+    if scope_target.len > 0 {
+      audit_detail = strings.format("ttl={} target={}", ttl, scope_target)
+      audit_target = scope_target
     } else {
-      strings.format("ttl={}", ttl)
+      audit_detail = strings.format("ttl={}", ttl)
     }
     sq.checkout(&st.lock)
     exp := create_ui_session_scoped(
@@ -451,14 +466,15 @@ fn d_ui_session_create(res: *http.Response, req: *const http.Request, st: *DoorS
       ttl,
     ) catch 0
     if exp > 0 {
-      _ = record_door_audit(st.store, sub.subject, "ui_session_create", if scope_target.len > 0 { scope_target } else { "app_proxy" }, "ok", audit_detail) catch {}
+      record_door_audit(st.store, sub.subject, "ui_session_create", audit_target, "ok", audit_detail) catch {}
     }
     sq.checkin(&st.lock)
     if exp == 0 {
       try send_json(res, 500, json_err("failed to create browser app session"))
       return
     }
-    cookie_path := if scope_target.len > 0 { strings.format("/app/{}", scope_target) } else { "/app" }
+    cookie_path := "/app"
+    if scope_target.len > 0 { cookie_path = strings.format("/app/{}", scope_target) }
     body := strings.format("{{\"ok\":true,\"expires_at\":{}}}", exp)
     try http.respond_str(res, body, .{
       status: 200,
@@ -495,10 +511,11 @@ fn d_ui_session_logout(res: *http.Response, req: *const http.Request, st: *DoorS
       delete_ui_session(st.store, cookie_val) catch {}
     }
     if sub.ok {
-      scoped: []str = if !sub.via_cert && sub.token_id.len > 0 {
-        list_ui_session_targets_for_token(st.store, sub.token_id) catch []
+      scoped: []str
+      if !sub.via_cert && sub.token_id.len > 0 {
+        scoped = list_ui_session_targets_for_token(st.store, sub.token_id) catch []
       } else {
-        list_ui_session_targets_for_subject(st.store, sub.subject) catch []
+        scoped = list_ui_session_targets_for_subject(st.store, sub.subject) catch []
       }
       for t in scoped {
         dup := false
@@ -518,7 +535,7 @@ fn d_ui_session_logout(res: *http.Response, req: *const http.Request, st: *DoorS
       } else {
         delete_ui_sessions_for_subject(st.store, sub.subject) catch {}
       }
-      _ = record_door_audit(st.store, sub.subject, "ui_session_logout", "app_proxy", "ok", "cleared") catch {}
+      record_door_audit(st.store, sub.subject, "ui_session_logout", "app_proxy", "ok", "cleared") catch {}
     }
     sq.checkin(&st.lock)
     clear_cookies: [33]http.Cookie
@@ -634,7 +651,7 @@ fn app_proxy_pool_take(pool: *AppProxyPool, hub: *ConnectorHub, is_connector: bo
       e := &pool.entries[i]
       if !e.in_use { continue }
       if now - e.last_used_ns > AppProxyPoolIdleNs {
-        stale[stale_n] = e.*
+        stale[stale_n] = #take(e)
         stale_n += 1
         e.in_use = false
         continue
@@ -649,7 +666,7 @@ fn app_proxy_pool_take(pool: *AppProxyPool, hub: *ConnectorHub, is_connector: bo
     }
     if best_idx >= 0 {
       idx := #cast(usize, best_idx)
-      cand = pool.entries[idx]
+      cand = #take(&pool.entries[idx])
       pool.entries[idx].in_use = false
       found = true
     }
@@ -660,7 +677,7 @@ fn app_proxy_pool_take(pool: *AppProxyPool, hub: *ConnectorHub, is_connector: bo
     }
     if !found { return false }
     if app_proxy_entry_alive(hub, &cand) {
-      out.* = cand
+      out.* = #take(&cand)
       return true
     }
     app_proxy_entry_close(hub, &cand)
@@ -693,7 +710,7 @@ fn app_proxy_pool_put(pool: *AppProxyPool, hub: *ConnectorHub, entry: *AppProxyP
   for i in 0..pool.entries.len {
     e := &pool.entries[i]
     if e.in_use && now - e.last_used_ns > AppProxyPoolIdleNs {
-      evict[evict_n] = e.*
+      evict[evict_n] = #take(e)
       evict_n += 1
       e.in_use = false
     }
@@ -735,14 +752,14 @@ fn app_proxy_pool_put(pool: *AppProxyPool, hub: *ConnectorHub, entry: *AppProxyP
   if target_idx >= 0 {
     u := #cast(usize, target_idx)
     if pool.entries[u].in_use {
-      evict[evict_n] = pool.entries[u]
+      evict[evict_n] = #take(&pool.entries[u])
       evict_n += 1
     }
     entry.in_use = true
     entry.last_used_ns = now
-    pool.entries[u] = entry.*
+    pool.entries[u] = #take(entry)
   } else {
-    evict[evict_n] = entry.*
+    evict[evict_n] = #take(entry)
     evict_n += 1
   }
   sync.unlock(&pool.lock)
@@ -761,7 +778,7 @@ pub fn app_proxy_pool_evict_connector(pool: *AppProxyPool, hub: *ConnectorHub, c
     e := &pool.entries[i]
     if !e.in_use || !e.is_connector { continue }
     if fixed_str(e.connector[..], e.connector_len) == connector_name {
-      drop[drop_n] = e.*
+      drop[drop_n] = #take(e)
       drop_n += 1
       e.in_use = false
     }
@@ -780,7 +797,7 @@ pub fn app_proxy_pool_close(pool: *AppProxyPool, hub: *ConnectorHub) {
   for i in 0..pool.entries.len {
     e := &pool.entries[i]
     if !e.in_use { continue }
-    drop[drop_n] = e.*
+    drop[drop_n] = #take(e)
     drop_n += 1
     e.in_use = false
   }
@@ -878,7 +895,8 @@ fn app_proxy_do_upstream(req: *const http.Request, st: *DoorServerState, subject
     }
   }
 
-  proto_val := if st.tls_on { "https" } else { "http" }
+  proto_val := "http"
+  if st.tls_on { proto_val = "https" }
   pfx_buf: [128]u8
   pfx_val := fmt.format_to(pfx_buf[..], "/app/{}", tgt_name) catch strings.format("/app/{}", tgt_name)
   if fwd_n + 4 <= fwd_hdrs.len {
@@ -960,12 +978,12 @@ fn app_proxy_do_upstream(req: *const http.Request, st: *DoorServerState, subject
       reused = app_proxy_pool_take(&st.proxy_pool, st.hub, false, "", upstream_addr, &entry)
     }
     if !reused {
-      dial_ok := true
+      dial_ok := false
       conn := net.Connection{}
       region dial_scratch(label: "door.app_proxy.dial", limit: 256 * 1024) {
-        conn = dial_host_port_timeout(upstream_addr, 10 * time.Second) catch {
-          dial_ok = false
-          break .{}
+        for _ in 0..1 {
+          conn = dial_host_port_timeout(upstream_addr, 10 * time.Second) catch { break }
+          dial_ok = true
         }
       }
       if !dial_ok {
@@ -973,11 +991,11 @@ fn app_proxy_do_upstream(req: *const http.Request, st: *DoorServerState, subject
         err_out.* = strings.format("dial {} failed", upstream_addr)
         return false
       }
-      _ = socket.receive_timeout(conn.descriptor, AppProxyTimeoutNs) catch {}
-      _ = socket.send_timeout(conn.descriptor, AppProxyTimeoutNs) catch {}
+      socket.receive_timeout(conn.descriptor, AppProxyTimeoutNs) catch {}
+      socket.send_timeout(conn.descriptor, AppProxyTimeoutNs) catch {}
       entry.is_connector = false
       entry.addr_len = copy_into(entry.addr[..], upstream_addr)
-      entry.conn = conn
+      entry.conn = #take(&conn)
     }
     if !proxy_http_exchange(net.connection_reader(&entry.conn), net.connection_writer(&entry.conn), client_req, up_out) {
       app_proxy_entry_close(st.hub, &entry)
@@ -998,7 +1016,7 @@ fn app_proxy_do_upstream(req: *const http.Request, st: *DoorServerState, subject
 fn app_proxy_send_result(res: *http.Response, req: *const http.Request, st: *DoorServerState, subject: str, tgt_name: str, upstream_addr: str, upstream_target: str, up: *const http.ClientResponse, up_ok: bool, dial_failed: bool, up_err: str) !io.IoErr in region {
   if dial_failed {
     sq.checkout(&st.lock)
-    _ = record_door_audit(st.store, subject, "app_proxy", tgt_name, "failed", up_err) catch {}
+    record_door_audit(st.store, subject, "app_proxy", tgt_name, "failed", up_err) catch {}
     sq.checkin(&st.lock)
     try send_json(res, 502, json_err(strings.format("failed to reach upstream '{}'", tgt_name)))
     return
@@ -1006,7 +1024,7 @@ fn app_proxy_send_result(res: *http.Response, req: *const http.Request, st: *Doo
 
   if !up_ok || up.status == 0 {
     sq.checkout(&st.lock)
-    _ = record_door_audit(st.store, subject, "app_proxy", tgt_name, "failed", up_err) catch {}
+    record_door_audit(st.store, subject, "app_proxy", tgt_name, "failed", up_err) catch {}
     sq.checkin(&st.lock)
     try send_json(res, 502, json_err(up_err))
     return
@@ -1021,7 +1039,7 @@ fn app_proxy_send_result(res: *http.Response, req: *const http.Request, st: *Doo
     ad_buf: [256]u8
     audit_detail := fmt.format_to(ad_buf[..], "{} {} -> {}", req.method, detail_target, up.status) catch ""
     sq.checkout(&st.lock)
-    _ = record_door_audit(st.store, subject, "app_proxy", tgt_name, "ok", audit_detail) catch {}
+    record_door_audit(st.store, subject, "app_proxy", tgt_name, "ok", audit_detail) catch {}
     sq.checkin(&st.lock)
   }
 
@@ -1176,10 +1194,11 @@ fn d_app_proxy(res: *http.Response, req: *const http.Request, st: *DoorServerSta
 
     // Redirect bare `/app/<target>` to `/app/<target>/` so relative asset URLs resolve cleanly.
     if parsed.bare && (req.method == "GET" || req.method == "HEAD") {
-      redir := if req.query.len > 0 {
-        strings.format("/app/{}/?{}", parsed.target, req.query)
+      redir := ""
+      if req.query.len > 0 {
+        redir = strings.format("/app/{}/?{}", parsed.target, req.query)
       } else {
-        strings.format("/app/{}/", parsed.target)
+        redir = strings.format("/app/{}/", parsed.target)
       }
       try http.respond_str(res, "", .{
         status: http.StatusMovedPermanently,
@@ -1202,7 +1221,7 @@ fn d_app_proxy(res: *http.Response, req: *const http.Request, st: *DoorServerSta
     // Zero SSRF: only targets explicitly registered with `protocol == "http"` may be proxied.
     if tgt.protocol != "http" {
       denied_detail := strings.format("non-http protocol '{}'", tgt.protocol)
-      _ = record_door_audit(st.store, sub.subject, "app_proxy", tgt.name, "denied", denied_detail) catch {}
+      record_door_audit(st.store, sub.subject, "app_proxy", tgt.name, "denied", denied_detail) catch {}
       sq.checkin(&st.lock)
       try send_json(res, 400, json_err(strings.format("target '{}' uses protocol '{}', not http; browser app proxy only allows http targets", tgt.name, tgt.protocol)))
       return
@@ -1210,7 +1229,7 @@ fn d_app_proxy(res: *http.Response, req: *const http.Request, st: *DoorServerSta
 
     // Enforce RBAC and Dial-cert target scope.
     if !access_allowed(sub.roles, sub.via_cert, sub.cert_targets, &tgt) {
-      _ = record_door_audit(st.store, sub.subject, "app_proxy", tgt.name, "denied", "RBAC/cert target scope denied") catch {}
+      record_door_audit(st.store, sub.subject, "app_proxy", tgt.name, "denied", "RBAC/cert target scope denied") catch {}
       sq.checkin(&st.lock)
       try send_json(res, 403, json_err(strings.format("access denied to target '{}'", tgt.name)))
       return
@@ -1220,7 +1239,7 @@ fn d_app_proxy(res: *http.Response, req: *const http.Request, st: *DoorServerSta
     if tgt.require_approval && !subject_is_admin(&sub) {
       approved := has_active_jit_approval(st.store, sub.subject, tgt.name, sub.via_cert, sub.token_id, now_unix_secs()) catch false
       if !approved {
-        _ = record_door_audit(st.store, sub.subject, "app_proxy", tgt.name, "denied", "JIT approval required") catch {}
+        record_door_audit(st.store, sub.subject, "app_proxy", tgt.name, "denied", "JIT approval required") catch {}
         sq.checkin(&st.lock)
         try send_json(res, 403, json_err("JIT approval required; approve via door /ui or door connect"))
         return
@@ -1231,13 +1250,16 @@ fn d_app_proxy(res: *http.Response, req: *const http.Request, st: *DoorServerSta
     upstream_addr := normalize_http_upstream_addr(tgt.address)
     if upstream_addr.len == 0 {
       sq.checkout(&st.lock)
-      _ = record_door_audit(st.store, sub.subject, "app_proxy", tgt.name, "failed", "invalid http upstream address") catch {}
+      record_door_audit(st.store, sub.subject, "app_proxy", tgt.name, "failed", "invalid http upstream address") catch {}
       sq.checkin(&st.lock)
       try send_json(res, 502, json_err(strings.format("target '{}' has an invalid http address", tgt.name)))
       return
     }
 
-    upstream_target := if req.query.len > 0 { strings.format("{}?{}", parsed.upstream_path, req.query) } else { parsed.upstream_path }
+    upstream_target := parsed.upstream_path
+    if req.query.len > 0 {
+      upstream_target = strings.format("{}?{}", parsed.upstream_path, req.query)
+    }
 
     // Offload blocking upstream I/O onto the worker pool so slow upstreams never stall the
     // evented HTTP worker threads. Falls back to inline execution outside evented (unit tests).

@@ -4,7 +4,7 @@
 // and a connector linking to a TLS gateway.
 
 use "core/sync/atomic"
-use "heap/strings"
+use "core/strings"
 use "std/crypto/random"
 use "std/fs"
 use "std/net"
@@ -36,7 +36,7 @@ fn tls_echo_loop(e: *TlsEchoSrv) {
     for atomic.load_u32(&e.stop, atomic.SeqCst) == 0 {
       c := net.listener_accept(&e.listener) catch { continue }
       s: DoorStream
-      stream_init_plain(&s, c)
+      stream_init_plain(&s, #take(&c))
       if tls_stream_accept(&s, e.ctx, 5 * time.Second).len == 0 {
         _ = atomic.fetch_add_u32(&e.handshakes_ok, 1, atomic.SeqCst)
         buf: [256]u8
@@ -61,7 +61,7 @@ fn temp_pem_paths() [2]str in region {
 fn tls_dial(port: u16, opts: *const ClientTlsOpts, host: str, s: *DoorStream) str in region {
   addr := socket.ipv4(127, 0, 0, 1, port)
   c := net.connect_tcp_ipv4(&addr) catch { return "connect failed" }
-  stream_init_plain(s, c)
+  stream_init_plain(s, #take(&c))
   err := tls_stream_connect(s, opts, host, 5 * time.Second)
   if err.len > 0 { stream_close(s) }
   return err
@@ -86,8 +86,8 @@ fn test_tls_trust_ca_and_pins() {
     fs.write_text(paths[0], TestCertPem) catch { testing.expect(false, "write cert") }
     fs.write_text(paths[1], TestKeyPem) catch { testing.expect(false, "write key") }
     defer {
-      _ = fs.remove(paths[0]) catch {}
-      _ = fs.remove(paths[1]) catch {}
+      fs.remove(paths[0]) catch {}
+      fs.remove(paths[1]) catch {}
     }
     ctx := tls_server_ctx_load(paths[0], paths[1]) catch {
       testing.expect(false, "server context loads the cert and key")
@@ -106,7 +106,7 @@ fn test_tls_trust_ca_and_pins() {
     }
     port := listening_port(l.descriptor, 0)
     addr = socket.ipv4(127, 0, 0, 1, port)
-    srv := TlsEchoSrv{ lock: sync.mutex(), listener: l, ctx: ctx }
+    srv := TlsEchoSrv{ lock: sync.mutex(), listener: #take(&l), ctx: ctx }
     th := posix.spawn<TlsEchoSrv>(tls_echo_loop, &srv, .{ stack_size: 256 * 1024 }) catch nil
 
     ca := ClientTlsOpts{ ca_file: paths[0] }
@@ -140,7 +140,7 @@ fn test_tls_trust_ca_and_pins() {
     w := net.connect_tcp_ipv4(&addr) catch .{}
     if w.descriptor > 0 { net.connection_close(&w) }
     if th != nil {
-      _ = posix.join(th) catch {}
+      posix.join(th) catch {}
     }
     net.listener_close(&srv.listener)
   }
@@ -160,7 +160,7 @@ fn plain_gw_loop(g: *PlainGw) {
   sync.unlock(&g.lock)
   for atomic.load_u32(&g.stop, atomic.SeqCst) == 0 {
     c := net.listener_accept(&g.listener) catch { continue }
-    _ = net.connection_write(&c, "OK fake 10\n") catch {}
+    net.connection_write(&c, "OK fake 10\n") catch {}
     buf: [1024]u8
     n := net.connection_read(&c, buf[..]) catch 0
     sync.lock(&g.lock)
@@ -210,8 +210,8 @@ fn test_connector_tls_link_and_plain_gateway_refusal() {
     fs.write_text(paths[0], TestCertPem) catch {}
     fs.write_text(paths[1], TestKeyPem) catch {}
     defer {
-      _ = fs.remove(paths[0]) catch {}
-      _ = fs.remove(paths[1]) catch {}
+      fs.remove(paths[0]) catch {}
+      fs.remove(paths[1]) catch {}
     }
 
     // A connector expecting TLS never sends its token to a plain-TCP "gateway".
@@ -224,7 +224,7 @@ fn test_connector_tls_link_and_plain_gateway_refusal() {
     gaddr = socket.ipv4(127, 0, 0, 1, gport)
     gw := #alloc(PlainGw)
     gw.lock = sync.mutex()
-    gw.listener = gl
+    gw.listener = #take(&gl)
     gth := posix.spawn<PlainGw>(plain_gw_loop, gw, .{ stack_size: 256 * 1024 }) catch nil
     r0 := #alloc(TlsAgentRunner)
     ath := spawn_tls_agent(r0, gport, "dcn_secret_never_in_clear", .{ ca_file: paths[0] })
@@ -241,13 +241,13 @@ fn test_connector_tls_link_and_plain_gateway_refusal() {
     testing.expect(atomic.load_u32(&r0.agent.connected, atomic.SeqCst) == 0, "a TLS connector does not link to a plain-TCP gateway")
     connector_agent_stop(&r0.agent)
     if ath != nil {
-      _ = posix.join(ath) catch {}
+      posix.join(ath) catch {}
     }
     atomic.store_u32(&gw.stop, 1, atomic.SeqCst)
     wk := net.connect_tcp_ipv4(&gaddr) catch .{}
     if wk.descriptor > 0 { net.connection_close(&wk) }
     if gth != nil {
-      _ = posix.join(gth) catch {}
+      posix.join(gth) catch {}
     }
     net.listener_close(&gw.listener)
     testing.expect(gw.seen_len > 0, "the connector did try to talk to the plain gateway")
@@ -290,10 +290,10 @@ fn test_connector_tls_link_and_plain_gateway_refusal() {
     connector_agent_stop(&ra.agent)
     connector_agent_stop(&rb.agent)
     if tha != nil {
-      _ = posix.join(tha) catch {}
+      posix.join(tha) catch {}
     }
     if thb != nil {
-      _ = posix.join(thb) catch {}
+      posix.join(thb) catch {}
     }
     stop_connector_hub(hub)
   }

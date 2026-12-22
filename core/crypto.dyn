@@ -5,9 +5,9 @@ use "core/crypto/hmac"
 use "core/crypto/sha256"
 use "core/io"
 use "core/slice"
-use "heap/encoding/base64"
-use json "heap/encoding/json"
-use "heap/strings"
+use "core/encoding/base64"
+use json "core/encoding/json"
+use "core/strings"
 use "std/console"
 use "std/crypto/random"
 use "std/net/http"
@@ -277,7 +277,8 @@ client_tls_ca_buf: [4096]u8
 client_tls_opts: ClientTlsOpts = .{}
 
 pub fn set_client_tls_options(opts: ClientTlsOpts) {
-  n := if opts.ca_file.len < client_tls_ca_buf.len { opts.ca_file.len } else { client_tls_ca_buf.len }
+  n := opts.ca_file.len
+  if n > client_tls_ca_buf.len { n = client_tls_ca_buf.len }
   for i in 0..n { client_tls_ca_buf[i] = opts.ca_file[i] }
   client_tls_opts = .{
     ca_file: #cast(str, client_tls_ca_buf[..n]),
@@ -304,7 +305,8 @@ pub fn native_http_do_tls(
     return try native_http_do(method, url, headers, body, tls_verify, timeout_secs)
   }
   region req(label: "door.http.tls_pool", limit: 8 * 1024 * 1024) {
-    t_ns := if timeout_secs > 0 { timeout_secs * time.Second } else { 30 * time.Second }
+    t_ns := 30 * time.Second
+    if timeout_secs > 0 { t_ns = timeout_secs * time.Second }
     pool := http.ClientPool{ tls_insecure_skip_verify: !tls_verify, timeout_ns: t_ns }
     defer http.pool_close(&pool)
     terr := client_pool_apply_tls(&pool, tls_opts)
@@ -382,8 +384,10 @@ pub fn mint_dial_access_cert(
     return .{ ok: false, error: "DIAL_TOKEN (or --dial-token) is required for --via-dial" }
   }
   for base.len > 0 && base[base.len - 1] == '/' { base = base[..base.len - 1] }
-  ttl := if ttl_secs > 0 { ttl_secs } else { 300 }
-  subj := if subject.len > 0 { subject } else { "operator" }
+  ttl: i64 = 300
+  if ttl_secs > 0 { ttl = ttl_secs }
+  subj := "operator"
+  if subject.len > 0 { subj = subject }
   region scratch(label: "door.dial.mint_cert", limit: 256 * 1024, zero_on_exit: true) {
     body := strings.format(
       "{{\"subject\":{},\"principal\":{},\"targets\":[{}],\"ttl_secs\":{}}}",

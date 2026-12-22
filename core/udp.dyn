@@ -29,7 +29,7 @@ use "core/bytes"
 use "core/io"
 use "core/slice"
 use "core/sync/atomic"
-use "heap/strings"
+use "core/strings"
 use "std/console"
 use "std/net/dns"
 use "std/net/socket"
@@ -190,7 +190,8 @@ pub fn udp_connect_host_port(addr: str) isize!io.IoErr in region {
 pub fn udp_connect_v4(addr: str) isize!io.IoErr {
   hp := parse_host_port(addr)
   if hp.port == 0 { fail .InvalidInput }
-  host := if hp.host == "localhost" { "127.0.0.1" } else { hp.host }
+  host := hp.host
+  if host == "localhost" { host = "127.0.0.1" }
   ip: [4]u8
   if !ipv4_of_text(host, &ip) { fail .InvalidInput }
   sa := socket.ipv4(ip[0], ip[1], ip[2], ip[3], hp.port)
@@ -270,13 +271,8 @@ fn udp_pump_deliver(p: *UdpPump, data: []const u8, frame_buf: []u8) bool {
     return true
   }
   if p.dst_fd >= 0 {
-    sent := true
     _ = socket.send(p.dst_fd, data, 0) catch {
       // UDP is lossy: an ICMP error from an earlier datagram (or a full buffer) loses this one.
-      sent = false
-      break 0
-    }
-    if !sent {
       p.dropped += 1
       return true
     }
@@ -322,12 +318,7 @@ fn udp_pump_loop(p: *UdpPump) {
       ev: i16 = socket.wait(p.src_fd, socket.PollReadable, UdpPollSlice) catch -1
       if ev < 0 { break }
       if ev == 0 { continue }
-      got := true
       n := socket.receive(p.src_fd, rbuf[..], 0) catch {
-        got = false
-        break 0
-      }
-      if !got {
         // An ICMP "port unreachable" for an earlier datagram surfaces here once; keep going,
         // but never spin on a socket that only fails.
         errors += 1
@@ -397,10 +388,10 @@ pub fn udp_relay(client: *DoorStream, up: *DoorStream, up_fd: isize, record: boo
     stream_shutdown(client)
     return .{}
   }
-  _ = udp_pump_loop(&p_out)
+  udp_pump_loop(&p_out)
   stream_shutdown(client)
   if up != nil && up_fd < 0 { stream_shutdown(up) }
-  _ = posix.join(th) catch {}
+  posix.join(th) catch {}
   return .{
     bytes_in: p_in.bytes_moved,
     bytes_out: p_out.bytes_moved,
@@ -674,7 +665,8 @@ fn peer_offer_locked(t: *UdpPeerTable, idx: usize, data: []const u8, now: i64) u
     p.writing = false
     if p.state != UdpPeerReady { sync.condition_broadcast(&t.cond) }
     sync.unlock(&t.lock)
-    return if ok { UdpOfferSent } else { UdpOfferDropped }
+    if ok { return UdpOfferSent }
+    return UdpOfferDropped
   }
   return UdpOfferDropped
 }
@@ -784,17 +776,14 @@ fn udp_peer_serve(ctx: *UdpPeerSlot) in region {
       err_text = ""
     }
   } else {
-    conn_ok := true
-    gconn := dial_host_port(ctx.tunnel_addr) catch {
-      conn_ok = false
-      break .{}
-    }
-    if conn_ok {
-      stream_init_plain(&gw, gconn)
+    for _ in 0..1 {
+      gconn := dial_host_port(ctx.tunnel_addr) catch {
+        err_text = strings.format("cannot reach the tunnel port {}", ctx.tunnel_addr)
+        break
+      }
+      stream_init_plain(&gw, #take(&gconn))
       opened = true
       err_text = tunnel_client_handshake(&gw, ctx.tunnel_addr, ctx.session_id, ctx.grant, ctx.tls_opts, "udp")
-    } else {
-      err_text = strings.format("cannot reach the tunnel port {}", ctx.tunnel_addr)
     }
   }
   if err_text.len > 0 {
@@ -899,12 +888,9 @@ pub fn udp_local_recv(fd: isize, buf: []u8, from: *socket.Address, timeout_ns: i
   if ev < 0 { return .{} }
   if ev == 0 { return .{ timed_out: true } }
   alen: u32 = 0
-  ok := true
   n := socket.receive_from(fd, buf, 0, from.bytes[..], &alen) catch {
-    ok = false
-    break 0
+    return .{ timed_out: true }
   }
-  if !ok { return .{ timed_out: true } }
   from.length = alen
   if from.length > from.bytes.len { from.length = from.bytes.len }
   return .{ count: n, ok: true }

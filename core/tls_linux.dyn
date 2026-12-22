@@ -7,7 +7,7 @@
 use "core/io"
 use "core/slice"
 use "core/sync/atomic"
-use "heap/strings"
+use "core/strings"
 use "std/console"
 use "std/net"
 use "std/net/dns"
@@ -138,7 +138,8 @@ pub fn tls_stream_accept(s: *DoorStream, ctx: rawptr, timeout_ns: i64) str in re
       kittls.connection_release(&ssl)
       return "TLS handshake timed out"
     }
-    ev := if w == .Write { socket.PollWritable } else { socket.PollReadable }
+    ev := socket.PollReadable
+    if w == .Write { ev = socket.PollWritable }
     _ = socket.wait(fd, ev, left) catch 0
   }
   s.tls = ssl
@@ -226,10 +227,9 @@ fn client_ssl_new(opts: *const ClientTlsOpts, fd: isize, host: str) ClientSsl in
       client_ssl_release(&cs)
       return cs
     }
-    clean_host := if host.len >= 2 && host[0] == '[' && host[host.len - 1] == ']' {
-      host[1..host.len - 1]
-    } else {
-      host
+    clean_host := host
+    if host.len >= 2 && host[0] == '[' && host[host.len - 1] == ']' {
+      clean_host = host[1..host.len - 1]
     }
     hz := c_z(clean_host)
     ip_lit := is_ip_literal(clean_host)
@@ -309,7 +309,8 @@ pub fn tls_stream_connect(s: *DoorStream, opts: *const ClientTlsOpts, host: str,
       client_ssl_release(&cs)
       return "TLS handshake timed out (is the server speaking TLS?)"
     }
-    ev := if e == kittls.SslErrorWantWrite { socket.PollWritable } else { socket.PollReadable }
+    ev := socket.PollReadable
+    if e == kittls.SslErrorWantWrite { ev = socket.PollWritable }
     _ = socket.wait(fd, ev, left) catch 0
   }
   chk := client_ssl_check(&cs, opts)
@@ -327,24 +328,21 @@ pub fn tls_stream_connect(s: *DoorStream, opts: *const ClientTlsOpts, host: str,
 // --- Stream I/O (nonblocking socket, TLS calls serialized by io_lock) ---
 
 pub fn tls_stream_read(s: *DoorStream, dst: []u8, timeout_ns: i64) StreamRead!io.IoErr {
-  start: i64 = if timeout_ns >= 0 { time.monotonic_ns() } else { 0 }
+  start: i64 = 0
+  if timeout_ns >= 0 { start = time.monotonic_ns() }
   slice_ns := TlsWaitSlice
   last_w := atomic.load_u32(&s.tls_wrote, atomic.Relaxed)
   for {
-    failed := false
-    err_v: io.IoErr = .System(0)
     has_buffered := false
     sync.lock(&s.io_lock)
     att := kittls.read(s.tls, dst) catch err {
-      failed = true
-      err_v = err
-      break .{}
+      sync.unlock(&s.io_lock)
+      fail err
     }
-    if !failed && att.want == .Read {
+    if att.want == .Read {
       has_buffered = kittls.ssl_pending(s.tls) > 0 || kittls.ssl_has_pending(s.tls) > 0
     }
     sync.unlock(&s.io_lock)
-    if failed { fail err_v }
     if att.want == .Nothing { return .{ count: att.count } }
     if has_buffered { continue }
     cur_w := atomic.load_u32(&s.tls_wrote, atomic.Relaxed)
@@ -352,7 +350,8 @@ pub fn tls_stream_read(s: *DoorStream, dst: []u8, timeout_ns: i64) StreamRead!io
       last_w = cur_w
       slice_ns = TlsWaitSlice
     }
-    ev := if att.want == .Write { socket.PollWritable } else { socket.PollReadable }
+    ev := socket.PollReadable
+    if att.want == .Write { ev = socket.PollWritable }
     wait_ns := slice_ns
     if timeout_ns >= 0 {
       left := timeout_ns - (time.monotonic_ns() - start)
@@ -371,20 +370,17 @@ pub fn tls_stream_read(s: *DoorStream, dst: []u8, timeout_ns: i64) StreamRead!io
 }
 
 pub fn tls_stream_write_all_timeout(s: *DoorStream, data: []const u8, timeout_ns: i64) !io.IoErr {
-  limit := if timeout_ns > 0 { timeout_ns } else { TlsWriteTimeout }
+  limit := TlsWriteTimeout
+  if timeout_ns > 0 { limit = timeout_ns }
   start := time.monotonic_ns()
   sent: usize = 0
   for sent < data.len {
-    failed := false
-    err_v: io.IoErr = .System(0)
     sync.lock(&s.io_lock)
     att := kittls.write(s.tls, data[sent..]) catch err {
-      failed = true
-      err_v = err
-      break .{}
+      sync.unlock(&s.io_lock)
+      fail err
     }
     sync.unlock(&s.io_lock)
-    if failed { fail err_v }
     if att.want == .Nothing {
       if att.count == 0 { fail .System(0) }
       _ = atomic.fetch_add_u32(&s.tls_wrote, 1, atomic.Relaxed)
@@ -393,8 +389,10 @@ pub fn tls_stream_write_all_timeout(s: *DoorStream, data: []const u8, timeout_ns
     }
     left := limit - (time.monotonic_ns() - start)
     if left <= 0 { fail .WouldBlock }
-    wait_ns := if left < TlsWaitSlice { left } else { TlsWaitSlice }
-    ev := if att.want == .Read { socket.PollReadable } else { socket.PollWritable }
+    wait_ns := TlsWaitSlice
+    if left < TlsWaitSlice { wait_ns = left }
+    ev := socket.PollWritable
+    if att.want == .Read { ev = socket.PollReadable }
     _ = try socket.wait(s.conn.descriptor, ev, wait_ns)
   }
 }
@@ -448,8 +446,8 @@ fn api_tls_close(handle: rawptr) {
 
 fn api_tls_dial(user: rawptr, conn: *net.Connection, host: str) http.TlsTransport!io.IoErr in region {
   opts := #cast(*const ClientTlsOpts, user)
-  _ = socket.receive_timeout(conn.descriptor, 15 * time.Second) catch {}
-  _ = socket.send_timeout(conn.descriptor, 15 * time.Second) catch {}
+  socket.receive_timeout(conn.descriptor, 15 * time.Second) catch {}
+  socket.send_timeout(conn.descriptor, 15 * time.Second) catch {}
   cs := client_ssl_new(opts, conn.descriptor, host)
   if cs.error.len > 0 {
     console.eprintln("door: {}", cs.error)
@@ -462,8 +460,8 @@ fn api_tls_dial(user: rawptr, conn: *net.Connection, host: str) http.TlsTranspor
     client_ssl_release(&cs)
     fail .PermissionDenied
   }
-  _ = socket.receive_timeout(conn.descriptor, 30 * time.Second) catch {}
-  _ = socket.send_timeout(conn.descriptor, 30 * time.Second) catch {}
+  socket.receive_timeout(conn.descriptor, 30 * time.Second) catch {}
+  socket.send_timeout(conn.descriptor, 30 * time.Second) catch {}
   chk := client_ssl_check(&cs, opts)
   if chk.len > 0 {
     console.eprintln("door: {}", chk)

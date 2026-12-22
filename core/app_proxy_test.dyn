@@ -1,7 +1,7 @@
 // Unit tests for the Browser Web App Launcher & HTTP Reverse Proxy (`/app/:target[/*]`).
 
 use "core/sync/atomic"
-use "heap/strings"
+use "core/strings"
 use "std/net"
 use "std/net/http"
 use "std/net/socket"
@@ -219,14 +219,14 @@ fn keep_alive_http_srv_loop(srv: *KeepAliveHttpSrv) {
       _ = atomic.fetch_add_u32(&srv.requests, 1, atomic.SeqCst)
       req_s := #cast(str, buf[..n])
       if strings.starts_with(req_s, "GET /close ") {
-        _ = net.connection_write(&c, "HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: 6\r\n\r\nclosed") catch {}
+        net.connection_write(&c, "HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: 6\r\n\r\nclosed") catch {}
         break
       } else if strings.starts_with(req_s, "GET /chunked ") {
-        _ = net.connection_write(&c, "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhello\r\n6\r\n-chunk\r\n0\r\n\r\n") catch { break }
+        net.connection_write(&c, "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhello\r\n6\r\n-chunk\r\n0\r\n\r\n") catch { break }
       } else if strings.starts_with(req_s, "HEAD /head ") {
-        _ = net.connection_write(&c, "HTTP/1.1 200 OK\r\nContent-Length: 99\r\n\r\n") catch { break }
+        net.connection_write(&c, "HTTP/1.1 200 OK\r\nContent-Length: 99\r\n\r\n") catch { break }
       } else {
-        _ = net.connection_write(&c, "HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok") catch { break }
+        net.connection_write(&c, "HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok") catch { break }
       }
     }
     net.connection_close(&c)
@@ -245,12 +245,12 @@ fn test_app_proxy_upstream_keep_alive_and_connector_reuse() {
       testing.expect(false, "listen failed")
       return
     }
-    defer net.listener_close(&listener)
     uport := listening_port(listener.descriptor, 0)
     laddr = socket.ipv4(127, 0, 0, 1, uport)
     up_addr := loopback_addr(uport)
 
-    srv := KeepAliveHttpSrv{ listener: listener }
+    srv := KeepAliveHttpSrv{ listener: #take(&listener) }
+    defer net.listener_close(&srv.listener)
     sth := posix.spawn<KeepAliveHttpSrv>(keep_alive_http_srv_loop, &srv, .{ stack_size: 256 * 1024 }) catch nil
     testing.expect(sth != nil, "upstream HTTP server thread spawned")
 
@@ -262,8 +262,14 @@ fn test_app_proxy_upstream_keep_alive_and_connector_reuse() {
     // 1. Direct TCP keep-alive pooling: 8 mixed requests (CL, chunked, HEAD) reuse 1 TCP connection.
     for i in 0..8 {
       region scratch {
-        method := if i == 5 { "HEAD" } else { "GET" }
-        path := if i == 2 { "/chunked" } else if i == 5 { "/head" } else { "/ok" }
+        method := "GET"
+        if i == 5 { method = "HEAD" }
+        path := "/ok"
+        if i == 2 {
+          path = "/chunked"
+        } else if i == 5 {
+          path = "/head"
+        }
         req := make_proxy_req(method, path)
         up := http.ClientResponse{}
         dial_failed := false
@@ -320,7 +326,8 @@ fn test_app_proxy_upstream_keep_alive_and_connector_reuse() {
     before_accepts := atomic.load_u32(&srv.accepts, atomic.SeqCst)
     for i in 0..5 {
       region scratch {
-        path := if i == 3 { "/chunked" } else { "/via-ok" }
+        path := "/via-ok"
+        if i == 3 { path = "/chunked" }
         req := make_proxy_req("GET", path)
         up := http.ClientResponse{}
         dial_failed := false
@@ -339,7 +346,7 @@ fn test_app_proxy_upstream_keep_alive_and_connector_reuse() {
 
     connector_agent_stop(&runner.agent)
     if ath != nil {
-      _ = posix.join(ath) catch {}
+      posix.join(ath) catch {}
     }
     app_proxy_pool_close(&st.proxy_pool, hub)
     stop_connector_hub(hub)
@@ -349,7 +356,7 @@ fn test_app_proxy_upstream_keep_alive_and_connector_reuse() {
     wake := net.connect_tcp_ipv4(&laddr) catch .{}
     if wake.descriptor > 0 { net.connection_close(&wake) }
     if sth != nil {
-      _ = posix.join(sth) catch {}
+      posix.join(sth) catch {}
     }
   }
 }
