@@ -1,4 +1,5 @@
-// `door connect`: local TCP and UDP tunnel listeners, session authorization,
+// `door connect`, `door ssh`, and `door proxy`: local TCP and UDP tunnel listeners,
+// ephemeral SSH tunnels, OpenSSH ProxyCommand stdio relay, session authorization,
 // Dial Ed25519 access-certificate minting, and JIT break-glass approval polling.
 
 use cryptocore "core/crypto/core"
@@ -9,6 +10,7 @@ use "core/strings"
 use "std/console"
 use "std/net"
 use "std/net/socket"
+use "std/process"
 use "std/process/signal"
 use "std/time"
 use core "../core"
@@ -40,27 +42,57 @@ struct DialMintOpts {
   ttl: i64,
 }
 
-fn cmd_connect(args: []const str) i32 in region {
-  if args.len < 1 {
-    console.eprintln("usage: door connect <target> [--once] [--via-dial] [--dial-addr URL] [--cert-ttl 300] [--listen-port 19222] [--reason TEXT] [--cert FILE] [--wait 300|--no-wait] [--request ID]")
-    return 2
+pub struct SshDest {
+  user: str,
+  target: str,
+}
+
+pub fn parse_ssh_dest(spec: str) SshDest {
+  at := core.find_byte(spec, '@')
+  if at > 0 && at + 1 < spec.len {
+    return .{ user: spec[..at], target: spec[at + 1..] }
   }
-  target := args[0]
+  return .{ user: "", target: spec }
+}
+
+struct PreparedConnectAuth {
+  ok: bool,
+  pending_no_wait: bool,
+  exit_code: i32,
+  srv: str,
+  tok: str,
+  cert: str,
+  reason: str,
+  dial_opts: DialMintOpts,
+  host: str,
+  taddr: str,
+  session_id: str,
+  grant_token: str,
+  tunnel_port: i64,
+  protocol: str,
+  jit_used: bool,
+  use_tls: bool,
+}
+
+fn connect_log(quiet_stdout: bool, msg: str) {
+  if quiet_stdout {
+    console.eprintln("{}", msg)
+  } else {
+    console.println("{}", msg)
+  }
+}
+
+fn prepare_connect_auth(
+  args: []const str,
+  target: str,
+  default_reason: str,
+  cmd_name: str,
+  quiet_stdout: bool,
+) PreparedConnectAuth in region {
   srv := resolve_server(args)
   tok := resolve_token(args)
   cert := resolve_cert_b64(args)
-  reason := find_flag(args, "--reason", "cli connect")
-  lport := port_flag(args, "--listen-port", "19222")
-  if lport == 0 {
-    console.eprintln("error: --listen-port must be a port number (1-65535)")
-    return 2
-  }
-  want_udp := has_flag(args, "--udp")
-  udp_idle := parse.value<i64>(find_flag(args, "--udp-idle", "60")) catch -1
-  if udp_idle < 1 || udp_idle > core.MaxUdpIdleSecs {
-    console.eprintln("error: --udp-idle must be 1-{} seconds", core.MaxUdpIdleSecs)
-    return 2
-  }
+  reason := find_flag(args, "--reason", default_reason)
 
   explicit_dial := find_flag(args, "--dial-addr", "")
   via_dial := has_flag(args, "--via-dial") || explicit_dial.len > 0 || env_or("DOOR_VIA_DIAL", "") == "1"
@@ -82,43 +114,43 @@ fn cmd_connect(args: []const str) i32 in region {
     minted := core.mint_dial_access_cert(dial_addr, dial_tok, subj, target, ttl)
     if !minted.ok {
       console.eprintln("error: {}", minted.error)
-      return 1
+      return .{ exit_code: 1 }
     }
     cert = minted.cert_b64
     tok = ""
-    console.println("door: minted {}s Ed25519 access cert from dial ({}) for '{}' -> '{}'", ttl, dial_addr, subj, target)
+    connect_log(quiet_stdout, strings.format("door: minted {}s Ed25519 access cert from dial ({}) for '{}' -> '{}'", ttl, dial_addr, subj, target))
   }
 
   wait_secs := parse.value<i64>(find_flag(args, "--wait", "300")) catch -1
   if wait_secs < 0 {
     console.eprintln("error: --wait must be a non-negative number of seconds")
-    return 2
+    return .{ exit_code: 2 }
   }
   if has_flag(args, "--no-wait") { wait_secs = 0 }
 
-  once := has_flag(args, "--once")
   sid: str = ""
   grant: str = ""
   tport: i64 = 9202
   protocol: str = "tcp"
+  jit_used := false
   rid := find_flag(args, "--request", "")
   if rid.len == 0 {
     a := authorize_session(srv, tok, cert, target, reason)
     if a.kind == AuthUnreachable {
       console.eprintln("error: cannot reach door gateway at {}", srv)
-      return 1
+      return .{ exit_code: 1 }
     }
     if a.kind == AuthPending {
-      console.println("JIT approval required: {}", a.body)
+      connect_log(quiet_stdout, strings.format("JIT approval required: {}", a.body))
       rid = a.request_id
-      if rid.len == 0 { return 1 }
+      if rid.len == 0 { return .{ exit_code: 1 } }
       if wait_secs == 0 {
-        console.println("door: once approved, run: door connect {} --request {}", target, rid)
-        return 0
+        connect_log(quiet_stdout, strings.format("door: once approved, run: door {} {} --request {}", cmd_name, target, rid))
+        return .{ ok: true, pending_no_wait: true }
       }
     } else if a.kind != AuthOk {
       console.eprintln("authorization failed (HTTP {}): {}", a.status, a.body)
-      return 1
+      return .{ exit_code: 1 }
     } else {
       sid = a.session_id
       grant = a.grant_token
@@ -127,48 +159,201 @@ fn cmd_connect(args: []const str) i32 in region {
     }
   }
   if rid.len > 0 {
-    g := await_jit_grant(srv, tok, cert, rid, wait_secs)
+    g := await_jit_grant(srv, tok, cert, rid, wait_secs, quiet_stdout)
     if !g.ok {
       console.eprintln("error: {}", g.error)
-      return 1
+      return .{ exit_code: 1 }
     }
     sid = g.session_id
     grant = g.grant_token
     tport = g.tunnel_port
     protocol = g.protocol
-    if !once {
-      // An approval covers one session, and a session carries one connection.
-      console.println("door: approval-gated sessions carry one connection; run door connect again for another")
-      once = true
-    }
+    jit_used = true
   }
   host := extract_host_from_url(srv)
   if host.len == 0 { host = "127.0.0.1" }
   taddr := strings.format("{}:{}", host, tport)
+  return .{
+    ok: true,
+    srv: srv,
+    tok: tok,
+    cert: cert,
+    reason: reason,
+    dial_opts: dial_opts,
+    host: host,
+    taddr: taddr,
+    session_id: sid,
+    grant_token: grant,
+    tunnel_port: tport,
+    protocol: protocol,
+    jit_used: jit_used,
+    use_tls: strings.starts_with(strings.trim(srv), "https://"),
+  }
+}
+
+fn cmd_connect(args: []const str) i32 in region {
+  pos := extract_positionals(args, ClientValueFlags)
+  if pos.len < 1 {
+    console.eprintln("usage: door connect <target> [--once] [--via-dial] [--dial-addr URL] [--cert-ttl 300] [--listen-port 19222] [--reason TEXT] [--cert FILE] [--wait 300|--no-wait] [--request ID]")
+    return 2
+  }
+  target := pos[0]
+  lport := port_flag(args, "--listen-port", "19222")
+  if lport == 0 {
+    console.eprintln("error: --listen-port must be a port number (1-65535)")
+    return 2
+  }
+  want_udp := has_flag(args, "--udp")
+  udp_idle := parse.value<i64>(find_flag(args, "--udp-idle", "60")) catch -1
+  if udp_idle < 1 || udp_idle > core.MaxUdpIdleSecs {
+    console.eprintln("error: --udp-idle must be 1-{} seconds", core.MaxUdpIdleSecs)
+    return 2
+  }
+
+  auth := prepare_connect_auth(args, target, "cli connect", "connect", false)
+  if auth.pending_no_wait { return 0 }
+  if !auth.ok { return auth.exit_code }
+
+  once := has_flag(args, "--once")
+  if auth.jit_used && !once {
+    // An approval covers one session, and a session carries one connection.
+    console.println("door: approval-gated sessions carry one connection; run door connect again for another")
+    once = true
+  }
+
   // The tunnel port speaks TLS exactly when the API does (one --tls-cert covers both).
   tunnel_tls_val := core.get_client_tls_options()
   tunnel_tls: *const core.ClientTlsOpts = nil
-  if strings.starts_with(strings.trim(srv), "https://") {
+  if auth.use_tls {
     tunnel_tls = &tunnel_tls_val
   }
 
   // UDP: always for a udp-only target; for tcp+udp only when asked with --udp.
-  if want_udp && !core.protocol_allows_udp(protocol) {
-    console.eprintln("error: target '{}' does not carry UDP (protocol {})", target, protocol)
+  if want_udp && !core.protocol_allows_udp(auth.protocol) {
+    console.eprintln("error: target '{}' does not carry UDP (protocol {})", target, auth.protocol)
     return 2
   }
-  if want_udp || !core.protocol_allows_tcp(protocol) {
-    return serve_connect_udp(srv, tok, cert, &dial_opts, target, reason, lport, host, sid, grant, tport, tunnel_tls, once, udp_idle)
+  if want_udp || !core.protocol_allows_tcp(auth.protocol) {
+    return serve_connect_udp(auth.srv, auth.tok, auth.cert, &auth.dial_opts, target, auth.reason, lport, auth.host, auth.session_id, auth.grant_token, auth.tunnel_port, tunnel_tls, once, udp_idle)
   }
 
   if once {
-    core.run_local_tunnel_once(lport, taddr, sid, grant, tunnel_tls) catch {
+    core.run_local_tunnel_once(lport, auth.taddr, auth.session_id, auth.grant_token, tunnel_tls) catch {
       console.eprintln("door tunnel ended with error")
       return 1
     }
     return 0
   }
-  return serve_connect(srv, tok, cert, &dial_opts, target, reason, lport, host, sid, grant, tport, tunnel_tls)
+  return serve_connect(auth.srv, auth.tok, auth.cert, &auth.dial_opts, target, auth.reason, lport, auth.host, auth.session_id, auth.grant_token, auth.tunnel_port, tunnel_tls)
+}
+
+fn cmd_ssh(args: []const str) i32 in region {
+  split := split_double_dash(args)
+  pos := extract_positionals(split.before, ClientValueFlags)
+  if pos.len < 1 {
+    console.eprintln("usage: door ssh [user@]<target> [--reason TEXT] [--wait 300|--no-wait] [--request ID] [-- <ssh-args...>]")
+    return 2
+  }
+  dest := parse_ssh_dest(pos[0])
+  if dest.target.len == 0 {
+    console.eprintln("error: missing target name")
+    return 2
+  }
+  user := dest.user
+  uflag := find_flag(split.before, "--user", find_flag(split.before, "-l", ""))
+  if uflag.len > 0 { user = uflag }
+
+  ssh_bin := find_flag(split.before, "--ssh-bin", "ssh")
+  ssh_path := process.find_executable(ssh_bin) catch {
+    console.eprintln("error: '{}' not found in PATH", ssh_bin)
+    return 127
+  }
+
+  auth := prepare_connect_auth(split.before, dest.target, "cli ssh", "ssh", true)
+  if auth.pending_no_wait { return 0 }
+  if !auth.ok { return auth.exit_code }
+
+  if !core.protocol_allows_tcp(auth.protocol) {
+    console.eprintln("error: target '{}' is UDP-only (protocol {}) and cannot be used with door ssh", dest.target, auth.protocol)
+    return 2
+  }
+
+  tunnel_tls_val := core.get_client_tls_options()
+  tunnel_tls: *const core.ClientTlsOpts = nil
+  if auth.use_tls {
+    tunnel_tls = &tunnel_tls_val
+  }
+
+  eph := core.ephemeral_tunnel_start(auth.taddr, auth.session_id, auth.grant_token, tunnel_tls) catch {
+    console.eprintln("error: failed to bind local ephemeral tunnel for '{}'", dest.target)
+    return 1
+  }
+  defer core.ephemeral_tunnel_stop(eph)
+
+  port_str := strings.format("{}", eph.port)
+  host_arg := "127.0.0.1"
+  if user.len > 0 {
+    host_arg = strings.format("{}@127.0.0.1", user)
+  }
+  extra_pos := pos[1..]
+  argv_len := 4 + extra_pos.len + split.after.len
+  ssh_argv := #alloc([]str, argv_len)
+  ssh_argv[0] = ssh_bin
+  ssh_argv[1] = "-p"
+  ssh_argv[2] = port_str
+  ssh_argv[3] = host_arg
+  idx: usize = 4
+  for a in extra_pos {
+    ssh_argv[idx] = a
+    idx += 1
+  }
+  for a in split.after {
+    ssh_argv[idx] = a
+    idx += 1
+  }
+
+  console.eprintln("door ssh: {} -> 127.0.0.1:{} (session={})", dest.target, eph.port, auth.session_id)
+  child := process.spawn(ssh_path, ssh_argv, process.Options{}) catch {
+    console.eprintln("error: failed to launch '{}'", ssh_path)
+    return 1
+  }
+  defer process.close(child)
+  exited := process.wait(child, false) catch {
+    console.eprintln("error: waiting for ssh failed")
+    return 1
+  }
+  if exited.signal != 0 {
+    return 128 + #cast(i32, exited.signal)
+  }
+  return #cast(i32, exited.code)
+}
+
+fn cmd_proxy(args: []const str) i32 in region {
+  pos := extract_positionals(args, ClientValueFlags)
+  if pos.len < 1 {
+    console.eprintln("usage: door proxy <target> [--reason TEXT] [--wait 300|--no-wait] [--request ID]")
+    return 2
+  }
+  target := pos[0]
+  auth := prepare_connect_auth(args, target, "cli proxy", "proxy", true)
+  if auth.pending_no_wait { return 0 }
+  if !auth.ok { return auth.exit_code }
+
+  if !core.protocol_allows_tcp(auth.protocol) {
+    console.eprintln("error: target '{}' is UDP-only (protocol {}) and cannot be used with door proxy", target, auth.protocol)
+    return 2
+  }
+
+  tunnel_tls_val := core.get_client_tls_options()
+  tunnel_tls: *const core.ClientTlsOpts = nil
+  if auth.use_tls {
+    tunnel_tls = &tunnel_tls_val
+  }
+
+  core.run_stdio_tunnel(auth.taddr, auth.session_id, auth.grant_token, tunnel_tls) catch {
+    return 1
+  }
+  return 0
 }
 
 // A grant authorized up front is used for the first connection only while it is this fresh;
@@ -482,7 +667,7 @@ struct JitGrant {
 
 // Polls GET /v1/requests/<id> until the request is approved (and picks up the single-use
 // grant, which the gateway hands out exactly once to the requester), denied, or `wait_secs` pass.
-fn await_jit_grant(srv: str, tok: str, cert: str, rid: str, wait_secs: i64) JitGrant in region out {
+fn await_jit_grant(srv: str, tok: str, cert: str, rid: str, wait_secs: i64, quiet_stdout: bool) JitGrant in region out {
   path := strings.format("/v1/requests/{}", url_encode_segment(rid))
   waited: i64 = 0
   announced := false
@@ -503,7 +688,7 @@ fn await_jit_grant(srv: str, tok: str, cert: str, rid: str, wait_secs: i64) JitG
         if grant.len == 0 {
           in out { return .{ error: strings.format("request {} was approved but its grant was already picked up or has expired", rid) } }
         }
-        console.println("door: request {} approved", rid)
+        connect_log(quiet_stdout, strings.format("door: request {} approved", rid))
         sid := json.get<str>(p, "session_id") catch ""
         tport := json.get<i64>(p, "tunnel_port") catch 9202
         proto := json.get<str>(p, "protocol") catch "tcp"
@@ -525,7 +710,9 @@ fn await_jit_grant(srv: str, tok: str, cert: str, rid: str, wait_secs: i64) JitG
       return .{ error: strings.format("request {} is still pending; re-run with --request {} once approved", rid, rid) }
     }
     if !announced {
-      console.println("door: waiting up to {}s for approval of {} ...", wait_secs, rid)
+      region announce_mem(label: "door.connect.jit_wait", limit: 16 * 1024) {
+        connect_log(quiet_stdout, strings.format("door: waiting up to {}s for approval of {} ...", wait_secs, rid))
+      }
       announced = true
     }
     time.sleep(2 * time.Second)

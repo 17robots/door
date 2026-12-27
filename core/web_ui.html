@@ -33,6 +33,96 @@
   .target-desc { max-width: 190px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 11.5px; color: var(--k-fg-faint); }
   .addr-cell, .cmd-cell { white-space: nowrap; }
   .policy-cell { display: inline-flex; align-items: center; gap: 4px; white-space: nowrap; }
+
+  /* Session Recording Viewer */
+  .rec-toolbar {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    flex-wrap: wrap;
+    margin-bottom: 10px;
+  }
+  .rec-search-group { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; flex: 1; min-width: 220px; }
+  .rec-search-group input[type="text"] { flex: 1; min-width: 160px; max-width: 320px; padding: 5px 9px; font-size: 12.5px; }
+  .rec-viewer {
+    margin: 0;
+    padding: 0;
+    background: var(--k-code);
+    border: 1px solid var(--k-line);
+    border-radius: var(--k-radius-sm);
+    font-family: var(--k-mono);
+    font-size: 12px;
+    line-height: 1.55;
+    max-height: 460px;
+    overflow: auto;
+  }
+  .rec-line { display: flex; align-items: stretch; padding: 0 10px 0 0; }
+  .rec-line:hover { background: var(--k-soft); }
+  .rec-line.rec-line-hit { background: var(--k-accent-soft); }
+  .rec-line.rec-sep { background: var(--k-side); color: var(--k-accent); font-weight: 700; border-top: 1px solid var(--k-line); border-bottom: 1px solid var(--k-line); }
+  .rec-ln {
+    flex: 0 0 46px;
+    width: 46px;
+    padding: 0 8px 0 6px;
+    text-align: right;
+    color: var(--k-fg-faint);
+    border-right: 1px solid var(--k-line);
+    user-select: none;
+    background: var(--k-side);
+  }
+  .rec-txt {
+    flex: 1;
+    min-width: 0;
+    padding-left: 10px;
+    white-space: pre-wrap;
+    word-break: break-word;
+  }
+  .rec-viewer.no-wrap .rec-txt { white-space: pre; word-break: normal; }
+  .rec-viewer.no-ln .rec-ln { display: none; }
+  .rec-viewer.no-ln .rec-txt { padding-left: 12px; }
+  .rec-empty { padding: 14px; color: var(--k-fg-faint); font-style: italic; }
+  mark.rec-hl {
+    background: var(--k-warn-soft);
+    color: var(--k-warn);
+    border: 1px solid var(--k-warn-line);
+    border-radius: 3px;
+    padding: 0 1px;
+  }
+  .btn.sm.active { border-color: var(--k-accent-line); background: var(--k-accent-soft); color: var(--k-fg); }
+
+  /* Mobile-responsive collapsible sidebar drawer (<= 840px) */
+  .nav-toggle, .sb-close { display: none; }
+  .sb-backdrop {
+    position: fixed;
+    inset: 0;
+    background: rgba(0, 0, 0, 0.45);
+    z-index: 35;
+  }
+  @media (max-width: 840px) {
+    .nav-toggle { display: inline-flex; }
+    .sb-close { display: inline-flex; }
+    .sidebar-menu-btn { display: none; }
+    .shell { grid-template-columns: 1fr; }
+    .sidebar {
+      position: fixed;
+      inset: 0 auto 0 0;
+      width: min(272px, 84vw);
+      height: 100vh;
+      z-index: 40;
+      border-right: 1px solid var(--k-line);
+      border-bottom: none;
+      box-shadow: var(--k-shadow);
+      transform: translateX(-100%);
+      transition: transform 0.18s ease;
+    }
+    .shell.nav-open .sidebar { transform: translateX(0); }
+    .nav-group { flex-direction: column; flex-wrap: nowrap; }
+    .nav-item { width: 100%; }
+    .topbar { padding: 10px 14px; }
+    .topbar-sub { display: none; }
+    main.body, .body { padding: 14px 12px 44px; }
+  }
 </style>
 <script>
 (function () {
@@ -78,14 +168,18 @@
 
 <!-- Main App Shell -->
 <div id="view-app" class="shell hidden">
-  <aside class="sidebar">
+  <div id="sb-backdrop" class="sb-backdrop hidden" data-act="nav-close"></div>
+  <aside id="app-sidebar" class="sidebar mobile-open" data-mobile-nav="ready">
     <div>
       <div class="brand-row">
         <div class="brand-left">
           <span class="brand-mark">do</span>
           <span>door</span>
         </div>
-        <span id="sb-ver" class="ver">…</span>
+        <div class="row" style="gap:6px;">
+          <span id="sb-ver" class="ver">…</span>
+          <button type="button" class="btn xs ghost sb-close" data-act="nav-close" aria-label="Close navigation">✕</button>
+        </div>
       </div>
       <div class="sb-status">
         <span id="sb-status" class="badge ok">online</span>
@@ -141,6 +235,7 @@
   <div class="content">
     <header class="topbar">
       <div class="topbar-title">
+        <button type="button" id="btn-nav-toggle" class="btn sm nav-toggle" data-act="nav-toggle" aria-label="Toggle navigation" aria-expanded="false" aria-controls="app-sidebar">&#9776; Menu</button>
         <h1 id="page-title">Targets</h1>
         <span id="page-sub" class="topbar-sub">Private servers, databases, and web apps</span>
       </div>
@@ -434,12 +529,24 @@
             <h3 id="rec-title">Session Recording</h3>
             <div class="row">
               <span id="rec-meta" class="badge"></span>
-              <button type="button" class="btn sm" data-act="copy-el" data-el="rec-body">Copy</button>
+              <button type="button" class="btn sm" data-act="rec-download">Download .txt</button>
+              <button type="button" class="btn sm" data-act="rec-copy">Copy</button>
               <button type="button" class="btn sm" data-act="rec-close">Close</button>
             </div>
           </div>
           <div class="card-bd">
-            <pre id="rec-body"></pre>
+            <div class="rec-toolbar">
+              <div class="rec-search-group">
+                <input id="rec-search" type="text" placeholder="Search transcript…" autocomplete="off" />
+                <label class="check-lbl"><input id="rec-filter-only" type="checkbox" /> Matches only</label>
+                <span id="rec-match-count" class="badge">0 lines</span>
+              </div>
+              <div class="row">
+                <button type="button" id="rec-ln-btn" class="btn sm active" data-act="rec-toggle-ln" title="Toggle line numbers">Lines</button>
+                <button type="button" id="rec-wrap-btn" class="btn sm active" data-act="rec-toggle-wrap" title="Toggle line wrapping">Wrap</button>
+              </div>
+            </div>
+            <pre id="rec-body" class="rec-viewer"></pre>
           </div>
         </div>
 
@@ -617,6 +724,7 @@
 
 <div id="toast" class="toast hidden"></div>
 
+<script>document.querySelectorAll(".sidebar").forEach(function (sb) { sb._kitMobileNavBound = true; });</script>
 <script src="/ui/console.js"></script>
 <script>
 (function () {
@@ -672,6 +780,13 @@ const state = {
   sessSearch: "",
   audOutcome: "all",
   audSearch: "",
+  recId: "",
+  recTarget: "",
+  recRaw: "",
+  recQuery: "",
+  recFilterOnly: false,
+  recWrap: true,
+  recLineNumbers: true,
 };
 
 const esc = KitUI.esc;
@@ -751,10 +866,21 @@ function isAdmin() {
   return !!(state.whoami && state.whoami.admin);
 }
 
+function setMobileNav(open) {
+  const shell = document.getElementById("view-app");
+  const backdrop = document.getElementById("sb-backdrop");
+  const btn = document.getElementById("btn-nav-toggle");
+  if (!shell) return;
+  shell.classList.toggle("nav-open", !!open);
+  if (backdrop) backdrop.classList.toggle("hidden", !open);
+  if (btn) btn.setAttribute("aria-expanded", open ? "true" : "false");
+}
+
 function switchTab(name) {
   if (!TAB_TITLES[name]) return;
   if (!isTabVisible(name)) name = "targets";
   state.tab = name;
+  setMobileNav(false);
   document.getElementById("page-title").textContent = TAB_TITLES[name];
   const subEl = document.getElementById("page-sub");
   if (subEl) subEl.textContent = TAB_SUBTITLES[name] || "";
@@ -1624,12 +1750,131 @@ async function killSession(id) {
   }
 }
 
+function highlightText(line, qLower) {
+  if (!qLower) return esc(line);
+  const lower = line.toLowerCase();
+  let out = "";
+  let pos = 0;
+  let idx = lower.indexOf(qLower, pos);
+  while (idx !== -1) {
+    if (idx > pos) out += esc(line.slice(pos, idx));
+    out += '<mark class="rec-hl">' + esc(line.slice(idx, idx + qLower.length)) + "</mark>";
+    pos = idx + qLower.length;
+    idx = lower.indexOf(qLower, pos);
+  }
+  if (pos < line.length) out += esc(line.slice(pos));
+  return out;
+}
+
+function renderRecording() {
+  const bodyEl = document.getElementById("rec-body");
+  const countEl = document.getElementById("rec-match-count");
+  const lnBtn = document.getElementById("rec-ln-btn");
+  const wrapBtn = document.getElementById("rec-wrap-btn");
+  if (!bodyEl) return;
+
+  bodyEl.classList.toggle("no-ln", !state.recLineNumbers);
+  bodyEl.classList.toggle("no-wrap", !state.recWrap);
+  if (lnBtn) lnBtn.classList.toggle("active", state.recLineNumbers);
+  if (wrapBtn) wrapBtn.classList.toggle("active", state.recWrap);
+
+  const raw = state.recRaw || "";
+  if (!raw) {
+    bodyEl.innerHTML = '<div class="rec-empty">(empty recording)</div>';
+    if (countEl) {
+      countEl.textContent = "0 lines";
+      countEl.className = "badge";
+    }
+    return;
+  }
+
+  const lines = raw.split(/\r?\n/);
+  const q = (state.recQuery || "").trim();
+  const qLower = q.toLowerCase();
+  let matchCount = 0;
+  let matchedLines = 0;
+  const html = [];
+
+  for (let i = 0; i < lines.length; i++) {
+    const line = lines[i];
+    const lower = line.toLowerCase();
+    let lineHits = 0;
+    if (qLower) {
+      let p = lower.indexOf(qLower, 0);
+      while (p !== -1) {
+        lineHits++;
+        p = lower.indexOf(qLower, p + qLower.length);
+      }
+    }
+    if (lineHits > 0) {
+      matchCount += lineHits;
+      matchedLines++;
+    }
+    if (qLower && state.recFilterOnly && lineHits === 0) continue;
+
+    const isSep = line.startsWith("--- ") && line.endsWith(" ---");
+    let cls = "rec-line";
+    if (isSep) cls += " rec-sep";
+    else if (lineHits > 0) cls += " rec-line-hit";
+
+    const rendered = line.length === 0 ? " " : highlightText(line, qLower);
+    html.push(
+      '<div class="' + cls + '">' +
+        '<span class="rec-ln">' + (i + 1) + "</span>" +
+        '<span class="rec-txt">' + rendered + "</span>" +
+      "</div>"
+    );
+  }
+
+  if (html.length === 0) {
+    bodyEl.innerHTML = '<div class="rec-empty">No lines match &ldquo;' + esc(q) + "&rdquo;</div>";
+  } else {
+    bodyEl.innerHTML = html.join("");
+  }
+
+  if (countEl) {
+    if (qLower) {
+      countEl.textContent = matchCount + " match" + (matchCount === 1 ? "" : "es") + " · " + matchedLines + "/" + lines.length + " lines";
+      countEl.className = matchCount > 0 ? "badge ok" : "badge warn";
+    } else {
+      countEl.textContent = lines.length + " line" + (lines.length === 1 ? "" : "s");
+      countEl.className = "badge";
+    }
+  }
+}
+
+function downloadRecording() {
+  const raw = state.recRaw || "";
+  const safeId = (state.recId || "session").replace(/[^A-Za-z0-9._-]/g, "_");
+  const safeTgt = (state.recTarget || "recording").replace(/[^A-Za-z0-9._-]/g, "_");
+  const filename = safeId + "-" + safeTgt + ".txt";
+  const blob = new Blob([raw], { type: "text/plain;charset=utf-8" });
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement("a");
+  a.href = url;
+  a.download = filename;
+  document.body.appendChild(a);
+  a.click();
+  document.body.removeChild(a);
+  setTimeout(function () { URL.revokeObjectURL(url); }, 1000);
+  toast("Downloaded " + filename);
+}
+
 async function viewRecording(id) {
   try {
     const r = await api("GET", "/v1/sessions/" + encodeURIComponent(id) + "/recording");
-    document.getElementById("rec-title").textContent = "Session Recording — " + r.id + " (" + r.target + ")";
+    state.recId = r.id || id;
+    state.recTarget = r.target || "";
+    state.recRaw = r.recording || "";
+    state.recQuery = "";
+    state.recFilterOnly = false;
+    const sEl = document.getElementById("rec-search");
+    if (sEl) sEl.value = "";
+    const fEl = document.getElementById("rec-filter-only");
+    if (fEl) fEl.checked = false;
+    document.getElementById("rec-title").textContent = "Session Recording — " + state.recId + (state.recTarget ? " (" + state.recTarget + ")" : "");
     document.getElementById("rec-meta").textContent = fmtBytes(r.bytes_in) + " in / " + fmtBytes(r.bytes_out) + " out";
-    document.getElementById("rec-body").textContent = r.recording || "(empty recording)";
+    renderRecording();
     const card = document.getElementById("rec-card");
     card.classList.remove("hidden");
     card.scrollIntoView({ behavior: "smooth", block: "nearest" });
@@ -1794,6 +2039,16 @@ document.getElementById("aud-outcome").addEventListener("change", function (ev) 
   renderAudit();
 });
 
+document.getElementById("rec-search").addEventListener("input", function (ev) {
+  state.recQuery = ev.target.value;
+  renderRecording();
+});
+
+document.getElementById("rec-filter-only").addEventListener("change", function (ev) {
+  state.recFilterOnly = ev.target.checked;
+  renderRecording();
+});
+
 document.addEventListener("click", function (ev) {
   const modeBtn = ev.target.closest("[data-mode-set]");
   if (modeBtn) {
@@ -1832,6 +2087,11 @@ document.addEventListener("click", function (ev) {
   const act = actEl.dataset.act;
 
   if (act === "refresh") refreshAll();
+  else if (act === "nav-toggle") {
+    const shell = document.getElementById("view-app");
+    setMobileNav(!(shell && shell.classList.contains("nav-open")));
+  }
+  else if (act === "nav-close") setMobileNav(false);
   else if (act === "logout") logout();
   else if (act === "goto-tab") switchTab(actEl.dataset.tab);
   else if (act === "copy-val") copyText(actEl.dataset.val || "", actEl.dataset.label || "value");
@@ -1873,6 +2133,10 @@ document.addEventListener("click", function (ev) {
     KitUI.confirmInline(actEl, "Confirm?", function () { killSession(id); });
   }
   else if (act === "sess-rec") viewRecording(actEl.dataset.id);
+  else if (act === "rec-copy") copyText(state.recRaw || "", "recording");
+  else if (act === "rec-download") downloadRecording();
+  else if (act === "rec-toggle-ln") { state.recLineNumbers = !state.recLineNumbers; renderRecording(); }
+  else if (act === "rec-toggle-wrap") { state.recWrap = !state.recWrap; renderRecording(); }
   else if (act === "rec-close") document.getElementById("rec-card").classList.add("hidden");
   else if (act === "tk-banner-close") document.getElementById("tk-banner").classList.add("hidden");
   else if (act === "tok-revoke") {
@@ -1920,6 +2184,7 @@ KitUI.initShortcuts({
     if (hasAuth()) refreshAll();
   },
   onEscape: function () {
+    setMobileNav(false);
     ["authz-card", "req-detail-card", "c-roles-card", "rec-card", "reanchor-card"].forEach(function (id) {
       const el = document.getElementById(id);
       if (el) el.classList.add("hidden");

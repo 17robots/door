@@ -1264,3 +1264,147 @@ pub fn splice_streams(a: *DoorStream, b: *DoorStream) in region {
   stream_shutdown(b)
   posix.join(th) catch {}
 }
+
+// --- Ephemeral one-shot local TCP listener (for `door ssh`) ---
+
+pub nocopy struct EphemeralTunnel {
+  port: u16,
+  listener: net.Listener,
+  stop: atomic.AtomicU32,
+  lock: sync.Mutex,
+  client_fd: socket.Descriptor,
+  has_client: bool,
+  alloc: SlotThread,
+  tunnel_addr: str,
+  session_id: str,
+  grant: str,
+  tls_opts: *const ClientTlsOpts,
+}
+
+fn ephemeral_tunnel_thread(h: *EphemeralTunnel) {
+  region eph(label: "door.tunnel.ephemeral", limit: 2 * 1024 * 1024, block: 64 * 1024) {
+    for atomic.load_u32(&h.stop, atomic.SeqCst) == 0 {
+      ev: i16 = socket.wait(h.listener.descriptor, socket.PollReadable, 100 * time.Millisecond) catch -1
+      if ev < 0 { return }
+      if ev == 0 { continue }
+      lconn := net.listener_accept(&h.listener) catch { return }
+      local: DoorStream
+      stream_init_plain(&local, #take(&lconn))
+      sync.lock(&h.lock)
+      h.client_fd = stream_fd(&local)
+      h.has_client = true
+      sync.unlock(&h.lock)
+      local_tunnel_serve(&local, h.tunnel_addr, h.session_id, h.grant, h.tls_opts) catch {}
+      sync.lock(&h.lock)
+      h.has_client = false
+      sync.unlock(&h.lock)
+      stream_close(&local)
+      return
+    }
+  }
+}
+
+// Binds an ephemeral loopback port (127.0.0.1:0) and serves a single accepted connection
+// over the authorized Door gateway tunnel until it ends or `ephemeral_tunnel_stop` is called.
+pub fn ephemeral_tunnel_start(
+  tunnel_addr: str,
+  session_id: str,
+  grant_token: str,
+  tls_opts: *const ClientTlsOpts,
+) *EphemeralTunnel!io.IoErr in region {
+  listener := try local_tunnel_listen(0)
+  port := listening_port(listener.descriptor, 0)
+  if port == 0 {
+    net.listener_close(&listener)
+    fail .InvalidInput
+  }
+  h := #alloc(EphemeralTunnel)
+  h.port = port
+  h.listener = #take(&listener)
+  atomic.store_u32(&h.stop, 0, atomic.SeqCst)
+  h.lock = sync.mutex()
+  h.has_client = false
+  h.tls_opts = tls_opts
+  slot_thread_prepare(&h.alloc, "door.tunnel.ephemeral_slot", true)
+  in h.alloc.mem {
+    h.tunnel_addr = #clone(tunnel_addr)
+    h.session_id = #clone(session_id)
+    h.grant = #clone(grant_token)
+    h.alloc.thread = spawn_borrowed(ephemeral_tunnel_thread, h, 256 * 1024) catch nil
+  }
+  if h.alloc.thread == nil {
+    slot_thread_release(&h.alloc)
+    net.listener_close(&h.listener)
+    fail .InvalidInput
+  }
+  return h
+}
+
+// Signals the ephemeral tunnel to exit, cuts any active connection, joins its thread, and closes the listener.
+pub fn ephemeral_tunnel_stop(h: *EphemeralTunnel) {
+  if h == nil { return }
+  atomic.store_u32(&h.stop, 1, atomic.SeqCst)
+  sync.lock(&h.lock)
+  if h.has_client {
+    socket.shutdown(h.client_fd, socket.ShutdownBoth) catch {}
+  }
+  sync.unlock(&h.lock)
+  slot_thread_release(&h.alloc)
+  net.listener_close(&h.listener)
+}
+
+// --- Direct stdin/stdout tunnel relay (for `door proxy` / OpenSSH ProxyCommand) ---
+
+struct StdioTunnelPump {
+  gw: *DoorStream,
+  done: atomic.AtomicU32,
+}
+
+fn stdio_stdin_to_gw(p: *StdioTunnelPump) {
+  cin := console.stdin()
+  buf: [32768]u8
+  for atomic.load_u32(&p.done, atomic.SeqCst) == 0 {
+    ev: i16 = socket.wait(0, socket.PollReadable, 100 * time.Millisecond) catch -1
+    if ev < 0 { break }
+    if ev == 0 { continue }
+    n := io.read(cin, buf[..]) catch 0
+    if n == 0 { break }
+    stream_write_all(p.gw, buf[..n]) catch { break }
+  }
+  stream_close_write(p.gw)
+}
+
+// Opens a single gateway tunnel and relays raw bytes between stdin/stdout and the tunnel.
+// Writes no banners to stdout so it works directly as OpenSSH `ProxyCommand door proxy %h`.
+pub fn run_stdio_tunnel(
+  tunnel_addr: str,
+  session_id: str,
+  grant_token: str,
+  tls_opts: *const ClientTlsOpts,
+) !io.IoErr in region {
+  gconn := try dial_host_port(tunnel_addr)
+  gw: DoorStream
+  stream_init_plain(&gw, #take(&gconn))
+  defer stream_close(&gw)
+  herr := tunnel_client_handshake(&gw, tunnel_addr, session_id, grant_token, tls_opts, "")
+  if herr != "" {
+    console.eprintln("door proxy: {}", herr)
+    fail .PermissionDenied
+  }
+  pump := StdioTunnelPump{ gw: &gw }
+  atomic.store_u32(&pump.done, 0, atomic.SeqCst)
+  th := spawn_borrowed(stdio_stdin_to_gw, &pump, 256 * 1024) catch nil
+  if th == nil {
+    fail .InvalidInput
+  }
+  cout := console.stdout()
+  buf: [32768]u8
+  for {
+    n := stream_read(&gw, buf[..]) catch 0
+    if n == 0 { break }
+    io.write(cout, buf[..n]) catch { break }
+  }
+  atomic.store_u32(&pump.done, 1, atomic.SeqCst)
+  stream_shutdown(&gw)
+  posix.join(th) catch {}
+}

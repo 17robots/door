@@ -30,7 +30,10 @@ recipes {
 
   test {
     doc = "Run unit tests"
-    sh = "{{dyn}} test core"
+    steps {
+      core { sh = "{{dyn}} test core" }
+      cli  { sh = "{{dyn}} test cli" }
+    }
   }
 
   schemas {

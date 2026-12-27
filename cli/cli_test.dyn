@@ -1,0 +1,211 @@
+// Unit tests for door CLI UX improvements: flag-before-positional parsing, saved contexts
+// (`~/.door/config.dcf` mode 0600), Levenshtein "did you mean", subcommand `--help`,
+// SSH destination parsing, and human/JSON table & recording formatting.
+
+use "core/strings"
+use "std/fs"
+use "std/testing"
+
+fn test_flag_before_positional_parsing() {
+  region {
+    // `door connect --once prod-db` and flags interleaved with positionals
+    c1 := ["--once", "prod-db"]
+    p1 := extract_positionals(c1[..], ClientValueFlags)
+    testing.expect(p1.len == 1 && p1[0] == "prod-db", "connect --once before target")
+
+    c2 := ["--listen-port", "2222", "--reason", "hotfix", "--once", "prod-db"]
+    p2 := extract_positionals(c2[..], ClientValueFlags)
+    testing.expect(p2.len == 1 && p2[0] == "prod-db", "connect value flags before target")
+
+    c3 := ["--server=https://gw.internal:9200", "prod-db", "--once"]
+    p3 := extract_positionals(c3[..], ClientValueFlags)
+    testing.expect(p3.len == 1 && p3[0] == "prod-db", "connect --flag=value before target")
+
+    // `door targets add --protocol postgres --roles dba prod-db 10.0.1.5:5432`
+    t1 := ["--protocol", "postgres", "--roles", "dba,admin", "--require-approval", "prod-db", "10.0.1.5:5432", "--no-record"]
+    pt1 := extract_positionals(t1[..], ClientValueFlags)
+    testing.expect(pt1.len == 2 && pt1[0] == "prod-db" && pt1[1] == "10.0.1.5:5432", "targets add flags before positionals")
+
+    // `door ssh` double-dash splitting preserves ssh extra args verbatim
+    s1 := ["--reason", "ops", "alice@prod-box", "--", "-L", "8080:localhost:80", "--help"]
+    sp := split_double_dash(s1[..])
+    ps := extract_positionals(sp.before, ClientValueFlags)
+    testing.expect(ps.len == 1 && ps[0] == "alice@prod-box", "ssh target extracted before --")
+    testing.expect(sp.after.len == 3 && sp.after[0] == "-L" && sp.after[2] == "--help", "ssh extra args preserved after --")
+    testing.expect(!wants_help(s1[..]), "--help after -- must not trigger door help")
+
+    s2 := ["prod-box", "--help"]
+    testing.expect(wants_help(s2[..]), "--help before -- triggers door help")
+  }
+}
+
+fn test_parse_ssh_dest() {
+  d1 := parse_ssh_dest("alice@prod-bastion")
+  testing.expect(d1.user == "alice" && d1.target == "prod-bastion", "user@target splits cleanly")
+
+  d2 := parse_ssh_dest("prod-bastion")
+  testing.expect(d2.user == "" && d2.target == "prod-bastion", "bare target has empty user")
+
+  d3 := parse_ssh_dest("@weird")
+  testing.expect(d3.user == "" && d3.target == "@weird", "leading @ does not produce empty user split")
+}
+
+fn test_saved_contexts_dcf_load_save_and_permissions() {
+  region {
+    tmp := testing.temporary_directory("door-ctx") catch {
+      testing.expect(false, "create temp dir")
+      return
+    }
+    defer testing.remove_temporary_in(&tmp) catch {}
+
+    cfg_path := strings.format("{}/.door/config.dcf", tmp.path)
+    empty := load_client_config_file(cfg_path)
+    testing.expect(empty.active == "" && empty.contexts.len == 0, "missing config loads empty")
+
+    c1 := config_upsert_context(&empty, .{
+      name: "prod",
+      server: "https://door.prod.internal:9200",
+      token: "drt1_secret_prod",
+      ca: "/etc/door/prod-ca.pem",
+      pin: "sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+    }, true)
+    c2 := config_upsert_context(&c1, .{
+      name: "staging",
+      server: "http://127.0.0.1:9200",
+      token: "drt1_secret_staging",
+    }, false)
+    testing.expect(c2.active == "prod" && c2.contexts.len == 2, "two contexts, prod active")
+
+    save_client_config_file(cfg_path, &c2) catch {
+      testing.expect(false, "save_client_config_file failed")
+      return
+    }
+
+    // Verify 0600 permissions on saved config file
+    md := fs.metadata(cfg_path) catch {
+      testing.expect(false, "stat saved config")
+      return
+    }
+    testing.expect((md.mode & 0o777) == 0o600, "config.dcf must have mode 0600")
+
+    // Reload and verify round-trip fidelity
+    loaded := load_client_config_file(cfg_path)
+    testing.expect(loaded.active == "prod", "active context preserved")
+    testing.expect(loaded.contexts.len == 2, "both contexts preserved")
+    prod := config_find_context(&loaded, "prod")
+    testing.expect(prod.server == "https://door.prod.internal:9200", "prod server")
+    testing.expect(prod.token == "drt1_secret_prod", "prod token")
+    testing.expect(prod.ca == "/etc/door/prod-ca.pem", "prod ca")
+    testing.expect(strings.starts_with(prod.pin, "sha256:0123"), "prod pin")
+
+    // Switch active context and remove a context
+    switched := config_use_context(&loaded, "staging")
+    testing.expect(switched.ok && switched.config.active == "staging", "switch active context")
+    missing_use := config_use_context(&loaded, "nope")
+    testing.expect(!missing_use.ok, "switching to missing context fails")
+
+    removed := config_remove_context(&switched.config, "staging")
+    testing.expect(removed.ok && removed.config.contexts.len == 1 && removed.config.active == "", "removing active clears active")
+
+    // Context table/JSON never leaks raw tokens
+    tbl := format_contexts_table(&loaded)
+    testing.expect(strings.contains(tbl, "prod") && strings.contains(tbl, "set"), "context table shows name and status")
+    testing.expect(!strings.contains(tbl, "drt1_secret_prod"), "context table never leaks raw token")
+
+    js := format_contexts_json(&loaded)
+    testing.expect(strings.contains(js, "\"has_token\":true"), "context JSON reports has_token")
+    testing.expect(!strings.contains(js, "drt1_secret_prod"), "context JSON never leaks raw token")
+  }
+}
+
+fn test_levenshtein_and_did_you_mean() {
+  region {
+    testing.expect(levenshtein("connect", "connect") == 0, "identical strings")
+    testing.expect(levenshtein("conect", "connect") == 1, "one deletion")
+    testing.expect(levenshtein("SSH", "ssh") == 0, "case-insensitive")
+    testing.expect(levenshtein("abc", "xyz") == 3, "three substitutions")
+
+    testing.expect(suggest_command("conect") == "connect", "conect -> connect")
+    testing.expect(suggest_command("trgets") == "targets", "trgets -> targets")
+    testing.expect(suggest_command("sesions") == "sessions", "sesions -> sessions")
+    testing.expect(suggest_command("logn") == "login", "logn -> login")
+    testing.expect(suggest_command("prxy") == "proxy", "prxy -> proxy")
+    testing.expect(suggest_command("shh") == "ssh", "shh -> ssh")
+    testing.expect(suggest_command("contxt") == "context", "contxt -> context")
+    testing.expect(suggest_command("zzzzzzzzzz") == "", "unrelated garbage has no suggestion")
+  }
+}
+
+fn test_help_documentation() {
+  region {
+    top := top_usage_text()
+    testing.expect(strings.contains(top, "--server"), "top help documents --server")
+    testing.expect(strings.contains(top, "DOOR_ADDR"), "top help documents DOOR_ADDR")
+    testing.expect(strings.contains(top, "--token"), "top help documents --token")
+    testing.expect(strings.contains(top, "DOOR_TOKEN"), "top help documents DOOR_TOKEN")
+    testing.expect(strings.contains(top, "--json"), "top help documents --json")
+    testing.expect(strings.contains(top, "--table"), "top help documents --table")
+    testing.expect(strings.contains(top, "door ssh"), "top help documents ssh")
+    testing.expect(strings.contains(top, "door proxy"), "top help documents proxy")
+    testing.expect(strings.contains(top, "door login"), "top help documents login")
+    testing.expect(strings.contains(top, "door context"), "top help documents context")
+
+    for sub in ["ssh", "proxy", "login", "context", "targets", "connect", "sessions", "requests", "token", "connector"] {
+      region scratch {
+        h := command_usage_text(sub)
+        testing.expect(h.len > 0 && strings.contains(h, "usage:"), sub)
+      }
+    }
+    testing.expect(strings.contains(command_usage_text("proxy"), "ProxyCommand door proxy %h"), "proxy help shows ProxyCommand example")
+    testing.expect(strings.contains(command_usage_text("login"), "~/.door/config.dcf"), "login help documents config.dcf")
+    testing.expect(command_usage_text("nonexistent") == "", "unknown command returns empty usage")
+  }
+}
+
+fn test_table_and_recording_formatting() {
+  region {
+    // Output format selection: TTY vs piped, --table vs --json vs --raw
+    no_flags: []const str
+    json_flag := ["--json"]
+    table_flag := ["--table"]
+    raw_flag := ["--raw"]
+
+    testing.expect(want_table(no_flags, true), "TTY defaults to table")
+    testing.expect(!want_table(no_flags, false), "piped defaults to JSON")
+    testing.expect(!want_table(json_flag[..], true), "--json overrides TTY")
+    testing.expect(want_table(table_flag[..], false), "--table overrides pipe")
+
+    testing.expect(want_raw_recording(no_flags, true), "TTY recording defaults to raw")
+    testing.expect(!want_raw_recording(no_flags, false), "piped recording defaults to JSON")
+    testing.expect(!want_raw_recording(json_flag[..], true), "--json forces JSON recording")
+    testing.expect(want_raw_recording(raw_flag[..], false), "--raw forces raw recording")
+
+    // Human-readable aligned targets table
+    targets_json := "{\"targets\":[{\"name\":\"prod-db\",\"protocol\":\"postgres\",\"address\":\"10.0.1.5:5432\",\"allowed_roles\":\"dba,admin\",\"require_approval\":true,\"via\":\"vpc-a\"}]}"
+    tt := format_targets_table(#cast([]const u8, targets_json))
+    testing.expect(strings.contains(tt, "NAME") && strings.contains(tt, "PROTOCOL") && strings.contains(tt, "prod-db"), "targets table has header and row")
+    testing.expect(strings.contains(tt, "yes") && strings.contains(tt, "vpc-a"), "targets table renders JIT and via")
+
+    // Human-readable sessions, requests, tokens, connectors tables
+    sess_json := "{\"sessions\":[{\"id\":\"sess_1\",\"subject\":\"bob\",\"target_name\":\"prod-db\",\"protocol\":\"postgres\",\"status\":\"closed\",\"bytes_in\":120,\"bytes_out\":450,\"connector\":\"\"}]}"
+    st := format_sessions_table(#cast([]const u8, sess_json))
+    testing.expect(strings.contains(st, "sess_1") && strings.contains(st, "direct"), "sessions table formats row")
+
+    req_json := "{\"requests\":[{\"id\":\"req_1\",\"subject\":\"bob\",\"target_name\":\"prod-db\",\"status\":\"pending\",\"reviewer\":\"\",\"reason\":\"INC-99\"}]}"
+    rt := format_requests_table(#cast([]const u8, req_json))
+    testing.expect(strings.contains(rt, "req_1") && strings.contains(rt, "INC-99"), "requests table formats row")
+
+    tok_json := "{\"tokens\":[{\"id\":\"dtok_1\",\"subject\":\"bob\",\"roles\":\"dba\",\"revoked\":false,\"expires_at\":0}]}"
+    kt := format_tokens_table(#cast([]const u8, tok_json))
+    testing.expect(strings.contains(kt, "dtok_1") && strings.contains(kt, "active") && strings.contains(kt, "never"), "tokens table formats row")
+
+    conn_json := "{\"connectors\":[{\"name\":\"vpc-a\",\"status\":\"connected\",\"roles\":\"shipper\",\"client_sessions\":2,\"version\":\"0.8.20\",\"remote_addr\":\"10.0.0.5:4444\"}]}"
+    ct := format_connectors_table(#cast([]const u8, conn_json))
+    testing.expect(strings.contains(ct, "vpc-a") && strings.contains(ct, "connected"), "connectors table formats row")
+
+    // Decoded recording text
+    rec_json := "{\"id\":\"sess_1\",\"target\":\"prod-db\",\"bytes_in\":16,\"bytes_out\":32,\"recording\":\"--- CLIENT -> TARGET ---\\nSELECT 1;\\n\"}"
+    raw := format_session_recording_raw(#cast([]const u8, rec_json))
+    testing.expect(raw == "--- CLIENT -> TARGET ---\nSELECT 1;\n", "raw recording decodes JSON escapes cleanly")
+  }
+}

@@ -1,0 +1,501 @@
+// Saved client contexts (`~/.door/config.dcf`, mode 0600), `door login`, and `door context`.
+
+use "core/io"
+use json "core/encoding/json"
+use "core/strings"
+use "std/console"
+use "std/fs"
+use "std/terminal"
+use core "../core"
+use dcf "../deps/dcf"
+use kit "../deps/kit"
+
+pub struct DoorContext {
+  name: str,
+  server: str,
+  token: str,
+  ca: str,
+  pin: str,
+}
+
+pub struct DoorClientConfig {
+  active: str,
+  contexts: []DoorContext,
+}
+
+pub struct ContextOpResult {
+  ok: bool,
+  error: str,
+  config: DoorClientConfig,
+}
+
+pub fn valid_context_name(name: str) bool {
+  return core.valid_target_name(name)
+}
+
+pub fn default_config_path() str in region {
+  override := env_or("DOOR_CONFIG", "")
+  if override.len > 0 { return override }
+  home := env_or("HOME", "")
+  if home.len == 0 { return "" }
+  if strings.ends_with(home, "/") {
+    return strings.format("{}.door/config.dcf", home)
+  }
+  return strings.format("{}/.door/config.dcf", home)
+}
+
+fn dcf_str_field(node: *const dcf.Value, key: str) str {
+  v := dcf.get(node, key)
+  if dcf.is_missing(v) || dcf.kind(v) != .String { return "" }
+  return v.text
+}
+
+pub fn parse_client_config_source(src: str) DoorClientConfig in region {
+  problem: dcf.Problem
+  root := dcf.parse_tree(src, &problem) catch {
+    _ = problem
+    return .{}
+  }
+  _ = problem
+  if dcf.kind(root) != .Table { return .{} }
+  cfg := DoorClientConfig{
+    active: dcf_str_field(root, "active"),
+  }
+  cnode := dcf.get(root, "contexts")
+  if dcf.is_missing(cnode) || dcf.kind(cnode) != .Table {
+    return cfg
+  }
+  count: usize = 0
+  it := cnode.first
+  for it != nil {
+    if dcf.kind(it) == .Table && it.key.len > 0 { count += 1 }
+    it = it.next
+  }
+  if count == 0 { return cfg }
+  list := #alloc([]DoorContext, count)
+  idx: usize = 0
+  it = cnode.first
+  for it != nil {
+    if dcf.kind(it) == .Table && it.key.len > 0 {
+      list[idx] = .{
+        name: it.key,
+        server: dcf_str_field(it, "server"),
+        token: dcf_str_field(it, "token"),
+        ca: dcf_str_field(it, "ca"),
+        pin: dcf_str_field(it, "pin"),
+      }
+      idx += 1
+    }
+    it = it.next
+  }
+  cfg.contexts = list
+  return cfg
+}
+
+pub fn format_client_config_dcf(cfg: *const DoorClientConfig) str in region {
+  b := strings.make_builder(256)
+  strings.push(&b, "// door CLI saved contexts (mode 0600)\n")
+  strings.push(&b, "active = ")
+  strings.push(&b, json.write_string(cfg.active))
+  strings.push(&b, "\n\ncontexts {\n")
+  for i in 0..cfg.contexts.len {
+    c := &cfg.contexts[i]
+    strings.push(&b, "  ")
+    strings.push(&b, json.write_string(c.name))
+    strings.push(&b, " {\n")
+    if c.server.len > 0 {
+      strings.push(&b, "    server = ")
+      strings.push(&b, json.write_string(c.server))
+      strings.push_byte(&b, '\n')
+    }
+    if c.token.len > 0 {
+      strings.push(&b, "    token = ")
+      strings.push(&b, json.write_string(c.token))
+      strings.push_byte(&b, '\n')
+    }
+    if c.ca.len > 0 {
+      strings.push(&b, "    ca = ")
+      strings.push(&b, json.write_string(c.ca))
+      strings.push_byte(&b, '\n')
+    }
+    if c.pin.len > 0 {
+      strings.push(&b, "    pin = ")
+      strings.push(&b, json.write_string(c.pin))
+      strings.push_byte(&b, '\n')
+    }
+    strings.push(&b, "  }\n")
+  }
+  strings.push(&b, "}\n")
+  return strings.text(&b)
+}
+
+pub fn load_client_config_file(path: str) DoorClientConfig in region {
+  if path.len == 0 { return .{} }
+  f := core.open_file_jailed(path) catch { return .{} }
+  defer fs.close(&f)
+  md := fs.file_metadata(&f) catch { return .{} }
+  if !fs.is_file(md) { return .{} }
+  if (md.mode & 0o077) != 0 {
+    console.eprintln("warning: '{}' is accessible by group/others; run `chmod 600 {}`", path, path)
+  }
+  raw := fs.read_contents(&f, 256 * 1024) catch []
+  if raw.len == 0 { return .{} }
+  return parse_client_config_source(#cast(str, raw))
+}
+
+fn ensure_private_parent_dir(path: str) !io.IoErr {
+  slash := strings.find_last_byte(path, '/') catch path.len
+  if slash == 0 || slash >= path.len { return }
+  dir := path[..slash]
+  if dir.len == 0 || dir == "." { return }
+  pslash := strings.find_last_byte(dir, '/') catch dir.len
+  if pslash > 0 && pslash < dir.len {
+    try fs.make_directory_all(dir[..pslash])
+  }
+  try fs.make_directory_mode(dir, 0o700)
+}
+
+pub fn save_client_config_file(path: str, cfg: *const DoorClientConfig) !io.IoErr in region {
+  if path.len == 0 { fail .InvalidInput }
+  try ensure_private_parent_dir(path)
+  content := format_client_config_dcf(cfg)
+  rnd := kit.random_hex(6) catch "tmp"
+  tmp_path := strings.format("{}.tmp.{}", path, rnd)
+  f := try fs.create_private(tmp_path)
+  errdefer {
+    fs.close(&f)
+    fs.remove(tmp_path) catch {}
+  }
+  fs.set_permissions(&f, 0o600) catch {}
+  try fs.write(&f, #cast([]const u8, content))
+  try fs.sync(&f)
+  fs.close(&f)
+  fs.rename(tmp_path, path) catch err {
+    fs.remove(tmp_path) catch {}
+    fail err
+  }
+}
+
+pub fn config_find_context(cfg: *const DoorClientConfig, name: str) DoorContext {
+  if name.len == 0 { return .{} }
+  for i in 0..cfg.contexts.len {
+    if cfg.contexts[i].name == name {
+      return cfg.contexts[i]
+    }
+  }
+  return .{}
+}
+
+pub fn config_upsert_context(cfg: *const DoorClientConfig, ctx: DoorContext, set_active: bool) DoorClientConfig in region {
+  found := false
+  for i in 0..cfg.contexts.len {
+    if cfg.contexts[i].name == ctx.name {
+      found = true
+      break
+    }
+  }
+  new_len := cfg.contexts.len
+  if !found { new_len += 1 }
+  out := #alloc([]DoorContext, new_len)
+  for i in 0..cfg.contexts.len {
+    if cfg.contexts[i].name == ctx.name {
+      out[i] = ctx
+    } else {
+      out[i] = cfg.contexts[i]
+    }
+  }
+  if !found { out[cfg.contexts.len] = ctx }
+  act := cfg.active
+  if set_active { act = ctx.name }
+  return .{ active: act, contexts: out }
+}
+
+pub fn config_use_context(cfg: *const DoorClientConfig, name: str) ContextOpResult in region {
+  if config_find_context(cfg, name).name.len == 0 {
+    return .{ ok: false, error: strings.format("context '{}' not found", name) }
+  }
+  return .{ ok: true, config: .{ active: name, contexts: cfg.contexts } }
+}
+
+pub fn config_remove_context(cfg: *const DoorClientConfig, name: str) ContextOpResult in region {
+  found := false
+  for i in 0..cfg.contexts.len {
+    if cfg.contexts[i].name == name {
+      found = true
+      break
+    }
+  }
+  if !found {
+    return .{ ok: false, error: strings.format("context '{}' not found", name) }
+  }
+  out := #alloc([]DoorContext, cfg.contexts.len - 1)
+  idx: usize = 0
+  for i in 0..cfg.contexts.len {
+    if cfg.contexts[i].name == name { continue }
+    out[idx] = cfg.contexts[i]
+    idx += 1
+  }
+  act := cfg.active
+  if act == name { act = "" }
+  return .{ ok: true, config: .{ active: act, contexts: out } }
+}
+
+fn resolve_active_context(args: []const str) DoorContext in region {
+  cfg := load_client_config_file(default_config_path())
+  cname := find_flag(args, "--context", "")
+  if cname.len == 0 { cname = env_or("DOOR_CONTEXT", "") }
+  if cname.len == 0 { cname = cfg.active }
+  return config_find_context(&cfg, cname)
+}
+
+fn resolve_server(args: []const str) str in region {
+  s := find_flag(args, "--server", "")
+  if s.len > 0 { return s }
+  e := env_or("DOOR_ADDR", "")
+  if e.len > 0 { return e }
+  ctx := resolve_active_context(args)
+  if ctx.server.len > 0 { return ctx.server }
+  return "http://127.0.0.1:9200"
+}
+
+fn resolve_token(args: []const str) str in region {
+  t := find_flag(args, "--token", "")
+  if t.len > 0 { return t }
+  e := env_or("DOOR_TOKEN", "")
+  if e.len > 0 { return e }
+  ctx := resolve_active_context(args)
+  if ctx.token.len > 0 { return ctx.token }
+  return ""
+}
+
+fn resolve_ca(args: []const str) str in region {
+  c := find_flag(args, "--ca", "")
+  if c.len > 0 { return c }
+  e := env_or("DOOR_CA", "")
+  if e.len > 0 { return e }
+  ctx := resolve_active_context(args)
+  if ctx.ca.len > 0 { return ctx.ca }
+  return ""
+}
+
+fn resolve_pin(args: []const str) str in region {
+  p := find_flag(args, "--pin", "")
+  if p.len > 0 { return p }
+  e := env_or("DOOR_PIN", "")
+  if e.len > 0 { return e }
+  ctx := resolve_active_context(args)
+  if ctx.pin.len > 0 { return ctx.pin }
+  return ""
+}
+
+pub fn format_contexts_table(cfg: *const DoorClientConfig) str in region {
+  headers := ["ACTIVE", "NAME", "SERVER", "TOKEN", "CA", "PIN"]
+  rows := #alloc([][]str, cfg.contexts.len)
+  for i in 0..cfg.contexts.len {
+    c := &cfg.contexts[i]
+    row := #alloc([]str, 6)
+    act := ""
+    if c.name == cfg.active { act = "*" }
+    tok_s := "-"
+    if c.token.len > 0 { tok_s = "set" }
+    pin_s := "-"
+    if c.pin.len > 0 {
+      if c.pin.len > 20 {
+        pin_s = strings.format("{}...", c.pin[..20])
+      } else {
+        pin_s = c.pin
+      }
+    }
+    row[0] = act
+    row[1] = c.name
+    row[2] = str_or(c.server, "-")
+    row[3] = tok_s
+    row[4] = str_or(c.ca, "-")
+    row[5] = pin_s
+    rows[i] = row
+  }
+  return format_aligned_table(headers[..], rows)
+}
+
+pub fn format_contexts_json(cfg: *const DoorClientConfig) str in region {
+  w := json.region_writer(cfg.contexts.len * 160 + 64)
+  json.object_begin(&w)
+  json.field(&w, "active", cfg.active)
+  json.key(&w, "contexts")
+  json.array_begin(&w)
+  for i in 0..cfg.contexts.len {
+    c := &cfg.contexts[i]
+    json.object_begin(&w)
+    json.field(&w, "name", c.name)
+    json.field(&w, "active", c.name == cfg.active)
+    json.field(&w, "server", c.server)
+    json.field(&w, "has_token", c.token.len > 0)
+    json.field(&w, "ca", c.ca)
+    json.field(&w, "pin", c.pin)
+    json.object_end(&w)
+  }
+  json.array_end(&w)
+  json.object_end(&w)
+  return json.finish(&w) catch "{}"
+}
+
+fn cmd_login(args: []const str) i32 in region {
+  cfg_path := default_config_path()
+  if cfg_path.len == 0 {
+    console.eprintln("error: cannot determine config path (set HOME or DOOR_CONFIG)")
+    return 1
+  }
+  cfg := load_client_config_file(cfg_path)
+  pos := extract_positionals(args, ClientValueFlags)
+  ctx_name := find_flag(args, "--context", "")
+  if ctx_name.len == 0 { ctx_name = "default" }
+  if !valid_context_name(ctx_name) {
+    console.eprintln("error: invalid context name '{}' (use 1-64 characters of letters, digits, '.', '_' and '-')", ctx_name)
+    return 2
+  }
+  prev := config_find_context(&cfg, ctx_name)
+
+  srv := find_flag(args, "--server", "")
+  if srv.len == 0 && pos.len > 0 { srv = pos[0] }
+  if srv.len == 0 { srv = env_or("DOOR_ADDR", "") }
+  if srv.len == 0 && prev.server.len > 0 { srv = prev.server }
+  if srv.len == 0 && terminal.is_attached(0) {
+    console.eprint("Gateway URL [http://127.0.0.1:9200]: ")
+    line := console.read_line() catch ""
+    srv = strings.trim(line)
+  }
+  if srv.len == 0 { srv = "http://127.0.0.1:9200" }
+
+  tok := find_flag(args, "--token", "")
+  if tok.len == 0 { tok = env_or("DOOR_TOKEN", "") }
+  if tok.len == 0 && terminal.is_attached(0) {
+    console.eprint("Bearer token: ")
+    line := console.read_line() catch ""
+    tok = strings.trim(line)
+  }
+  if tok.len == 0 && prev.token.len > 0 { tok = prev.token }
+  if tok.len == 0 {
+    console.eprintln("error: --token (or DOOR_TOKEN) is required")
+    return 2
+  }
+
+  ca := find_flag(args, "--ca", env_or("DOOR_CA", ""))
+  if ca.len == 0 && !has_flag(args, "--ca") { ca = prev.ca }
+  pin := find_flag(args, "--pin", env_or("DOOR_PIN", ""))
+  if pin.len == 0 && !has_flag(args, "--pin") { pin = prev.pin }
+
+  topts := core.ClientTlsOpts{ ca_file: ca }
+  if pin.len > 0 && !core.parse_tls_pin(&topts, pin) {
+    console.eprintln("error: --pin / DOOR_PIN must be sha256:<64 hex digits>")
+    return 2
+  }
+  core.set_client_tls_options(topts)
+
+  subj := ""
+  roles := ""
+  if !has_flag(args, "--no-verify") {
+    resp := core.door_api_request(srv, tok, "", "GET", "/v1/whoami", "") catch {
+      console.eprintln("error: cannot reach door gateway at {} (pass --no-verify to save without verifying)", srv)
+      return 1
+    }
+    if !resp.ok {
+      console.eprintln("error: login failed (HTTP {}): {}", resp.status, resp.body)
+      return 1
+    }
+    p := json.parse_borrowed_bytes(resp.body) catch nil
+    if p != nil {
+      subj = json.get<str>(p, "subject") catch ""
+      roles = json.get<str>(p, "roles") catch ""
+    }
+  }
+
+  updated := config_upsert_context(&cfg, .{
+    name: ctx_name,
+    server: srv,
+    token: tok,
+    ca: ca,
+    pin: pin,
+  }, true)
+  save_client_config_file(cfg_path, &updated) catch {
+    console.eprintln("error: failed to save config to '{}'", cfg_path)
+    return 1
+  }
+  if subj.len > 0 {
+    console.println("logged in as '{}' (roles: {}) — saved active context '{}' ({}) in {}", subj, str_or(roles, "-"), ctx_name, srv, cfg_path)
+  } else {
+    console.println("saved active context '{}' ({}) in {}", ctx_name, srv, cfg_path)
+  }
+  return 0
+}
+
+fn cmd_context(args: []const str) i32 in region {
+  sub := "list"
+  sub_args := args
+  if args.len > 0 && !strings.starts_with(args[0], "-") {
+    sub = args[0]
+    sub_args = args[1..]
+  }
+  cfg_path := default_config_path()
+  if sub == "list" {
+    cfg := load_client_config_file(cfg_path)
+    if want_table(args, terminal.is_attached(1)) {
+      if cfg.contexts.len == 0 {
+        console.println("no saved contexts (run `door login --server URL --token TOKEN`)")
+      } else {
+        console.write_str(format_contexts_table(&cfg))
+      }
+    } else {
+      console.println("{}", format_contexts_json(&cfg))
+    }
+    return 0
+  }
+  if sub == "current" {
+    cfg := load_client_config_file(cfg_path)
+    if cfg.active.len == 0 {
+      console.println("(none)")
+    } else {
+      console.println("{}", cfg.active)
+    }
+    return 0
+  }
+  if sub == "use" {
+    pos := extract_positionals(sub_args, ClientValueFlags)
+    if pos.len < 1 {
+      console.eprintln("usage: door context use <name>")
+      return 2
+    }
+    cfg := load_client_config_file(cfg_path)
+    res := config_use_context(&cfg, pos[0])
+    if !res.ok {
+      console.eprintln("error: {}", res.error)
+      return 1
+    }
+    save_client_config_file(cfg_path, &res.config) catch {
+      console.eprintln("error: failed to save config to '{}'", cfg_path)
+      return 1
+    }
+    console.println("switched active context to '{}'", pos[0])
+    return 0
+  }
+  if sub == "rm" {
+    pos := extract_positionals(sub_args, ClientValueFlags)
+    if pos.len < 1 {
+      console.eprintln("usage: door context rm <name>")
+      return 2
+    }
+    cfg := load_client_config_file(cfg_path)
+    res := config_remove_context(&cfg, pos[0])
+    if !res.ok {
+      console.eprintln("error: {}", res.error)
+      return 1
+    }
+    save_client_config_file(cfg_path, &res.config) catch {
+      console.eprintln("error: failed to save config to '{}'", cfg_path)
+      return 1
+    }
+    console.println("removed context '{}'", pos[0])
+    return 0
+  }
+  console.eprintln("usage: door context list [--table|--json] | use <name> | rm <name> | current")
+  return 2
+}
