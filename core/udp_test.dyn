@@ -299,7 +299,7 @@ fn test_live_udp_tunnel_direct_target() {
     udp_raise_send_buffer(efd)
     defer socket.close(efd)
     es := UdpEchoSrv{ lock: sync.mutex(), fd: efd }
-    eth := posix.spawn<UdpEchoSrv>(udp_echo_loop, &es, .{ stack_size: 256 * 1024 }) catch nil
+    eth := spawn_borrowed(udp_echo_loop, &es, 256 * 1024) catch nil
     testing.expect(eth != nil, "echo thread spawned")
 
     store := open_mem_store()

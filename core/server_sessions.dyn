@@ -2,6 +2,7 @@
 // Just-In-Time (JIT) break-glass access request routes (`/v1/requests*`).
 // Routing, auth, and BodyCheck live in server.dyn.
 
+use cryptocore "core/crypto/core"
 use "core/io"
 use "core/slice"
 use json "core/encoding/json"
@@ -45,6 +46,7 @@ pub fn prepare_session(subject: str, tgt: *const TargetRecord, reason: str, with
     if random_hex_buf(buf[49..81], 16).len != 32 { return .{ ok: false } }
     grant = #cast(str, buf[46..81])
     gh_buf: [64]u8
+    defer cryptocore.zeroize(gh_buf[..])
     gh := sha256_hex_str_buf(&gh_buf, grant)
     _ = slice.copy(buf[81..145], #cast([]const u8, gh))
     grant_hash = #cast(str, buf[81..145])
@@ -400,6 +402,7 @@ fn d_request_get(res: *http.Response, req: *const http.Request, st: *DoorServerS
           return
         }
         grant_buf: [35]u8
+        defer cryptocore.zeroize(grant_buf[..])
         _ = slice.copy(grant_buf[0..3], "gr_")
         if random_hex_buf(grant_buf[3..35], 16).len != 32 {
           try send_json(res, 500, json_err("no secure random source available"))
@@ -407,6 +410,7 @@ fn d_request_get(res: *http.Response, req: *const http.Request, st: *DoorServerS
         }
         grant := #cast(str, grant_buf[..])
         gh_buf: [64]u8
+        defer cryptocore.zeroize(gh_buf[..])
         grant_hash := sha256_hex_str_buf(&gh_buf, grant)
         ok_detail := strings.format("req={} sid={}", ar.id, s.id)
         sq.checkout(&st.lock)

@@ -1,5 +1,6 @@
 // High-Speed Evented Control Plane + Zero-Trust Tunnel Server for door (`door server`).
 
+use cryptocore "core/crypto/core"
 use "core/fmt"
 use "core/io"
 use "core/encoding/base64"
@@ -110,39 +111,41 @@ nocopy struct DoorServerState {
   proxy_pool: AppProxyPool,
 }
 
-door_routes: [31]http.Route<DoorServerState> = [
-  http.get("/ui", d_web_ui),
-  http.get("/ui/", d_web_ui),
-  http.get("/ui/style.css", d_web_ui_css),
-  http.get("/ui/console.js", d_web_ui_js),
-  http.get("/ui/suite", d_web_ui_suite),
-  http.get("/v1/health", d_health),
-  http.get("/metrics", d_metrics),
-  http.post("/v1/ui/session", d_ui_session_create),
-  http.post("/v1/ui/logout", d_ui_session_logout),
-  http.get("/v1/targets", d_targets_list),
-  http.post("/v1/targets", d_targets_upsert),
-  http.post("/v1/targets/delete", d_targets_delete),
-  http.post("/v1/sessions/authorize", d_session_authorize),
-  http.get("/v1/sessions", d_sessions_list),
-  http.post("/v1/sessions/:id/terminate", d_session_terminate),
-  http.get("/v1/sessions/:id/recording", d_session_recording),
-  http.get("/v1/requests", d_requests_list),
-  http.get("/v1/requests/:id", d_request_get),
-  http.post("/v1/requests/:id/approve", d_request_approve),
-  http.post("/v1/requests/:id/deny", d_request_deny),
-  http.get("/v1/tokens", d_tokens_list),
-  http.post("/v1/tokens", d_token_create),
-  http.post("/v1/tokens/:id/revoke", d_token_revoke),
-  http.get("/v1/audit", d_audit_list),
-  http.get("/v1/audit/verify", d_audit_verify),
-  http.post("/v1/audit/reanchor", d_audit_reanchor),
-  http.get("/v1/whoami", d_whoami),
-  http.get("/v1/connectors", d_connectors_list),
-  http.post("/v1/connectors", d_connector_create),
-  http.post("/v1/connectors/:name/revoke", d_connector_revoke),
-  http.post("/v1/connectors/:name/roles", d_connector_roles),
-]
+fn door_routes() [31]http.Route<DoorServerState> {
+  return [
+    http.get("/ui", d_web_ui),
+    http.get("/ui/", d_web_ui),
+    http.get("/ui/style.css", d_web_ui_css),
+    http.get("/ui/console.js", d_web_ui_js),
+    http.get("/ui/suite", d_web_ui_suite),
+    http.get("/v1/health", d_health),
+    http.get("/metrics", d_metrics),
+    http.post("/v1/ui/session", d_ui_session_create),
+    http.post("/v1/ui/logout", d_ui_session_logout),
+    http.get("/v1/targets", d_targets_list),
+    http.post("/v1/targets", d_targets_upsert),
+    http.post("/v1/targets/delete", d_targets_delete),
+    http.post("/v1/sessions/authorize", d_session_authorize),
+    http.get("/v1/sessions", d_sessions_list),
+    http.post("/v1/sessions/:id/terminate", d_session_terminate),
+    http.get("/v1/sessions/:id/recording", d_session_recording),
+    http.get("/v1/requests", d_requests_list),
+    http.get("/v1/requests/:id", d_request_get),
+    http.post("/v1/requests/:id/approve", d_request_approve),
+    http.post("/v1/requests/:id/deny", d_request_deny),
+    http.get("/v1/tokens", d_tokens_list),
+    http.post("/v1/tokens", d_token_create),
+    http.post("/v1/tokens/:id/revoke", d_token_revoke),
+    http.get("/v1/audit", d_audit_list),
+    http.get("/v1/audit/verify", d_audit_verify),
+    http.post("/v1/audit/reanchor", d_audit_reanchor),
+    http.get("/v1/whoami", d_whoami),
+    http.get("/v1/connectors", d_connectors_list),
+    http.post("/v1/connectors", d_connector_create),
+    http.post("/v1/connectors/:name/revoke", d_connector_revoke),
+    http.post("/v1/connectors/:name/roles", d_connector_roles),
+  ]
+}
 
 fn send_json(res: *http.Response, status: u16, body: str) !io.IoErr {
   try http.respond_str(res, body, .{
@@ -195,6 +198,7 @@ fn door_authenticate(req: *const http.Request, st: *DoorServerState) DoorAuthSub
   }
   if raw_tok.len == 0 { return .{ ok: false } }
   th_buf: [64]u8
+  defer cryptocore.zeroize(th_buf[..])
   th := sha256_hex_str_buf(&th_buf, raw_tok)
   sq.checkout(&st.lock)
   tok := lookup_door_token_by_hash(st.store, th) catch .{}
@@ -590,7 +594,8 @@ pub fn serve_door(store: *DoorStore, cfg: *const DoorServerConfig) !io.IoErr {
     }
     defer tasks.stop(pool) catch {}
 
-    router := http.router(door_routes[..], &st)
+    routes := door_routes()
+    router := http.router(routes[..], &st)
     router.fallback = d_fallback
 
     ecfg := door_server_evented_config(cfg, &spawner, pool)

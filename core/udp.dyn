@@ -383,7 +383,7 @@ pub fn udp_relay(client: *DoorStream, up: *DoorStream, up_fd: isize, record: boo
   }
   p_in := UdpPump{ src: client, src_fd: -1, dst: up, dst_fd: up_fd, stop: &stop, record: record, rec_buf: rec_in }
   p_out := UdpPump{ src: up, src_fd: up_fd, dst: client, dst_fd: -1, stop: &stop, record: record, rec_buf: rec_out }
-  th := posix.spawn<UdpPump>(udp_pump_loop, &p_in, .{ stack_size: 256 * 1024 }) catch nil
+  th := spawn_borrowed(udp_pump_loop, &p_in, 256 * 1024) catch nil
   if th == nil {
     stream_shutdown(client)
     return .{}
@@ -420,6 +420,7 @@ nocopy struct UdpPendingBuf {
 pub nocopy struct UdpPeer {
   state: u8,
   addr: socket.Address,
+  addr_hash: u64,
   // Monotonic time of the last datagram either way (atomic so replies need no mutex).
   last_active: atomic.AtomicU64,
   // The peer's tunnel to the gateway (owned by its thread), set while Ready.
@@ -438,6 +439,7 @@ pub nocopy struct UdpPeerTable {
   // The local UDP socket replies are sent from.
   fd: isize,
   max_peers: usize,
+  live_count: usize,
   idle_ns: i64,
   // Tunnels that have ended (any reason).
   finished: u32,
@@ -470,6 +472,7 @@ pub fn udp_peer_table_init(t: *UdpPeerTable, fd: isize, max_peers: usize, idle_s
   t.fd = fd
   t.max_peers = max_peers
   if t.max_peers == 0 || t.max_peers > t.peers.len { t.max_peers = t.peers.len }
+  t.live_count = 0
   secs := idle_secs
   if secs <= 0 { secs = DefaultUdpIdleSecs }
   if secs > MaxUdpIdleSecs { secs = MaxUdpIdleSecs }
@@ -484,14 +487,31 @@ pub fn udp_peer_table_init(t: *UdpPeerTable, fd: isize, max_peers: usize, idle_s
   }
 }
 
+fn addr_hash(a: *const socket.Address) u64 {
+  n := a.length
+  if n > a.bytes.len { n = a.bytes.len }
+  h: u64 = 14695981039346656037
+  for i in 0..n {
+    h = #wrapping((h ^ a.bytes[i]) * 1099511628211)
+  }
+  return h
+}
+
 fn addr_equal(a: *const socket.Address, b: *const socket.Address) bool {
   if a.length != b.length || a.length > a.bytes.len { return false }
   return bytes.equal(a.bytes[..a.length], b.bytes[..b.length])
 }
 
 fn find_peer_locked(t: *const UdpPeerTable, addr: *const socket.Address) isize {
+  if t.live_count == 0 { return -1 }
+  h := addr_hash(addr)
+  seen: usize = 0
   for i in 0..t.max_peers {
-    if t.peers[i].state != UdpPeerFree && addr_equal(&t.peers[i].addr, addr) { return #cast(isize, i) }
+    p := &t.peers[i]
+    if p.state == UdpPeerFree { continue }
+    seen += 1
+    if p.addr_hash == h && addr_equal(&p.addr, addr) { return #cast(isize, i) }
+    if seen >= t.live_count { break }
   }
   return -1
 }
@@ -507,15 +527,18 @@ pub fn udp_peer_find(t: *UdpPeerTable, addr: *const socket.Address) isize {
 pub fn udp_peer_claim(t: *UdpPeerTable, addr: *const socket.Address, now: i64) isize {
   sync.lock(&t.lock)
   defer sync.unlock(&t.lock)
+  if t.live_count >= t.max_peers { return -1 }
   for i in 0..t.max_peers {
     p := &t.peers[i]
     if p.state == UdpPeerFree {
       p.state = UdpPeerStarting
       p.addr = addr.*
+      p.addr_hash = addr_hash(addr)
       atomic.store_u64(&p.last_active, #cast(u64, now), atomic.Relaxed)
       p.stream = nil
       p.writing = false
       p.pending_len = 0
+      t.live_count += 1
       return #cast(isize, i)
     }
   }
@@ -527,6 +550,7 @@ pub fn udp_peer_abandon(t: *UdpPeerTable, idx: isize) {
   if idx < 0 { return }
   sync.lock(&t.lock)
   p := &t.peers[#cast(usize, idx)]
+  if p.state != UdpPeerFree && t.live_count > 0 { t.live_count -= 1 }
   p.state = UdpPeerFree
   p.pending_len = 0
   p.pending_buf.data = []
@@ -538,6 +562,7 @@ pub fn udp_peer_abandon(t: *UdpPeerTable, idx: isize) {
 fn udp_peer_release(t: *UdpPeerTable, idx: usize) {
   sync.lock(&t.lock)
   p := &t.peers[idx]
+  if p.state != UdpPeerFree && t.live_count > 0 { t.live_count -= 1 }
   p.state = UdpPeerFree
   p.stream = nil
   p.pending_len = 0
@@ -553,11 +578,7 @@ fn udp_peer_release(t: *UdpPeerTable, idx: usize) {
 pub fn udp_peers_live(t: *UdpPeerTable) usize {
   sync.lock(&t.lock)
   defer sync.unlock(&t.lock)
-  n: usize = 0
-  for i in 0..t.peers.len {
-    if t.peers[i].state != UdpPeerFree { n += 1 }
-  }
-  return n
+  return t.live_count
 }
 
 pub fn udp_peers_finished(t: *UdpPeerTable) u32 {
@@ -570,14 +591,24 @@ pub fn udp_peers_finished(t: *UdpPeerTable) u32 {
 pub fn udp_peer_expire(t: *UdpPeerTable, now: i64) usize {
   n: usize = 0
   sync.lock(&t.lock)
-  for i in 0..t.peers.len {
+  if t.live_count == 0 {
+    sync.unlock(&t.lock)
+    return 0
+  }
+  seen: usize = 0
+  for i in 0..t.max_peers {
     p := &t.peers[i]
-    if p.state != UdpPeerReady { continue }
-    last := #cast(i64, atomic.load_u64(&p.last_active, atomic.Relaxed))
-    if now - last <= t.idle_ns { continue }
-    p.state = UdpPeerClosing
-    if p.stream != nil { stream_shutdown(p.stream) }
-    n += 1
+    if p.state == UdpPeerFree { continue }
+    seen += 1
+    if p.state == UdpPeerReady {
+      last := #cast(i64, atomic.load_u64(&p.last_active, atomic.Relaxed))
+      if now - last > t.idle_ns {
+        p.state = UdpPeerClosing
+        if p.stream != nil { stream_shutdown(p.stream) }
+        n += 1
+      }
+    }
+    if seen >= t.live_count { break }
   }
   sync.unlock(&t.lock)
   return n
@@ -649,14 +680,10 @@ fn peer_offer_locked(t: *UdpPeerTable, idx: usize, data: []const u8, now: i64) u
     s := p.stream
     sync.unlock(&t.lock)
     // Once Ready, `p.pending_buf.data` is no longer used for queuing and `p.writing == true` keeps
-    // the peer slot alive until we finish, so encoding directly into it avoids zeroing a
-    // 16 KiB stack frame on every datagram. Bound the write to 250ms so a stalled peer cannot
-    // head-of-line block the shared UDP receive loop for all other peers.
-    ok := true
-    in p.pending_buf.mem {
-      n := udp_encode_frame(p.pending_buf.data[..MaxUdpDatagram + 2], data)
-      stream_write_all_timeout(s, p.pending_buf.data[..n], 250 * time.Millisecond) catch { ok = false }
-    }
+    // both `p.pending_buf` and `p.stream` immutable and alive until we clear `p.writing` (`udp_peer_serve`
+    // waits for `p.writing == false` before clearing `p.stream` or closing the stream). Bound the
+    // write to 250ms so a stalled peer cannot head-of-line block the shared UDP receive loop.
+    ok := udp_peer_send_encoded(p, data)
     if !ok {
       // A partial framed write leaves the framing stream out of sync; cut this stalled peer cleanly.
       stream_shutdown(s)
@@ -669,6 +696,12 @@ fn peer_offer_locked(t: *UdpPeerTable, idx: usize, data: []const u8, now: i64) u
     return UdpOfferDropped
   }
   return UdpOfferDropped
+}
+
+fn udp_peer_send_encoded(p: *UdpPeer, data: []const u8) bool {
+  n := udp_encode_frame(p.pending_buf.data[..MaxUdpDatagram + 2], data)
+  stream_write_all_timeout(p.stream, p.pending_buf.data[..n], 250 * time.Millisecond) catch { return false }
+  return true
 }
 
 // Sends one datagram from local peer `idx` toward its target: framed onto its tunnel when it
@@ -801,10 +834,10 @@ fn udp_peer_serve(ctx: *UdpPeerSlot) in region {
   // Stop the main loop writing to the stream, then free it.
   sync.lock(&t.lock)
   t.peers[idx].state = UdpPeerClosing
-  t.peers[idx].stream = nil
   for t.peers[idx].writing {
     _ = sync.condition_wait_timeout(&t.cond, &t.lock, 100 * time.Millisecond) catch .TimedOut
   }
+  t.peers[idx].stream = nil
   sync.unlock(&t.lock)
   if opened { stream_close(&gw) }
   if acquired { agent_client_release(ctx.agent) }
@@ -832,7 +865,7 @@ pub fn udp_peer_spawn_client(t: *UdpPeerTable, idx: isize, agent: *ConnectorAgen
   ctx.agent = agent
   in ctx.alloc.mem {
     ctx.target = #clone(target)
-    ctx.alloc.thread = posix.spawn<UdpPeerSlot>(udp_peer_thread, ctx, .{ stack_size: 256 * 1024 }) catch nil
+    ctx.alloc.thread = spawn_borrowed(udp_peer_thread, ctx, 256 * 1024) catch nil
   }
   if ctx.alloc.thread == nil {
     udp_peer_abandon(t, idx)
@@ -866,7 +899,7 @@ pub fn udp_peer_spawn(
     ctx.tunnel_addr = #clone(tunnel_addr)
     ctx.session_id = #clone(session_id)
     ctx.grant = #clone(grant_token)
-    ctx.alloc.thread = posix.spawn<UdpPeerSlot>(udp_peer_thread, ctx, .{ stack_size: 256 * 1024 }) catch nil
+    ctx.alloc.thread = spawn_borrowed(udp_peer_thread, ctx, 256 * 1024) catch nil
   }
   if ctx.alloc.thread == nil {
     udp_peer_abandon(t, idx)

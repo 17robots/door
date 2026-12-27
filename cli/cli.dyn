@@ -5,7 +5,6 @@
 use "core/parse"
 use "core/strings"
 use "std/console"
-use "std/fs"
 use core "../core"
 use kit "../deps/kit"
 use schemas "../schemas"
@@ -47,13 +46,17 @@ fn resolve_token(args: []const str) str in region {
   return env_or("DOOR_TOKEN", "")
 }
 
-fn resolve_cert_b64(args: []const str) str in region {
+fn resolve_cert_b64(args: []const str) str in region out {
   cf := find_flag(args, "--cert", "")
   if cf.len == 0 { cf = env_or("DOOR_CERT", "") }
   if cf.len == 0 { return "" }
-  if fs.exists(cf) {
-    raw := fs.read_all(cf, 64 * 1024) catch []
-    if raw.len > 0 { return core.base64_encode_str(raw) }
+  region scratch(label: "door.cli.cert_file", limit: 128 * 1024, zero_on_exit: true) {
+    raw := core.read_file_jailed(cf, 64 * 1024) catch []
+    if raw.len > 0 {
+      in out {
+        return core.base64_encode_str(raw)
+      }
+    }
   }
   return core.base64_encode_text(cf)
 }

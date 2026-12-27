@@ -1,6 +1,7 @@
 // SQLite State Store for door: targets, zero-trust sessions (grants, bytes, transcripts),
 // JIT break-glass access approval requests, revocable tokens, and SHA-256 tamper-evident audit chain.
 
+use cryptocore "core/crypto/core"
 use "core/crypto/sha256"
 use "core/fmt"
 use "core/io"
@@ -167,6 +168,7 @@ pub fn open_door_store(db_path: str) DoorStore!io.IoErr in region {
   sq.execute_str(db, "PRAGMA journal_mode = WAL; PRAGMA synchronous = NORMAL; PRAGMA temp_store = MEMORY;") catch {}
   try sq.execute_str(db, DoorSchemaSql)
   sk := try generate_key32()
+  defer cryptocore.zeroize(sk[..])
   stmts := #alloc(sq.Cache)
   stmts.* = sq.cache(db)
   store := DoorStore{ db: db, db_path: #clone(db_path), signing_key: sk, stmts: stmts, open: true }
@@ -245,6 +247,7 @@ pub fn migrate_door_schema(store: *const DoorStore) !io.IoErr {
 
 pub fn close_door_store(store: *DoorStore) {
   if !store.open { return }
+  cryptocore.zeroize(store.signing_key[..])
   if store.stmts != nil { sq.cache_close(store.stmts) }
   sq.close(store.db)
   store.open = false
@@ -623,6 +626,7 @@ pub fn upsert_door_token(store: *const DoorStore, id: str, subject: str, roles: 
   exp: i64 = 0
   if ttl_secs > 0 { exp = now + ttl_secs }
   th_buf: [64]u8
+  defer cryptocore.zeroize(th_buf[..])
   th := sha256_hex_str_buf(&th_buf, raw_token)
   stmt := try cached_stmt(store, "INSERT INTO tokens (id, subject, roles, token_hash, expires_at, revoked, created_at) VALUES (?, ?, ?, ?, ?, 0, ?) ON CONFLICT(id) DO UPDATE SET subject=excluded.subject, roles=excluded.roles, token_hash=excluded.token_hash, expires_at=excluded.expires_at, revoked=CASE WHEN tokens.token_hash = excluded.token_hash THEN tokens.revoked ELSE 0 END")
   defer sq.done(stmt)
@@ -647,6 +651,7 @@ fn token_revoked_with_value(store: *const DoorStore, id: str, raw_token: str) bo
   if !(try sq.next(&q.statement)) { return false }
   if sq.integer(&q.statement, 1) == 0 { return false }
   th_buf: [64]u8
+  defer cryptocore.zeroize(th_buf[..])
   return equal_constant_time_str(sq.borrowed_str(&q.statement, 0), sha256_hex_str_buf(&th_buf, raw_token))
 }
 
@@ -691,6 +696,7 @@ pub fn lookup_door_token_by_hash(store: *const DoorStore, token_hash: str) DoorT
 pub fn lookup_door_token(store: *const DoorStore, raw_token: str) DoorTokenRecord!io.IoErr in region {
   if raw_token.len == 0 { fail .PermissionDenied }
   th_buf: [64]u8
+  defer cryptocore.zeroize(th_buf[..])
   return try lookup_door_token_by_hash(store, sha256_hex_str_buf(&th_buf, raw_token))
 }
 
@@ -847,6 +853,7 @@ pub fn issue_connector_token(store: *const DoorStore, name: str, raw_token: str)
   if name.len == 0 || raw_token.len == 0 { fail .InvalidInput }
   now := now_unix_secs()
   th_buf: [64]u8
+  defer cryptocore.zeroize(th_buf[..])
   th := sha256_hex_str_buf(&th_buf, raw_token)
   ins := try sq.prepare_str(store.db, "INSERT INTO connectors (name, source, created_at) VALUES (?, 'api', ?) ON CONFLICT(name) DO NOTHING")
   defer sq.finalize(&ins.statement)
@@ -885,6 +892,7 @@ pub fn lookup_connector_by_hash(store: *const DoorStore, token_hash: str) Connec
 pub fn lookup_connector_by_token(store: *const DoorStore, raw_token: str) ConnectorRecord!io.IoErr in region {
   if raw_token.len == 0 { fail .PermissionDenied }
   th_buf: [64]u8
+  defer cryptocore.zeroize(th_buf[..])
   return try lookup_connector_by_hash(store, sha256_hex_str_buf(&th_buf, raw_token))
 }
 
@@ -1069,7 +1077,7 @@ fn count_audit_rows(store: *const DoorStore) i64!io.IoErr {
 }
 
 fn read_small_file_buf(path: str, dst: []u8) str!io.IoErr {
-  f := try fs.open(path)
+  f := try open_file_jailed(path)
   defer fs.close(&f)
   total: usize = 0
   for total < dst.len {
@@ -1135,11 +1143,17 @@ pub fn set_audit_anchor_path(store: *DoorStore, path: str) !io.IoErr in region {
   // With an fsynced external anchor file, require FULL SQLite durability so a power loss
   // cannot roll back the latest WAL commit while leaving the anchor file ahead.
   sq.execute_str(store.db, "PRAGMA synchronous = FULL;") catch {}
-  if fs.exists(path) {
-    raw_buf: [256]u8
-    raw := try read_small_file_buf(path, raw_buf[..])
-    if !anchor_uninitialised(raw) { return }
+  raw_buf: [256]u8
+  found := false
+  raw: str = ""
+  for _ in 0..1 {
+    raw = read_small_file_buf(path, raw_buf[..]) catch err {
+      if err == .NotFound { break }
+      fail err
+    }
+    found = true
   }
+  if found && !anchor_uninitialised(raw) { return }
   ck_buf: [128]u8
   ck := try read_meta_checkpoint_buf(store, ck_buf[..])
   if !ck.present { ck = try read_audit_head_buf(store, ck_buf[..]) }
@@ -1588,6 +1602,7 @@ pub fn create_ui_session_scoped(
   vc: i64 = 0
   if via_cert { vc = 1 }
   ch_buf: [64]u8
+  defer cryptocore.zeroize(ch_buf[..])
   ch := sha256_hex_str_buf(&ch_buf, raw_cookie)
   stmt := try cached_stmt(store, "INSERT INTO ui_sessions (session_hash, token_id, subject, roles, via_cert, cert_targets, expires_at, created_at, target_name) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)")
   defer sq.done(stmt)
@@ -1633,6 +1648,7 @@ pub fn lookup_ui_session_by_hash(store: *const DoorStore, cookie_hash: str) UiSe
 pub fn lookup_ui_session(store: *const DoorStore, raw_cookie: str) UiSessionRecord!io.IoErr in region {
   if raw_cookie.len == 0 { fail .PermissionDenied }
   ch_buf: [64]u8
+  defer cryptocore.zeroize(ch_buf[..])
   return try lookup_ui_session_by_hash(store, sha256_hex_str_buf(&ch_buf, raw_cookie))
 }
 
@@ -1647,6 +1663,7 @@ pub fn delete_ui_session_by_hash(store: *const DoorStore, cookie_hash: str) !io.
 pub fn delete_ui_session(store: *const DoorStore, raw_cookie: str) !io.IoErr {
   if raw_cookie.len == 0 { return }
   ch_buf: [64]u8
+  defer cryptocore.zeroize(ch_buf[..])
   try delete_ui_session_by_hash(store, sha256_hex_str_buf(&ch_buf, raw_cookie))
 }
 

@@ -361,7 +361,7 @@ fn start_agent(r: *AgentRunner, token: str, allow: str, gw_port: u16) *posix.Thr
     use_tls: false,
     max_backoff_secs: 1,
   })
-  t := posix.spawn<AgentRunner>(agent_runner_loop, r, .{ stack_size: 256 * 1024 }) catch nil
+  t := spawn_borrowed(agent_runner_loop, r, 256 * 1024) catch nil
   return t
 }
 
@@ -413,7 +413,7 @@ fn test_live_connectors_route_failover_refuse_and_revoke() {
     outside_addr := loopback_addr(free_port())
     echo := MultiEcho{ lock: sync.mutex(), listener: #take(&el) }
     defer net.listener_close(&echo.listener)
-    eth := posix.spawn<MultiEcho>(multi_echo_loop, &echo, .{ stack_size: 256 * 1024 }) catch nil
+    eth := spawn_borrowed(multi_echo_loop, &echo, 256 * 1024) catch nil
 
     store := open_mem_store()
     defer close_door_store(&store)

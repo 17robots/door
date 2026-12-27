@@ -1,5 +1,6 @@
 // Pure-Dyn cryptography, `dial` Ed25519 access-certificate verification, and native HTTP client for door.
 
+use cryptocore "core/crypto/core"
 use "core/crypto/ed25519"
 use "core/crypto/hmac"
 use "core/crypto/sha256"
@@ -43,6 +44,7 @@ pub fn hex_encode_buf(out: []u8, data: []const u8) str {
 
 pub fn sha256_hex_buf(out: *[64]u8, data: []const u8) str {
   digest: [32]u8
+  defer cryptocore.zeroize(digest[..])
   _ = sha256.sum(digest[..], data)
   return hex_encode_buf(out.*[..], digest[..])
 }
@@ -54,6 +56,7 @@ pub fn sha256_hex_str_buf(out: *[64]u8, text: str) str {
 pub fn random_hex_buf(out: []u8, nbytes: usize) str {
   if nbytes == 0 || nbytes > 32 || out.len < nbytes * 2 { return "" }
   raw: [32]u8
+  defer cryptocore.zeroize(raw[..])
   random.fill(raw[..nbytes]) catch { return "" }
   return hex_encode_buf(out, raw[..nbytes])
 }
@@ -132,25 +135,22 @@ pub struct VerifiedAccessCert {
 }
 
 struct CachedCaPubkey {
-  lock: sync.Mutex,
   b64: [128]u8,
   b64_len: usize,
   pub_key: [32]u8,
   valid: bool,
 }
 
-ca_pubkey_cache: CachedCaPubkey = .{}
+ca_pubkey_cache: sync.Locked<CachedCaPubkey> = .{}
 
 fn decode_ca_pubkey(ca_pub_b64: str, out: *[32]u8) str {
   trimmed := trim_ascii(ca_pub_b64)
-  if trimmed.len > 0 && trimmed.len <= ca_pubkey_cache.b64.len {
-    sync.lock(&ca_pubkey_cache.lock)
-    if ca_pubkey_cache.valid && fixed_str(ca_pubkey_cache.b64[..], ca_pubkey_cache.b64_len) == trimmed {
-      out.* = ca_pubkey_cache.pub_key
-      sync.unlock(&ca_pubkey_cache.lock)
-      return ""
-    }
-    sync.unlock(&ca_pubkey_cache.lock)
+  if trimmed.len > 0 && trimmed.len <= 128 {
+    c := sync.acquire(&ca_pubkey_cache)
+    hit := c.valid && fixed_str(c.b64[..], c.b64_len) == trimmed
+    if hit { out.* = c.pub_key }
+    sync.release(&ca_pubkey_cache)
+    if hit { return "" }
   }
   if trimmed.len > 256 { return "invalid base64 dial CA public key" }
   scratch_buf: [512]u8
@@ -163,12 +163,12 @@ fn decode_ca_pubkey(ca_pub_b64: str, out: *[32]u8) str {
     }
     _ = slice.copy(out.*[..], pub_bytes)
   }
-  if trimmed.len <= ca_pubkey_cache.b64.len {
-    sync.lock(&ca_pubkey_cache.lock)
-    ca_pubkey_cache.b64_len = copy_into(ca_pubkey_cache.b64[..], trimmed)
-    ca_pubkey_cache.pub_key = out.*
-    ca_pubkey_cache.valid = true
-    sync.unlock(&ca_pubkey_cache.lock)
+  if trimmed.len <= 128 {
+    c := sync.acquire(&ca_pubkey_cache)
+    c.b64_len = copy_into(c.b64[..], trimmed)
+    c.pub_key = out.*
+    c.valid = true
+    sync.release(&ca_pubkey_cache)
   }
   return ""
 }
@@ -273,22 +273,45 @@ pub fn native_http_do(
 
 // Client TLS options for calls to the door API (`--ca` / `--pin`, DOOR_CA / DOOR_PIN),
 // set once by the CLI. Calls to other services (dial) keep the default system roots.
-client_tls_ca_buf: [4096]u8
-client_tls_opts: ClientTlsOpts = .{}
-
-pub fn set_client_tls_options(opts: ClientTlsOpts) {
-  n := opts.ca_file.len
-  if n > client_tls_ca_buf.len { n = client_tls_ca_buf.len }
-  for i in 0..n { client_tls_ca_buf[i] = opts.ca_file[i] }
-  client_tls_opts = .{
-    ca_file: #cast(str, client_tls_ca_buf[..n]),
-    pin: opts.pin,
-    has_pin: opts.has_pin,
-  }
+struct ClientTlsGlobal {
+  ca_buf: [4096]u8,
+  ca_len: usize,
+  pin: [32]u8,
+  has_pin: bool,
 }
 
-pub fn get_client_tls_options() *const ClientTlsOpts {
-  return &client_tls_opts
+client_tls_state: sync.Locked<ClientTlsGlobal> = .{}
+
+pub fn set_client_tls_options(opts: ClientTlsOpts) {
+  st := sync.acquire(&client_tls_state)
+  defer sync.release(&client_tls_state)
+  n := opts.ca_file.len
+  if n > st.ca_buf.len { n = st.ca_buf.len }
+  if n > 0 { _ = slice.copy(st.ca_buf[..n], opts.ca_file[..n]) }
+  st.ca_len = n
+  st.pin = opts.pin
+  st.has_pin = opts.has_pin
+}
+
+pub fn get_client_tls_options() ClientTlsOpts in region {
+  ca_buf: [4096]u8
+  ca_len: usize = 0
+  pin: [32]u8
+  has_pin := false
+  st := sync.acquire(&client_tls_state)
+  ca_len = st.ca_len
+  if ca_len > ca_buf.len { ca_len = ca_buf.len }
+  if ca_len > 0 { _ = slice.copy(ca_buf[..ca_len], st.ca_buf[..ca_len]) }
+  pin = st.pin
+  has_pin = st.has_pin
+  sync.release(&client_tls_state)
+  ca_copy := ""
+  if ca_len > 0 { ca_copy = #clone(fixed_str(ca_buf[..], ca_len)) }
+  return .{
+    ca_file: ca_copy,
+    pin: pin,
+    has_pin: has_pin,
+  }
 }
 
 // `tls_opts` non-nil: HTTPS is verified per those options (see ClientTlsOpts).
@@ -340,7 +363,8 @@ pub fn door_api_request(server_url: str, token: str, cert_b64: str, method: str,
     hdrs[hdr_n] = .{ name: "Content-Type", value: "application/json" }
     hdr_n += 1
   }
-  return try native_http_do_tls(method, url, hdrs[..hdr_n], body, true, 30, &client_tls_opts)
+  tls_opts := get_client_tls_options()
+  return try native_http_do_tls(method, url, hdrs[..hdr_n], body, true, 30, &tls_opts)
 }
 
 // Auto-fetches the Root CA Ed25519 public key from a live `dial` server (`GET /v1/pki/ca`).

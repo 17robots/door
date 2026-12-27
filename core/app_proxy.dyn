@@ -11,6 +11,8 @@
 //     HTTP/1.1 request directly or through a `via` connector, stripping hop-by-hop headers and
 //     `door_app_session`, rewriting relative `Location` redirects, and recording an audit row.
 
+use "core/bytes"
+use cryptocore "core/crypto/core"
 use "core/fmt"
 use "core/io"
 use "core/slice"
@@ -178,13 +180,23 @@ fn header_in_conn_tokens(name: str, conn_tokens: []const str) bool {
   return false
 }
 
+fn make_header_token_table() [256]bool {
+  t: [256]bool
+  for i in 0..256 {
+    c := #cast(u8, i)
+    t[i] = (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') ||
+      c == '!' || c == '#' || c == '$' || c == '%' || c == '&' || c == '\'' || c == '*' ||
+      c == '+' || c == '-' || c == '.' || c == '^' || c == '_' || c == '`' || c == '|' || c == '~'
+  }
+  return t
+}
+
+const HeaderTokenTable: [256]bool = make_header_token_table()
+
 fn proxy_header_token_ok(name: str) bool {
   if name.len == 0 { return false }
   for c in name {
-    ok := (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') ||
-      c == '!' || c == '#' || c == '$' || c == '%' || c == '&' || c == '\'' || c == '*' ||
-      c == '+' || c == '-' || c == '.' || c == '^' || c == '_' || c == '`' || c == '|' || c == '~'
-    if !ok { return false }
+    if !HeaderTokenTable[c] { return false }
   }
   return true
 }
@@ -296,10 +308,10 @@ fn find_header_end(raw: []const u8) usize {
   if raw.len < 4 { return raw.len }
   i: usize = 0
   for i + 3 < raw.len {
-    if raw[i] == '\r' && raw[i + 1] == '\n' && raw[i + 2] == '\r' && raw[i + 3] == '\n' {
-      return i + 2
-    }
-    i += 1
+    rel := bytes.find_byte(raw[i..raw.len - 3], '\r') catch { return raw.len }
+    pos := i + rel
+    if raw[pos + 1] == '\n' && raw[pos + 2] == '\r' && raw[pos + 3] == '\n' { return pos + 2 }
+    i = pos + 1
   }
   return raw.len
 }
@@ -330,8 +342,10 @@ fn is_static_asset_path(target: str) bool {
 fn find_crlf(buf: []const u8, from: usize) usize {
   i := from
   for i + 1 < buf.len {
-    if buf[i] == '\r' && buf[i + 1] == '\n' { return i }
-    i += 1
+    rel := bytes.find_byte(buf[i..buf.len - 1], '\r') catch { return buf.len }
+    pos := i + rel
+    if buf[pos + 1] == '\n' { return pos }
+    i = pos + 1
   }
   return buf.len
 }
@@ -345,6 +359,7 @@ fn door_authenticate_app_proxy(req: *const http.Request, st: *DoorServerState) D
   cookie_val := http.cookie(req, AppSessionCookieName) catch ""
   if cookie_val.len == 0 { return .{ ok: false } }
   ch_buf: [64]u8
+  defer cryptocore.zeroize(ch_buf[..])
   ch := sha256_hex_str_buf(&ch_buf, cookie_val)
   tok := DoorTokenRecord{}
   tok_invalid := false
@@ -496,7 +511,7 @@ fn d_ui_session_create(res: *http.Response, req: *const http.Request, st: *DoorS
 // POST /v1/ui/logout — clears the `door_app_session` cookie (both `/app` and any
 // target-scoped `/app/<target>` cookies) and invalidates server-side sessions.
 fn d_ui_session_logout(res: *http.Response, req: *const http.Request, st: *DoorServerState) !io.IoErr {
-  region req_mem(label: "door.ui.session_logout", limit: 256 * 1024) {
+  region req_mem(label: "door.ui.session_logout", limit: 256 * 1024, zero_on_exit: true) {
     cookie_val := http.cookie(req, AppSessionCookieName) catch ""
     sub := door_authenticate(req, st)
     targets: [32]str
@@ -573,15 +588,13 @@ fn d_ui_session_logout(res: *http.Response, req: *const http.Request, st: *DoorS
 }
 
 // DoorStream io.Reader / io.Writer adapters for proxying over a connector stream.
-fn door_stream_reader_read(data: rawptr, dst: []u8) usize!io.IoErr {
-  s := #cast(*DoorStream, data)
+fn door_stream_reader_read(s: *DoorStream, dst: []u8) usize!io.IoErr {
   r := try stream_read_timeout(s, dst, AppProxyTimeoutNs)
   if r.timed_out { fail .WouldBlock }
   return r.count
 }
 
-fn door_stream_writer_write(data: rawptr, src: []const u8) usize!io.IoErr {
-  s := #cast(*DoorStream, data)
+fn door_stream_writer_write(s: *DoorStream, src: []const u8) usize!io.IoErr {
   try stream_write_all(s, src)
   return src.len
 }
@@ -953,7 +966,7 @@ fn app_proxy_do_upstream(req: *const http.Request, st: *DoorServerState, subject
         entry.pending = cu.pending
       }
       cstream := connector_open_stream(st.hub, entry.pending)
-      if cstream == nil || !proxy_http_exchange(.{ data: cstream, read: door_stream_reader_read }, .{ data: cstream, write: door_stream_writer_write }, client_req, up_out) {
+      if cstream == nil || !proxy_http_exchange(io.reader(cstream, door_stream_reader_read), io.writer(cstream, door_stream_writer_write), client_req, up_out) {
         // Evict broken/stale tunnel; retry once on a fresh tunnel for idempotent methods.
         app_proxy_entry_close(st.hub, &entry)
         if reused && attempt == 0 && is_retryable_proxy_method(req.method) { continue }

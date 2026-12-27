@@ -1,6 +1,7 @@
 // `door server --bind`: the one address the API, tunnel and connector ports listen on.
 
 use "core/io"
+use "core/slice"
 use "core/strings"
 use "std/net"
 use dns "std/net/dns"
@@ -28,7 +29,7 @@ pub fn parse_bind_addr(text: str) BindAddr! {
   if strings.contains(text, ":") {
     v6 := try dns.parse_ipv6_literal(text)
     b.ipv6 = true
-    for i in 0..16 { b.ip.bytes[i] = v6.bytes[i] }
+    _ = slice.copy(b.ip.bytes[..16], v6.bytes[..])
     b.ip.length = 16
     return b
   }
@@ -72,9 +73,7 @@ pub fn bind_ipv4(b: *const BindAddr, port: u16) socket.Ipv4Address {
 }
 
 fn bind_ipv6(b: *const BindAddr, port: u16) socket.Ipv6Address {
-  raw: [16]u8
-  for i in 0..16 { raw[i] = b.ip.bytes[i] }
-  return socket.ipv6(raw, port, 0)
+  return socket.ipv6(b.ip.bytes, port, 0)
 }
 
 /// Listens on `b` at `port` (0: a free port).
@@ -99,8 +98,7 @@ pub fn bind_probe(b: *const BindAddr) !io.IoErr {
 pub fn bind_wake(b: *const BindAddr, port: u16) {
   w := net.Connection{}
   if b.ipv6 {
-    raw: [16]u8
-    for i in 0..16 { raw[i] = b.ip.bytes[i] }
+    raw := b.ip.bytes
     if bind_is_wildcard(b) { raw[15] = 1 }
     a6 := socket.ipv6(raw, port, 0)
     w = net.connect_tcp_ipv6(&a6) catch .{}

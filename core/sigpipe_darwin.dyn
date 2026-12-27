@@ -1,17 +1,17 @@
 #target(kernel: darwin)
-// SIGPIPE handling on macOS. The Dyn linker cannot bind libc's signal directly on macOS,
-// so resolve it from libSystem at run time through std/dynlib.
+// SIGPIPE handling on macOS via direct BSD sigaction syscall (no #raw / dlopen).
 
-use "std/dynlib"
+use "std/os/macos/sys"
+
+struct DarwinSigaction {
+  handler: usize,
+  trampoline: usize,
+  mask: u32,
+  flags: i32,
+}
 
 // SIGPIPE (13 on Linux and macOS) ignored: writing to a vanished peer then fails with EPIPE.
 pub fn ignore_sigpipe() {
-  nil_h: dynlib.Handle = nil
-  h := dynlib.open("/usr/lib/libSystem.B.dylib", dynlib.Lazy) catch nil_h
-  if h == nil { return }
-  nil_p: rawptr = nil
-  sym := dynlib.symbol(h, "signal") catch nil_p
-  if sym == nil { return }
-  f := #cast(fn(i32, usize) usize, sym)
-  _ = f(13, 1) // SIGPIPE = 13, SIG_IGN = 1
+  act := DarwinSigaction{ handler: 1 } // SIG_IGN = 1
+  _ = sys.syscall3(sys.Sigaction, 13, &act, 0)
 }

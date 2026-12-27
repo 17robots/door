@@ -42,6 +42,7 @@
 // opened, and gateway-wide at most MaxConnectorClientSessions (half the pending-open table,
 // an eighth of the tunnel slots), so client sessions cannot starve served traffic.
 
+use cryptocore "core/crypto/core"
 use "core/fmt"
 use "core/io"
 use "core/slice"
@@ -315,7 +316,10 @@ pub fn hub_drop_connector(hub: *ConnectorHub, name: str) bool {
   }
   for i in 0..hub.clients.len {
     g := &hub.clients[i]
-    if g.in_use && !g.attached && fixed_str(g.connector[..], g.connector_len) == name { g.in_use = false }
+    if g.in_use && !g.attached && fixed_str(g.connector[..], g.connector_len) == name {
+      cryptocore.zeroize(g.grant_hash[..])
+      g.in_use = false
+    }
   }
   sync.unlock(&hub.lock)
   return dropped
@@ -402,7 +406,10 @@ fn client_grant_reserve(hub: *ConnectorHub, name: str, limit: i64, why: *str) is
   for i in 0..hub.clients.len {
     g := &hub.clients[i]
     // A grant never attached in time is dead: its slot is free again.
-    if g.in_use && !g.attached && now - g.issued_ns > ClientAttachTimeout { g.in_use = false }
+    if g.in_use && !g.attached && now - g.issued_ns > ClientAttachTimeout {
+      cryptocore.zeroize(g.grant_hash[..])
+      g.in_use = false
+    }
     if !g.in_use {
       if free < 0 { free = #cast(isize, i) }
       continue
@@ -445,7 +452,9 @@ fn client_grant_set(hub: *ConnectorHub, idx: isize, name: str, sid: str, grant_h
 fn client_grant_release(hub: *ConnectorHub, idx: isize) {
   if idx < 0 { return }
   sync.lock(&hub.lock)
-  hub.clients[#cast(usize, idx)].in_use = false
+  g := &hub.clients[#cast(usize, idx)]
+  cryptocore.zeroize(g.grant_hash[..])
+  g.in_use = false
   sync.unlock(&hub.lock)
 }
 
@@ -525,6 +534,7 @@ fn hub_client_request(hub: *ConnectorHub, s: *DoorStream, name: str, args: str) 
     }
   }
   line_buf: [512]u8
+  defer cryptocore.zeroize(line_buf[..])
   if why.len > 0 {
     console.println("door: connector '{}' client tunnel to '{}' refused: {}", name, target, why)
     err_line := fmt.format_to(line_buf[..], "CLIENT-ERR {} {}\n", rid, why) catch ""
@@ -549,6 +559,7 @@ fn hub_client_data(hub: *ConnectorHub, s: *DoorStream, args: str) in region {
   transport := "tcp"
   if f3.value.len > 0 { transport = f3.value }
   gh_buf: [64]u8
+  defer cryptocore.zeroize(gh_buf[..])
   gh := sha256_hex_str_buf(&gh_buf, grant)
   now := time.monotonic_ns()
   sync.lock(&hub.lock)
@@ -661,18 +672,32 @@ pub fn connector_open(hub: *ConnectorHub, subject: str, target: str, sid: str, v
   last_err: str = ""
   for name in cands {
     nonce_buf: [32]u8
-    nonce := random_hex_buf(nonce_buf[..], 16)
-    if nonce.len != 32 { return .{ pending: -1, error: "no secure random source available" } }
-    idx := pending_alloc(hub, sid, nonce, name)
-    if idx < 0 { return .{ pending: -1, error: "gateway at capacity (pending connector opens)" } }
-    p := &hub.pending[#cast(usize, idx)]
     open_buf: [512]u8
+    nonce := random_hex_buf(nonce_buf[..], 16)
+    if nonce.len != 32 {
+      cryptocore.zeroize(nonce_buf[..])
+      return .{ pending: -1, error: "no secure random source available" }
+    }
+    idx := pending_alloc(hub, sid, nonce, name)
+    if idx < 0 {
+      cryptocore.zeroize(nonce_buf[..])
+      return .{ pending: -1, error: "gateway at capacity (pending connector opens)" }
+    }
+    p := &hub.pending[#cast(usize, idx)]
     open_line := fmt.format_to(open_buf[..], "OPEN {} {} {}\n", sid, nonce, address) catch ""
-    if !link_send(hub, name, open_line) {
+    cryptocore.zeroize(nonce_buf[..])
+    sent := open_line.len > 0 && link_send(hub, name, open_line)
+    cryptocore.zeroize(open_buf[..])
+    if !sent {
       sync.lock(&hub.lock)
+      cryptocore.zeroize(p.nonce[..])
       p.in_use = false
       sync.unlock(&hub.lock)
-      last_err = strings.format("connector '{}' disconnected", name)
+      if open_line.len == 0 {
+        last_err = "target address too long for connector open"
+      } else {
+        last_err = strings.format("connector '{}' disconnected", name)
+      }
       continue
     }
     start := time.monotonic_ns()
@@ -698,6 +723,7 @@ pub fn connector_open(hub: *ConnectorHub, subject: str, target: str, sid: str, v
     if p.claiming {
       if p.data != nil { stream_shutdown(p.data) }
     } else {
+      cryptocore.zeroize(p.nonce[..])
       p.in_use = false
     }
     sync.unlock(&hub.lock)
@@ -786,6 +812,7 @@ fn hub_handle_conn(ctx: *HubConnSlot) {
       }
     }
     lbuf: [512]u8
+    defer cryptocore.zeroize(lbuf[..])
     lr := stream_read_line(s, lbuf[..], ConnectorHandshakeTimeout)
     if !lr.ok { return }
     line := trim_ascii(lr.line)
@@ -829,6 +856,7 @@ fn hub_control(hub: *ConnectorHub, s: *DoorStream, args: str, remote: str) in re
   cd_buf: [160]u8
   connect_detail := fmt.format_to(cd_buf[..], "remote={} version={}", remote, version) catch ""
   th_buf: [64]u8
+  defer cryptocore.zeroize(th_buf[..])
   th := sha256_hex_str_buf(&th_buf, token)
   sq.checkout(hub.store_lock)
   rec := lookup_connector_by_hash(hub.store, th) catch .{}
@@ -891,6 +919,7 @@ fn hub_control(hub: *ConnectorHub, s: *DoorStream, args: str, remote: str) in re
     hb_ns := hub.heartbeat_secs * 3 * time.Second
     last_db_touch := now
     lb := #alloc(LineBuf)
+    defer cryptocore.zeroize_value(lb)
     for atomic.load_u32(&hub.running, atomic.SeqCst) != 0 {
       lr := line_buf_read(s, lb, hb_ns)
       if lr.timed_out {
@@ -1019,6 +1048,7 @@ fn hub_data(hub: *ConnectorHub, s: *DoorStream, args: str) {
     p.claiming = false
     p.data = nil
     if p.done {
+      cryptocore.zeroize(p.nonce[..])
       p.in_use = false
     } else if p.state == PendingAcking {
       p.state = PendingRefused
@@ -1033,6 +1063,7 @@ fn hub_data(hub: *ConnectorHub, s: *DoorStream, args: str) {
     p.claiming = false
     p.data = nil
     if p.done {
+      cryptocore.zeroize(p.nonce[..])
       p.in_use = false
     } else {
       sync.condition_broadcast(&p.cond)
@@ -1047,6 +1078,7 @@ fn hub_data(hub: *ConnectorHub, s: *DoorStream, args: str) {
     _ = sync.condition_wait_timeout(&p.cond, &hub.lock, 5 * time.Second) catch .TimedOut
   }
   p.claiming = false
+  cryptocore.zeroize(p.nonce[..])
   p.in_use = false
   p.data = nil
   sync.unlock(&hub.lock)
@@ -1089,7 +1121,7 @@ fn hub_accept_loop(hub: *ConnectorHub) {
     s.conn = #take(&conn)
     _ = atomic.fetch_add_u32(&hub.active_conns, 1, atomic.SeqCst)
     in s.alloc.mem {
-      s.alloc.thread = posix.spawn<HubConnSlot>(hub_handle_conn, s, .{ stack_size: 256 * 1024 }) catch nil
+      s.alloc.thread = spawn_borrowed(hub_handle_conn, s, 256 * 1024) catch nil
     }
     if s.alloc.thread == nil {
       _ = atomic.fetch_sub_u32(&hub.handshakes_in_flight, 1, atomic.SeqCst)
@@ -1131,7 +1163,7 @@ pub fn start_connector_hub(
   atomic.store_u32(&hub.running, 1, atomic.SeqCst)
   atomic.store_u32(&hub.active_conns, 0, atomic.SeqCst)
   atomic.store_u32(&hub.handshakes_in_flight, 0, atomic.SeqCst)
-  hub.thread = posix.spawn<ConnectorHub>(hub_accept_loop, hub, .{ stack_size: 256 * 1024 }) catch nil
+  hub.thread = spawn_borrowed(hub_accept_loop, hub, 256 * 1024) catch nil
   if hub.thread == nil {
     net.listener_close(&hub.listener)
     fail .InvalidInput

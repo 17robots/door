@@ -139,7 +139,7 @@ fn test_tunnel_capacity_terminate_and_deadline() {
     hold_addr := loopback_addr(listening_port(hl.descriptor, 0))
     hs := HoldSrv{ lock: sync.mutex(), listener: #take(&hl) }
     defer net.listener_close(&hs.listener)
-    hth := posix.spawn<HoldSrv>(hold_srv_loop, &hs, .{ stack_size: 256 * 1024 }) catch nil
+    hth := spawn_borrowed(hold_srv_loop, &hs, 256 * 1024) catch nil
     testing.expect(hth != nil, "hold thread spawned")
 
     store := open_mem_store()
@@ -727,7 +727,7 @@ fn test_terminate_inside_register_activate_window() {
     hold_addr := loopback_addr(listening_port(hl.descriptor, 0))
     hs := HoldSrv{ lock: sync.mutex(), listener: #take(&hl) }
     defer net.listener_close(&hs.listener)
-    hth := posix.spawn<HoldSrv>(hold_srv_loop, &hs, .{ stack_size: 256 * 1024 }) catch nil
+    hth := spawn_borrowed(hold_srv_loop, &hs, 256 * 1024) catch nil
 
     store := open_mem_store()
     defer close_door_store(&store)
@@ -832,7 +832,9 @@ fn make_anchor_dir() str in region {
 fn remove_test_dir(dir: str) in region {
   entries := fs.list(dir) catch []
   for e in entries {
-    fs.remove(strings.format("{}/{}", dir, e.name)) catch {}
+    region scratch {
+      fs.remove(strings.format("{}/{}", dir, e.name)) catch {}
+    }
   }
   fs.remove_directory(dir) catch {}
 }
@@ -901,7 +903,9 @@ fn test_audit_anchor_staleness() {
     store3 := open_mem_store()
     defer close_door_store(&store3)
     for i in 0..5 {
-      record_door_audit(&store3, "root", "a", "t", "ok", strings.format("{}", i)) catch {}
+      region scratch {
+        record_door_audit(&store3, "root", "a", "t", "ok", strings.format("{}", i)) catch {}
+      }
     }
     testing.expect(verify_door_audit_chain(&store3).ok, "meta tracks the head")
   }
@@ -1127,7 +1131,9 @@ fn test_audit_verify_wal_snapshot_and_offload() {
       return
     }
     for i in 0..25 {
-      record_door_audit(&store, "root", "test_event", "t1", "ok", strings.format("row={}", i)) catch {}
+      region scratch {
+        record_door_audit(&store, "root", "test_event", "t1", "ok", strings.format("row={}", i)) catch {}
+      }
     }
 
     // 1. Without an anchor file, verify_door_audit_chain_snapshot runs completely outside `lock`
@@ -1155,7 +1161,8 @@ fn test_audit_verify_wal_snapshot_and_offload() {
       return
     }
     defer tasks.stop(pool) catch {}
-    router := http.router(door_routes[..], &st)
+    routes := door_routes()
+    router := http.router(routes[..], &st)
     ecfg := door_server_evented_config(nil, &spawner, pool)
     ecfg.connections_per_worker = 8
     ecfg.overflow_send_count = 0
@@ -1253,5 +1260,78 @@ fn test_tunnel_reaper_idle_and_evented_sizing() {
         ov_cfg.upload_count == 1,
       "DoorServerConfig sizing overrides applied",
     )
+  }
+}
+
+fn test_jailed_reads_zeroize_and_fast_parsers() {
+  region {
+    // 1. fs.Root-jailed reads accept regular files and reject leaf symlinks & invalid names.
+    dir := make_anchor_dir()
+    defer remove_test_dir(dir)
+    real_file := strings.format("{}/real.txt", dir)
+    link_file := strings.format("{}/link.txt", dir)
+    fs.write_text(real_file, "hello jailed") catch { testing.expect(false, "write real.txt") }
+    fs.symbolic_link(real_file, link_file) catch { testing.expect(false, "symbolic_link") }
+
+    got := read_file_jailed(real_file, 1024) catch []
+    testing.expect(#cast(str, got) == "hello jailed", "read_file_jailed reads regular file")
+    link_failed := false
+    for _ in 0..1 {
+      _ = read_file_jailed(link_file, 1024) catch err {
+        link_failed = err == .InvalidInput
+        break
+      }
+    }
+    testing.expect(link_failed, "read_file_jailed rejects leaf symlinks with InvalidInput")
+    bad_path := strings.format("{}/..", dir)
+    bad_failed := false
+    for _ in 0..1 {
+      f := open_file_jailed(bad_path) catch err {
+        bad_failed = err == .InvalidInput
+        break
+      }
+      fs.close(&f)
+    }
+    testing.expect(bad_failed, "open_file_jailed rejects '..' leaf")
+
+    // 2. Audit anchor refuses a symlinked anchor file.
+    store := open_mem_store()
+    sym_anchor_ok := true
+    set_audit_anchor_path(&store, link_file) catch { sym_anchor_ok = false }
+    testing.expect(!sym_anchor_ok, "set_audit_anchor_path rejects symlinked anchor file")
+
+    // 3. close_door_store zeroizes signing_key.
+    any_nonzero := false
+    for b in store.signing_key {
+      if b != 0 { any_nonzero = true }
+    }
+    testing.expect(any_nonzero, "open_door_store generates non-zero signing key")
+    close_door_store(&store)
+    still_nonzero := false
+    for b in store.signing_key {
+      if b != 0 { still_nonzero = true }
+    }
+    testing.expect(!still_nonzero, "close_door_store zeroizes signing_key")
+
+    // 4. Constant-time comparison.
+    testing.expect(equal_constant_time("secret-token-123", "secret-token-123"), "equal_constant_time matches equal")
+    testing.expect(!equal_constant_time("secret-token-123", "secret-token-124"), "equal_constant_time rejects diff")
+    testing.expect(!equal_constant_time("secret-token-123", "secret-token-12"), "equal_constant_time rejects len diff")
+
+    // 5. CTFE transcript sanitizer and HTTP header token / CRLF scanners.
+    tbuf: [8]u8
+    tlen: usize = 0
+    raw_chunk: [10]u8 = ['a', 0, '\t', 7, 'Z', '\n', 127, 255, '!', 'Q']
+    sanitize_transcript_append(tbuf[..], &tlen, raw_chunk[..])
+    testing.expect(#cast(str, tbuf[..tlen]) == "a\tZ\n!Q", "sanitize_transcript_append strips non-printable bytes")
+
+    testing.expect(proxy_header_token_ok("X-Custom_Header.1~"), "valid HTTP header token")
+    testing.expect(!proxy_header_token_ok("") && !proxy_header_token_ok("Bad Header") && !proxy_header_token_ok("Bad:Name"), "invalid HTTP header tokens rejected")
+
+    hraw := "HTTP/1.1 200 OK\r\nX-A: 1\r2\r\n\r\nbody"
+    testing.expect(find_crlf(#cast([]const u8, hraw), 0) == 15, "find_crlf locates first CRLF")
+    testing.expect(find_crlf(#cast([]const u8, hraw), 17) == 25, "find_crlf skips bare CR")
+    testing.expect(find_header_end(#cast([]const u8, hraw)) == 27, "find_header_end locates CRLFCRLF")
+    testing.expect(find_header_end(#cast([]const u8, "no-end\r\n")) == 8, "find_header_end returns len when absent")
   }
 }

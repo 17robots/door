@@ -153,7 +153,7 @@ fn start_agent_ct(r: *AgentRunner, token: str, allow: str, gw_port: u16, tunnels
   })
   berr := connector_client_tunnels_bind(&r.agent)
   testing.expect(berr.len == 0, berr)
-  t := posix.spawn<AgentRunner>(agent_runner_loop, r, .{ stack_size: 256 * 1024 }) catch nil
+  t := spawn_borrowed(agent_runner_loop, r, 256 * 1024) catch nil
   return t
 }
 
@@ -218,7 +218,7 @@ fn test_live_connector_client_tunnels() {
     echo_addr := loopback_addr(listening_port(el.descriptor, 0))
     echo := MultiEcho{ lock: sync.mutex(), listener: #take(&el) }
     defer net.listener_close(&echo.listener)
-    eth := posix.spawn<MultiEcho>(multi_echo_loop, &echo, .{ stack_size: 256 * 1024 }) catch nil
+    eth := spawn_borrowed(multi_echo_loop, &echo, 256 * 1024) catch nil
 
     ufd := socket.open(socket.AddressFamilyIpv4, socket.SocketDatagram, 0) catch -1
     uaddr := socket.ipv4(127, 0, 0, 1, 0)
@@ -226,7 +226,7 @@ fn test_live_connector_client_tunnels() {
     udp_echo_addr := loopback_addr(listening_port(ufd, 0))
     defer socket.close(ufd)
     ues := UdpEchoSrv{ lock: sync.mutex(), fd: ufd }
-    uth := posix.spawn<UdpEchoSrv>(udp_echo_loop, &ues, .{ stack_size: 256 * 1024 }) catch nil
+    uth := spawn_borrowed(udp_echo_loop, &ues, 256 * 1024) catch nil
 
     store := open_mem_store()
     defer close_door_store(&store)

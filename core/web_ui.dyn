@@ -18,24 +18,23 @@ pub fn door_web_ui_html() str in region {
 }
 
 struct CachedWebUiCsp {
-  lock: sync.Mutex,
   buf: [512]u8,
   len: usize,
   ready: bool,
 }
 
-web_ui_csp_cache: CachedWebUiCsp = .{}
+web_ui_csp_cache: sync.Locked<CachedWebUiCsp> = .{}
 
 // Builds the strict Content-Security-Policy for `/ui` using SHA-256 hashes of the
 // embedded inline `<script>` blocks instead of `script-src 'unsafe-inline'`.
 pub fn door_web_ui_csp() str {
-  sync.lock(&web_ui_csp_cache.lock)
-  if web_ui_csp_cache.ready {
-    res := fixed_str(web_ui_csp_cache.buf[..], web_ui_csp_cache.len)
-    sync.unlock(&web_ui_csp_cache.lock)
+  c := sync.acquire(&web_ui_csp_cache)
+  if c.ready {
+    res := fixed_str(c.buf[..], c.len)
+    sync.release(&web_ui_csp_cache)
     return res
   }
-  sync.unlock(&web_ui_csp_cache.lock)
+  sync.release(&web_ui_csp_cache)
 
   tmp_buf: [512]u8
   tmp_len: usize = 0
@@ -61,12 +60,12 @@ pub fn door_web_ui_csp() str {
     tmp_len = copy_into(tmp_buf[..], strings.text(&b))
   }
 
-  sync.lock(&web_ui_csp_cache.lock)
-  if !web_ui_csp_cache.ready {
-    web_ui_csp_cache.len = copy_into(web_ui_csp_cache.buf[..], fixed_str(tmp_buf[..], tmp_len))
-    web_ui_csp_cache.ready = true
+  c2 := sync.acquire(&web_ui_csp_cache)
+  if !c2.ready {
+    c2.len = copy_into(c2.buf[..], fixed_str(tmp_buf[..], tmp_len))
+    c2.ready = true
   }
-  res := fixed_str(web_ui_csp_cache.buf[..], web_ui_csp_cache.len)
-  sync.unlock(&web_ui_csp_cache.lock)
+  res := fixed_str(c2.buf[..], c2.len)
+  sync.release(&web_ui_csp_cache)
   return res
 }

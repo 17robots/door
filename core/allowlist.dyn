@@ -3,6 +3,7 @@
 // reach what the connector operator allowed. The default (empty) allowlist refuses all.
 // Rules allow TCP unless prefixed with "udp:", which allows UDP (and only UDP) instead.
 
+use "core/bytes"
 use "core/parse"
 use "core/strings"
 use "std/net/dns"
@@ -84,23 +85,28 @@ fn hex_digit(v: u8) u8 {
 
 // Uncompressed lower-case text of an IPv6 address (for logs).
 pub fn ipv6_text(ip: [16]u8) str in region {
-  b: strings.Builder
+  buf: [40]u8
+  n: usize = 0
   for g in 0..8 {
-    if g > 0 { strings.push(&b, ":") }
+    if g > 0 {
+      buf[n] = ':'
+      n += 1
+    }
     v := (#cast(u32, ip[g * 2]) << 8) | #cast(u32, ip[g * 2 + 1])
     started := false
     shift: u32 = 12
     for {
       d := #cast(u8, (v >> shift) & 15)
       if d != 0 || started || shift == 0 {
-        strings.push_byte(&b, hex_digit(d))
+        buf[n] = hex_digit(d)
+        n += 1
         started = true
       }
       if shift == 0 { break }
       shift -= 4
     }
   }
-  return strings.text(&b)
+  return #clone(#cast(str, buf[..n]))
 }
 
 fn parse_ipv4_u32(s: str) u32! {
@@ -277,16 +283,7 @@ fn allow_cands_push_v4(c: *AllowCandidates, ip: u32) {
 
 fn allow_cands_push_v6(c: *AllowCandidates, ip6: [16]u8) {
   for i in 0..c.count {
-    if c.addrs[i].is_v6 {
-      same := true
-      for b in 0..16 {
-        if c.addrs[i].ip6[b] != ip6[b] {
-          same = false
-          break
-        }
-      }
-      if same { return }
-    }
+    if c.addrs[i].is_v6 && bytes.equal(c.addrs[i].ip6[..], ip6[..]) { return }
   }
   if c.count < c.addrs.len {
     c.addrs[c.count] = .{ is_v6: true, ip6: ip6 }

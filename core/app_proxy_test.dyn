@@ -251,7 +251,7 @@ fn test_app_proxy_upstream_keep_alive_and_connector_reuse() {
 
     srv := KeepAliveHttpSrv{ listener: #take(&listener) }
     defer net.listener_close(&srv.listener)
-    sth := posix.spawn<KeepAliveHttpSrv>(keep_alive_http_srv_loop, &srv, .{ stack_size: 256 * 1024 }) catch nil
+    sth := spawn_borrowed(keep_alive_http_srv_loop, &srv, 256 * 1024) catch nil
     testing.expect(sth != nil, "upstream HTTP server thread spawned")
 
     store := open_mem_store()

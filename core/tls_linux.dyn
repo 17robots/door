@@ -1,3 +1,4 @@
+#raw
 #target(kernel: linux)
 // Linux TLS for door through lazily-loaded OpenSSL 3/4 (kit/tls via dlopen):
 // the HTTPS API (evented transport), TLS on the tunnel and connector ports, and
@@ -91,14 +92,24 @@ fn spki_sha256_hex(x509: rawptr) str in region out {
   if pk == nil { return "" }
   n := kittls.i2d_x509_pubkey(pk, nil)
   if n <= 0 || n > 65536 { return "" }
+  un := #cast(usize, n)
   hex_buf: [64]u8
   ok := false
-  region scratch(label: "door.tls.spki", limit: 128 * 1024) {
-    buf := #try_alloc([]u8, #cast(usize, n)) catch { return "" }
-    p: rawptr = #cast(rawptr, &buf[0])
+  if un <= 1024 {
+    stack_buf: [1024]u8
+    p: rawptr = #cast(rawptr, &stack_buf[0])
     if kittls.i2d_x509_pubkey(pk, &p) == n {
-      _ = sha256_hex_buf(&hex_buf, buf)
+      _ = sha256_hex_buf(&hex_buf, stack_buf[..un])
       ok = true
+    }
+  } else {
+    region scratch(label: "door.tls.spki", limit: 128 * 1024) {
+      buf := #try_alloc([]u8, un) catch { return "" }
+      p: rawptr = #cast(rawptr, &buf[0])
+      if kittls.i2d_x509_pubkey(pk, &p) == n {
+        _ = sha256_hex_buf(&hex_buf, buf)
+        ok = true
+      }
     }
   }
   if !ok { return "" }
@@ -269,7 +280,8 @@ fn client_ssl_check(cs: *const ClientSsl, opts: *const ClientTlsOpts) str in reg
     peer := kittls.ssl_get1_peer_certificate(cs.ssl)
     got := spki_sha256_hex(peer)
     if peer != nil { kittls.x509_free(peer) }
-    want := hex_encode(opts.pin[..])
+    want_buf: [64]u8
+    want := hex_encode_buf(want_buf[..], opts.pin[..])
     if got.len == 0 || !equal_constant_time_str(got, want) {
       return strings.format("server certificate pin mismatch: server presented sha256:{}, expected sha256:{}", got, want)
     }
