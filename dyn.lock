@@ -4,16 +4,16 @@ version = 1
 packages {
   dcf {
     git = "https://github.com/17robots/dcf"
-    rev = "v0.18.11"
+    rev = "v0.18.12"
     dir = "dyn/dcf"
-    commit = "f03fdeb94a9692b9d4ece35b751c0d5bccd0d09b"
+    commit = "3e697431591fe6fe15e64e2073d79358e1319b3f"
     hash = "sha256:26ebca1e7350dde9682fa8c3b62e1f7cde0cf53352495687bfa0255114a8c206"
   }
   kit {
     git = "https://github.com/17robots/kit"
-    rev = "v0.11.12"
+    rev = "v0.11.13"
     dir = "dyn/kit"
-    commit = "e80ed86315aee90f6654f028ef3a99c9b9864ce3"
-    hash = "sha256:73a75ca69b325ed3ff028727cc276505685b1bbd22b5b2a5b0282ff351da6200"
+    commit = "28f900704907712c8b2e824704fcdbf3f2ecc218"
+    hash = "sha256:237e0c0b99b8ca2ebda19041591f7f008924425553d7667b367243c2a9b44569"
   }
 }
