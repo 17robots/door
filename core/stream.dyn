@@ -10,6 +10,7 @@
 // call is serialized by `io_lock`, and TLS sockets are nonblocking so a reader waiting for
 // bytes never holds the lock: it waits on the socket, outside the lock, and retries.
 
+use cryptocore "core/crypto/core"
 use "core/io"
 use "core/slice"
 use "core/sync/atomic"
@@ -167,6 +168,9 @@ pub fn stream_shutdown(s: *DoorStream) {
 // Frees the TLS session and closes the socket. Only once no other thread uses the stream.
 pub fn stream_close(s: *DoorStream) {
   if s.tls != nil { tls_stream_free(s) }
+  cryptocore.zeroize(s.rx_buf[..])
+  s.rx_pos = 0
+  s.rx_len = 0
   net.connection_close(&s.conn)
 }
 
@@ -207,7 +211,21 @@ pub fn stream_read_line(s: *DoorStream, buf: []u8, timeout_ns: i64) LineRead {
       left = timeout_ns - (time.monotonic_ns() - start)
       if left <= 0 { return .{ timed_out: true } }
     }
-    r := stream_read_raw_timeout(s, s.rx_buf[..], left) catch { return .{} }
+    r: StreamRead
+    if s.tls != nil {
+      tmp: [512]u8
+      chunk_cap := tmp.len
+      if s.rx_buf.len < chunk_cap { chunk_cap = s.rx_buf.len }
+      r = tls_stream_read(s, tmp[..chunk_cap], left) catch { return .{} }
+      if r.count > 0 { _ = slice.copy(s.rx_buf[..r.count], tmp[..r.count]) }
+    } else {
+      if left >= 0 {
+        ev := socket.wait(s.conn.descriptor, socket.PollReadable, left) catch { return .{} }
+        if ev == 0 { return .{ timed_out: true } }
+      }
+      got := net.connection_read(&s.conn, s.rx_buf[..]) catch { return .{} }
+      r = .{ count: got }
+    }
     if r.timed_out { return .{ timed_out: true } }
     if r.count == 0 { return .{} }
     s.rx_len = r.count
@@ -251,9 +269,9 @@ pub fn format_tls_pin(raw: []const u8) str in region {
   return strings.format("sha256:{}", hex_encode(raw))
 }
 
-// Constant-time comparison of two equal-length byte strings.
+// Constant-time comparison of two equal-length byte strings (volatile barrier).
 pub fn equal_constant_time(a: []const u8, b: []const u8) bool {
-  return kit.constant_time_equal(a, b)
+  return cryptocore.equal_constant_time(a, b)
 }
 
 // Line reader for long-lived control connections: unlike stream_read_line, a timeout keeps

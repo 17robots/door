@@ -19,6 +19,7 @@
 // connector (or its roles) cuts the session. Their grants are refused on the tunnel port.
 
 use "core/bytes"
+use cryptocore "core/crypto/core"
 use "core/fmt"
 use "core/sync/atomic"
 use "core/io"
@@ -231,14 +232,29 @@ fn read_line_conn(conn: *net.Connection, buf: []u8) usize {
   return n
 }
 
+fn make_transcript_safe_table() [256]bool {
+  t: [256]bool
+  for i in 0..256 {
+    b := #cast(u8, i)
+    t[i] = (b >= 32 && b <= 126) || b == '\n' || b == '\t'
+  }
+  return t
+}
+
+const TranscriptSafeTable: [256]bool = make_transcript_safe_table()
+
 fn sanitize_transcript_append(dst: []u8, dst_len: *usize, chunk: []const u8) {
+  out_len := dst_len.*
+  cap := dst.len
+  if out_len >= cap { return }
   for b in chunk {
-    if dst_len.* >= dst.len { break }
-    if (b >= 32 && b <= 126) || b == '\n' || b == '\t' {
-      dst[dst_len.*] = b
-      dst_len.* += 1
+    if TranscriptSafeTable[b] {
+      dst[out_len] = b
+      out_len += 1
+      if out_len >= cap { break }
     }
   }
+  dst_len.* = out_len
 }
 
 struct TunnelPipe {
@@ -392,14 +408,21 @@ pub fn tunnel_kill_session(ts: *TunnelServer, sid: str) bool {
   if ts == nil { return false }
   killed := false
   sync.lock(&ts.slots_lock)
+  if ts.active_slots == 0 {
+    sync.unlock(&ts.slots_lock)
+    return false
+  }
+  seen: usize = 0
   for i in 0..ts.slots.len {
     if !ts.slots[i].in_use { continue }
+    seen += 1
     cur := fixed_str(ts.slots[i].session_id[..], ts.slots[i].session_id_len)
     if cur == sid {
       socket.shutdown(ts.slots[i].client_fd, socket.ShutdownBoth) catch {}
       socket.shutdown(ts.slots[i].upstream_fd, socket.ShutdownBoth) catch {}
       killed = true
     }
+    if seen >= ts.active_slots { break }
   }
   sync.unlock(&ts.slots_lock)
   return killed
@@ -411,8 +434,14 @@ pub fn tunnel_kill_connector(ts: *TunnelServer, connector: str) usize {
   if ts == nil || connector.len == 0 { return 0 }
   n: usize = 0
   sync.lock(&ts.slots_lock)
+  if ts.active_slots == 0 {
+    sync.unlock(&ts.slots_lock)
+    return 0
+  }
+  seen: usize = 0
   for i in 0..ts.slots.len {
     if !ts.slots[i].in_use { continue }
+    seen += 1
     carried := fixed_str(ts.slots[i].connector[..], ts.slots[i].connector_len) == connector
     opened := fixed_str(ts.slots[i].origin[..], ts.slots[i].origin_len) == connector
     if carried || opened {
@@ -420,6 +449,7 @@ pub fn tunnel_kill_connector(ts: *TunnelServer, connector: str) usize {
       socket.shutdown(ts.slots[i].upstream_fd, socket.ShutdownBoth) catch {}
       n += 1
     }
+    if seen >= ts.active_slots { break }
   }
   sync.unlock(&ts.slots_lock)
   return n
@@ -430,13 +460,20 @@ pub fn tunnel_kill_token(ts: *TunnelServer, token_id: str) usize {
   if ts == nil || token_id.len == 0 { return 0 }
   n: usize = 0
   sync.lock(&ts.slots_lock)
+  if ts.active_slots == 0 {
+    sync.unlock(&ts.slots_lock)
+    return 0
+  }
+  seen: usize = 0
   for i in 0..ts.slots.len {
     if !ts.slots[i].in_use { continue }
+    seen += 1
     if fixed_str(ts.slots[i].token_id[..], ts.slots[i].token_id_len) == token_id {
       socket.shutdown(ts.slots[i].client_fd, socket.ShutdownBoth) catch {}
       socket.shutdown(ts.slots[i].upstream_fd, socket.ShutdownBoth) catch {}
       n += 1
     }
+    if seen >= ts.active_slots { break }
   }
   sync.unlock(&ts.slots_lock)
   return n
@@ -573,6 +610,7 @@ fn tunnel_handle_conn(ctx: *TunnelConnSlot) {
 
     // 1. Read handshake line: "DOOR-V1 <session_id> <grant_token>\n"
     line_buf: [512]u8
+    defer cryptocore.zeroize(line_buf[..])
     lr := stream_read_line(client, line_buf[..], TunnelHandshakeTimeout)
     line := trim_ascii(lr.line)
     if !lr.ok || !strings.starts_with(line, "DOOR-V1 ") {
@@ -610,6 +648,7 @@ pub fn tunnel_serve_session(ts: *TunnelServer, client: *DoorStream, sid: str, gr
   }
   use_udp := transport == "udp"
   gh_buf: [64]u8
+  defer cryptocore.zeroize(gh_buf[..])
   ghash := sha256_hex_str_buf(&gh_buf, grant)
 
   // 2. Verify session grant, status, and expiration under the store gate
@@ -833,7 +872,7 @@ pub fn tunnel_serve_session(ts: *TunnelServer, client: *DoorStream, sid: str, gr
   p_in := TunnelPipe{ src: client, dst: upstream, record: record_on, rec_buf: rec_in }
   p_out := TunnelPipe{ src: upstream, dst: client, record: record_on, rec_buf: rec_out }
 
-  th := posix.spawn<TunnelPipe>(tunnel_pipe_loop, &p_in, .{ stack_size: 256 * 1024 }) catch nil
+  th := spawn_borrowed(tunnel_pipe_loop, &p_in, 256 * 1024) catch nil
   if th == nil {
     stream_shutdown(client)
     stream_shutdown(upstream)
@@ -910,7 +949,7 @@ fn tunnel_accept_loop(ts: *TunnelServer) {
     s.client = #take(&client)
     _ = atomic.fetch_add_u32(&ts.active_conns, 1, atomic.SeqCst)
     in s.alloc.mem {
-      s.alloc.thread = posix.spawn<TunnelConnSlot>(tunnel_handle_conn, s, .{ stack_size: 256 * 1024 }) catch nil
+      s.alloc.thread = spawn_borrowed(tunnel_handle_conn, s, 256 * 1024) catch nil
     }
     if s.alloc.thread == nil {
       _ = atomic.fetch_sub_u32(&ts.handshakes_in_flight, 1, atomic.SeqCst)
@@ -962,9 +1001,9 @@ pub fn start_tunnel_server_with(
   atomic.store_u32(&ts.running, 1, atomic.SeqCst)
   atomic.store_u32(&ts.active_conns, 0, atomic.SeqCst)
   atomic.store_u32(&ts.handshakes_in_flight, 0, atomic.SeqCst)
-  ts.thread = posix.spawn<TunnelServer>(tunnel_accept_loop, ts, .{ stack_size: 256 * 1024 }) catch nil
+  ts.thread = spawn_borrowed(tunnel_accept_loop, ts, 256 * 1024) catch nil
   if ts.thread != nil {
-    ts.reaper = posix.spawn<TunnelServer>(tunnel_reaper_loop, ts, .{ stack_size: 128 * 1024 }) catch nil
+    ts.reaper = spawn_borrowed(tunnel_reaper_loop, ts, 128 * 1024) catch nil
   }
   if ts.thread == nil || ts.reaper == nil {
     atomic.store_u32(&ts.running, 0, atomic.SeqCst)
@@ -1051,12 +1090,14 @@ pub fn tunnel_client_handshake(
     if terr.len > 0 { return terr }
   }
   hs_buf: [256]u8
+  defer cryptocore.zeroize(hs_buf[..])
   hs := ""
   if transport.len > 0 {
     hs = fmt.format_to(hs_buf[..], "DOOR-V1 {} {} {}\n", session_id, grant_token, transport) catch ""
   } else {
     hs = fmt.format_to(hs_buf[..], "DOOR-V1 {} {}\n", session_id, grant_token) catch ""
   }
+  if hs.len == 0 { return "tunnel handshake line too long" }
   stream_write_str(gw, hs) catch { return "gateway closed the tunnel connection" }
   rbuf: [256]u8
   lr := stream_read_line(gw, rbuf[..], 60 * time.Second)
@@ -1195,7 +1236,7 @@ pub fn local_tunnel_spawn(
     s.tunnel_addr = #clone(tunnel_addr)
     s.session_id = #clone(session_id)
     s.grant = #clone(grant_token)
-    s.alloc.thread = posix.spawn<LocalTunnelSlot>(local_tunnel_thread, s, .{ stack_size: 256 * 1024 }) catch nil
+    s.alloc.thread = spawn_borrowed(local_tunnel_thread, s, 256 * 1024) catch nil
   }
   if s.alloc.thread == nil {
     _ = atomic.fetch_sub_u32(&lt.active, 1, atomic.SeqCst)
@@ -1212,7 +1253,7 @@ pub fn local_tunnel_spawn(
 pub fn splice_streams(a: *DoorStream, b: *DoorStream) in region {
   p1 := TunnelPipe{ src: a, dst: b }
   p2 := TunnelPipe{ src: b, dst: a }
-  th := posix.spawn<TunnelPipe>(tunnel_pipe_loop, &p1, .{ stack_size: 256 * 1024 }) catch nil
+  th := spawn_borrowed(tunnel_pipe_loop, &p1, 256 * 1024) catch nil
   if th == nil {
     stream_shutdown(a)
     stream_shutdown(b)

@@ -13,6 +13,7 @@
 // needs no access to the gateway's API or tunnel port. See connector.dyn for the protocol;
 // the gateway decides what the connector may reach (its roles), not the allowlist.
 
+use cryptocore "core/crypto/core"
 use "core/fmt"
 use "core/parse"
 use "core/sync/atomic"
@@ -254,8 +255,18 @@ fn agent_stopped(agent: *ConnectorAgent) bool {
   return atomic.load_u32(&agent.stop, atomic.SeqCst) != 0
 }
 
+fn agent_name_buf(agent: *ConnectorAgent, dst: *[64]u8) str {
+  sync.lock(&agent.lock)
+  n := agent.name_len
+  if n > dst.len { n = dst.len }
+  dst.* = agent.name
+  sync.unlock(&agent.lock)
+  return fixed_str(dst.*[..], n)
+}
+
 fn agent_log(agent: *ConnectorAgent, msg: str) {
-  console.println("door connector[{}]: {}", fixed_str(agent.name[..], agent.name_len), msg)
+  nbuf: [64]u8
+  console.println("door connector[{}]: {}", agent_name_buf(agent, &nbuf), msg)
 }
 
 // Opens a stream to the gateway's connector port (TLS per config). "" on success.
@@ -302,8 +313,10 @@ fn open_slot_release(ctx: *OpenSlot) {
 
 fn open_refuse(ctx: *OpenSlot, reason: str) {
   _ = atomic.fetch_add_u32(&ctx.agent.refused, 1, atomic.SeqCst)
-  console.println("door connector[{}]: refused sid={} target={}: {}", fixed_str(ctx.agent.name[..], ctx.agent.name_len), ctx.sid, ctx.target, reason)
+  nbuf: [64]u8
+  console.println("door connector[{}]: refused sid={} target={}: {}", agent_name_buf(ctx.agent, &nbuf), ctx.sid, ctx.target, reason)
   line_buf: [512]u8
+  defer cryptocore.zeroize(line_buf[..])
   line := fmt.format_to(line_buf[..], "REFUSED {} {} {}\n", ctx.sid, ctx.nonce, reason) catch ""
   stream_write_str(&ctx.link.stream, line) catch {}
 }
@@ -420,7 +433,12 @@ fn agent_open_thread(ctx: *OpenSlot) {
     }
     defer stream_close(&data)
     dbuf: [256]u8
+    defer cryptocore.zeroize(dbuf[..])
     dline := fmt.format_to(dbuf[..], "DOOR-CONN-DATA {} {}\n", ctx.sid, ctx.nonce) catch ""
+    if dline.len == 0 {
+      open_refuse(ctx, "data handshake line too long")
+      return
+    }
     stream_write_str(&data, dline) catch {
       open_refuse(ctx, "data connection failed")
       return
@@ -433,9 +451,11 @@ fn agent_open_thread(ctx: *OpenSlot) {
     _ = atomic.fetch_sub_u32(&link.users, 1, atomic.SeqCst)
     link_held = false
     _ = atomic.fetch_add_u32(&agent.opened, 1, atomic.SeqCst)
-    console.println("door connector[{}]: open sid={} target={} ({})", fixed_str(agent.name[..], agent.name_len), ctx.sid, ctx.target, dialed)
+    nbuf: [64]u8
+    cname := agent_name_buf(agent, &nbuf)
+    console.println("door connector[{}]: open sid={} target={} ({})", cname, ctx.sid, ctx.target, dialed)
     splice_streams(&data, &target)
-    console.println("door connector[{}]: closed sid={}", fixed_str(agent.name[..], agent.name_len), ctx.sid)
+    console.println("door connector[{}]: closed sid={}", cname, ctx.sid)
   }
 }
 
@@ -465,7 +485,12 @@ fn agent_open_udp(ctx: *OpenSlot, d: *const AllowDecision, port: u16, link_held:
   }
   defer stream_close(&data)
   dbuf: [256]u8
+  defer cryptocore.zeroize(dbuf[..])
   dline := fmt.format_to(dbuf[..], "DOOR-CONN-DATA {} {}\n", ctx.sid, ctx.nonce) catch ""
+  if dline.len == 0 {
+    open_refuse(ctx, "data handshake line too long")
+    return
+  }
   stream_write_str(&data, dline) catch {
     open_refuse(ctx, "data connection failed")
     return
@@ -476,20 +501,28 @@ fn agent_open_udp(ctx: *OpenSlot, d: *const AllowDecision, port: u16, link_held:
   _ = atomic.fetch_sub_u32(&ctx.link.users, 1, atomic.SeqCst)
   link_held.* = false
   _ = atomic.fetch_add_u32(&agent.opened, 1, atomic.SeqCst)
-  console.println("door connector[{}]: open sid={} target={} ({} udp)", fixed_str(agent.name[..], agent.name_len), ctx.sid, ctx.target, dialed)
+  nbuf: [64]u8
+  cname := agent_name_buf(agent, &nbuf)
+  console.println("door connector[{}]: open sid={} target={} ({} udp)", cname, ctx.sid, ctx.target, dialed)
   rr := udp_relay(&data, nil, ufd, false)
-  console.println("door connector[{}]: closed sid={} datagrams_in={} datagrams_out={} dropped={}", fixed_str(agent.name[..], agent.name_len), ctx.sid, rr.datagrams_in, rr.datagrams_out, rr.dropped)
+  console.println("door connector[{}]: closed sid={} datagrams_in={} datagrams_out={} dropped={}", cname, ctx.sid, rr.datagrams_in, rr.datagrams_out, rr.dropped)
 }
 
-fn agent_refuse_inline(agent: *ConnectorAgent, link: *AgentLink, sid: str, nonce: str, target: str, reason: str) {
+fn agent_refuse_inline(agent: *ConnectorAgent, sid: str, nonce: str, target: str, reason: str) {
+  link := agent.cur
+  if link == nil { return }
   _ = atomic.fetch_add_u32(&agent.refused, 1, atomic.SeqCst)
-  console.println("door connector[{}]: refused sid={} target={}: {}", fixed_str(agent.name[..], agent.name_len), sid, target, reason)
+  nbuf: [64]u8
+  console.println("door connector[{}]: refused sid={} target={}: {}", agent_name_buf(agent, &nbuf), sid, target, reason)
   line_buf: [512]u8
+  defer cryptocore.zeroize(line_buf[..])
   line := fmt.format_to(line_buf[..], "REFUSED {} {} {}\n", sid, nonce, reason) catch ""
   stream_write_str(&link.stream, line) catch {}
 }
 
-fn agent_spawn_open(agent: *ConnectorAgent, link: *AgentLink, sid: str, nonce: str, target: str) {
+fn agent_spawn_open(agent: *ConnectorAgent, sid: str, nonce: str, target: str) {
+  link := agent.cur
+  if link == nil { return }
   slot_idx: isize = -1
   sync.lock(&agent.open_lock)
   for i in 0..agent.open_slots.len {
@@ -502,7 +535,7 @@ fn agent_spawn_open(agent: *ConnectorAgent, link: *AgentLink, sid: str, nonce: s
   sync.unlock(&agent.open_lock)
   if slot_idx < 0 {
     // Reply REFUSED immediately so the gateway fails over without waiting 10s.
-    agent_refuse_inline(agent, link, sid, nonce, target, "connector at capacity")
+    agent_refuse_inline(agent, sid, nonce, target, "connector at capacity")
     return
   }
   s := &agent.open_slots[#cast(usize, slot_idx)]
@@ -514,14 +547,14 @@ fn agent_spawn_open(agent: *ConnectorAgent, link: *AgentLink, sid: str, nonce: s
     s.sid = #clone(sid)
     s.nonce = #clone(nonce)
     s.target = #clone(target)
-    s.alloc.thread = posix.spawn<OpenSlot>(agent_open_thread, s, .{ stack_size: 256 * 1024 }) catch nil
+    s.alloc.thread = spawn_borrowed(agent_open_thread, s, 256 * 1024) catch nil
   }
   if s.alloc.thread == nil {
     _ = atomic.fetch_sub_u32(&link.users, 1, atomic.SeqCst)
     sync.lock(&agent.open_lock)
     s.in_use = false
     sync.unlock(&agent.open_lock)
-    agent_refuse_inline(agent, link, sid, nonce, target, "connector failed to spawn worker")
+    agent_refuse_inline(agent, sid, nonce, target, "connector failed to spawn worker")
   }
 }
 
@@ -563,13 +596,8 @@ fn agent_link_once(agent: *ConnectorAgent) LinkResult in region {
   link := #alloc(AgentLink)
   derr := agent_dial_gateway(agent, &link.stream)
   if derr.len > 0 { return .{ error: derr } }
-  sync.lock(&agent.lock)
-  agent.link = &link.stream
-  sync.unlock(&agent.lock)
   res := agent_link_serve(agent, link)
   sync.lock(&agent.lock)
-  agent.link = nil
-  agent.cur = nil
   // Client requests still waiting for an answer will not get one on this link.
   for i in 0..agent.reqs.len {
     r := &agent.reqs[i]
@@ -594,10 +622,29 @@ fn agent_link_once(agent: *ConnectorAgent) LinkResult in region {
 
 fn agent_link_serve(agent: *ConnectorAgent, link: *AgentLink) LinkResult in region {
   s := &link.stream
-  stream_write_str(s, strings.format("DOOR-CONN-V1 {} {}\n", agent.cfg.token, door_version())) catch {
-    return .{ error: "gateway closed the connection" }
+  sync.lock(&agent.lock)
+  agent.link = s
+  sync.unlock(&agent.lock)
+  defer {
+    sync.lock(&agent.lock)
+    agent.link = nil
+    agent.cur = nil
+    sync.unlock(&agent.lock)
   }
+  auth_ok := true
+  auth_buf: [256]u8
+  defer cryptocore.zeroize(auth_buf[..])
+  auth_line := fmt.format_to(auth_buf[..], "DOOR-CONN-V1 {} {}\n", agent.cfg.token, door_version()) catch ""
+  if auth_line.len > 0 {
+    stream_write_str(s, auth_line) catch { auth_ok = false }
+  } else {
+    region auth_mem(label: "door.connector.auth_line", limit: 32 * 1024, zero_on_exit: true) {
+      stream_write_str(s, strings.format("DOOR-CONN-V1 {} {}\n", agent.cfg.token, door_version())) catch { auth_ok = false }
+    }
+  }
+  if !auth_ok { return .{ error: "gateway closed the connection" } }
   lb := #alloc(LineBuf)
+  defer cryptocore.zeroize_value(lb)
   lr := line_buf_read(s, lb, 15 * time.Second)
   if !lr.ok { return .{ error: "no answer from the gateway (is this its connector port?)" } }
   first := trim_ascii(lr.line)
@@ -636,10 +683,10 @@ fn agent_link_serve(agent: *ConnectorAgent, link: *AgentLink) LinkResult in regi
       last_rx = now
       line := trim_ascii(r.line)
       if strings.starts_with(line, "OPEN ") {
-        region open_req(label: "door.connector.open_req", limit: 64 * 1024) {
+        region open_req(label: "door.connector.open_req", limit: 64 * 1024, zero_on_exit: true) {
           of := split_fields(line)
           if of.len == 4 {
-            agent_spawn_open(agent, link, of[1], of[2], of[3])
+            agent_spawn_open(agent, of[1], of[2], of[3])
           }
         }
       } else if strings.starts_with(line, "CLIENT-OK ") || strings.starts_with(line, "CLIENT-ERR ") {
@@ -753,10 +800,13 @@ fn agent_client_open(agent: *ConnectorAgent, target: str, transport: str, gw: *D
   // Keeps the link's stream alive while writing (agent_link_once waits for users).
   _ = atomic.fetch_add_u32(&link.users, 1, atomic.SeqCst)
   sync.unlock(&agent.lock)
-  wrote := true
+  wrote := false
   cl_buf: [256]u8
   cl_line := fmt.format_to(cl_buf[..], "CLIENT {} {} {}\n", id, target, transport) catch ""
-  stream_write_str(&link.stream, cl_line) catch { wrote = false }
+  if cl_line.len > 0 {
+    wrote = true
+    stream_write_str(&link.stream, cl_line) catch { wrote = false }
+  }
   _ = atomic.fetch_sub_u32(&link.users, 1, atomic.SeqCst)
 
   sync.lock(&agent.lock)
@@ -768,11 +818,16 @@ fn agent_client_open(agent: *ConnectorAgent, target: str, transport: str, gw: *D
     _ = sync.condition_wait_timeout(&agent.cond, &agent.lock, left) catch .TimedOut
   }
   snap := r.*
+  cryptocore.zeroize(r.grant[..])
   r.in_use = false
   sync.unlock(&agent.lock)
+  defer cryptocore.zeroize(snap.grant[..])
   sid := fixed_str(snap.sid[..], snap.sid_len)
   grant := fixed_str(snap.grant[..], snap.grant_len)
-  if !wrote { return "the gateway link dropped" }
+  if !wrote {
+    if cl_line.len == 0 { return "client request line too long" }
+    return "the gateway link dropped"
+  }
   if !snap.done {
     if agent_stopped(agent) { return "connector stopping" }
     return "no answer from the gateway"
@@ -782,7 +837,12 @@ fn agent_client_open(agent: *ConnectorAgent, target: str, transport: str, gw: *D
   derr := agent_dial_gateway(agent, gw)
   if derr.len > 0 { return strings.format("data connection failed: {}", derr) }
   dc_buf: [256]u8
+  defer cryptocore.zeroize(dc_buf[..])
   dc_line := fmt.format_to(dc_buf[..], "DOOR-CONN-CLIENT {} {} {}\n", sid, grant, transport) catch ""
+  if dc_line.len == 0 {
+    stream_close(gw)
+    return "client handshake line too long"
+  }
   stream_write_str(gw, dc_line) catch {
     stream_close(gw)
     return "data connection failed"
@@ -852,23 +912,27 @@ fn agent_ct_conn_serve(ctx: *CtConnSlot) in region {
   why := agent_client_acquire(agent)
   if why.len > 0 {
     _ = atomic.fetch_add_u32(&agent.client_refused, 1, atomic.SeqCst)
-    console.println("door connector[{}]: client tunnel {}: refused: {}", fixed_str(agent.name[..], agent.name_len), target, why)
+    nbuf: [64]u8
+    console.println("door connector[{}]: client tunnel {}: refused: {}", agent_name_buf(agent, &nbuf), target, why)
     return
   }
   defer agent_client_release(agent)
   why = agent_client_open(agent, target, "tcp", &gw)
   if why.len > 0 {
     _ = atomic.fetch_add_u32(&agent.client_refused, 1, atomic.SeqCst)
-    console.println("door connector[{}]: client tunnel {}: refused: {}", fixed_str(agent.name[..], agent.name_len), target, why)
+    nbuf: [64]u8
+    console.println("door connector[{}]: client tunnel {}: refused: {}", agent_name_buf(agent, &nbuf), target, why)
     return
   }
   defer stream_close(&gw)
   slot := agent_client_track(agent, &local, &gw)
   defer agent_client_untrack(agent, slot)
   _ = atomic.fetch_add_u32(&agent.client_opened, 1, atomic.SeqCst)
-  console.println("door connector[{}]: client tunnel {}: open (tcp)", fixed_str(agent.name[..], agent.name_len), target)
+  nbuf: [64]u8
+  cname := agent_name_buf(agent, &nbuf)
+  console.println("door connector[{}]: client tunnel {}: open (tcp)", cname, target)
   splice_streams(&local, &gw)
-  console.println("door connector[{}]: client tunnel {}: closed", fixed_str(agent.name[..], agent.name_len), target)
+  console.println("door connector[{}]: client tunnel {}: closed", cname, target)
 }
 
 // One local TCP connection to a client tunnel: its own client session, spliced until either
@@ -917,7 +981,7 @@ fn agent_ct_accept_loop(ctx: *CtListenCtx) {
     c.conn = #take(&conn)
     _ = atomic.fetch_add_u32(&agent.ct_conns, 1, atomic.SeqCst)
     in c.alloc.mem {
-      c.alloc.thread = posix.spawn<CtConnSlot>(agent_ct_conn_thread, c, .{ stack_size: 256 * 1024 }) catch nil
+      c.alloc.thread = spawn_borrowed(agent_ct_conn_thread, c, 256 * 1024) catch nil
     }
     if c.alloc.thread == nil {
       _ = atomic.fetch_sub_u32(&agent.ct_conns, 1, atomic.SeqCst)
@@ -933,9 +997,9 @@ fn agent_ct_accept_loop(ctx: *CtListenCtx) {
 // its first datagram, closed after DefaultUdpIdleSecs without traffic), until the connector stops.
 fn agent_ct_udp_loop(ctx: *CtListenCtx) {
   agent := ctx.agent
-  spec := &agent.cfg.client_tunnels[ctx.idx]
   fd := agent.ct_udp_fds[ctx.idx]
   region udp_loop(label: "door.connector.udp_loop", limit: 1024 * 1024, block: 64 * 1024) {
+    target := #clone(agent.cfg.client_tunnels[ctx.idx].target)
     t := #alloc(UdpPeerTable)
     udp_peer_table_init(t, fd, MaxUdpPeers, DefaultUdpIdleSecs)
     defer udp_peer_table_close(t)
@@ -953,7 +1017,7 @@ fn agent_ct_udp_loop(ctx: *CtListenCtx) {
       if udp_peer_find_and_offer(t, &from, buf[..r.count], now) >= 0 { continue }
       idx := udp_peer_claim(t, &from, now)
       if idx < 0 { continue }
-      if !udp_peer_spawn_client(t, idx, agent, spec.target) { continue }
+      if !udp_peer_spawn_client(t, idx, agent, target) { continue }
       _ = udp_peer_offer(t, idx, buf[..r.count], now)
     }
     // Stopping: end every peer's session and wait for its thread.
@@ -1018,12 +1082,13 @@ fn agent_ct_start(agent: *ConnectorAgent, ct_threads: []*posix.Thread) in region
     ctx.agent = agent
     ctx.idx = i
     if agent.cfg.client_tunnels[i].udp {
-      ct_threads[i] = posix.spawn<CtListenCtx>(agent_ct_udp_loop, ctx, .{ stack_size: 256 * 1024 }) catch nil
+      ct_threads[i] = spawn_borrowed(agent_ct_udp_loop, ctx, 256 * 1024) catch nil
     } else {
-      ct_threads[i] = posix.spawn<CtListenCtx>(agent_ct_accept_loop, ctx, .{ stack_size: 256 * 1024 }) catch nil
+      ct_threads[i] = spawn_borrowed(agent_ct_accept_loop, ctx, 256 * 1024) catch nil
     }
     if ct_threads[i] == nil {
-      console.println("door connector[{}]: client tunnel {}: cannot start its thread", fixed_str(agent.name[..], agent.name_len), agent.cfg.client_tunnels[i].target)
+      nbuf: [64]u8
+      console.println("door connector[{}]: client tunnel {}: cannot start its thread", agent_name_buf(agent, &nbuf), agent.cfg.client_tunnels[i].target)
     }
   }
 }

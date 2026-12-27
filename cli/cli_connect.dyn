@@ -1,7 +1,9 @@
 // `door connect`: local TCP and UDP tunnel listeners, session authorization,
 // Dial Ed25519 access-certificate minting, and JIT break-glass approval polling.
 
+use cryptocore "core/crypto/core"
 use "core/parse"
+use "core/slice"
 use json "core/encoding/json"
 use "core/strings"
 use "std/console"
@@ -144,9 +146,10 @@ fn cmd_connect(args: []const str) i32 in region {
   if host.len == 0 { host = "127.0.0.1" }
   taddr := strings.format("{}:{}", host, tport)
   // The tunnel port speaks TLS exactly when the API does (one --tls-cert covers both).
+  tunnel_tls_val := core.get_client_tls_options()
   tunnel_tls: *const core.ClientTlsOpts = nil
   if strings.starts_with(strings.trim(srv), "https://") {
-    tunnel_tls = core.get_client_tls_options()
+    tunnel_tls = &tunnel_tls_val
   }
 
   // UDP: always for a udp-only target; for tcp+udp only when asked with --udp.
@@ -220,6 +223,7 @@ fn serve_connect(
   spare_at := core.now_unix_secs()
   cur_cert := cert
   cert_buf: [8192]u8
+  defer cryptocore.zeroize(cert_buf[..])
   for {
     if sig_watch.active {
       sk := signal.poll(&sig_watch) catch .None
@@ -239,7 +243,7 @@ fn serve_connect(
       return 1
     }
     // Per-connection scratch: a long-running listener must not grow its region forever.
-    region scratch(label: "door.connect.conn", limit: 256 * 1024) {
+    region scratch(label: "door.connect.conn", limit: 256 * 1024, zero_on_exit: true) {
       sid := spare_sid
       grant := spare_grant
       tport := spare_tport
@@ -255,7 +259,7 @@ fn serve_connect(
         a := authorize_with_remint(srv, tok, &next_cert, dial_opts, target, reason)
         if next_cert != cur_cert {
           if next_cert.len <= cert_buf.len {
-            for ci in 0..next_cert.len { cert_buf[ci] = next_cert[ci] }
+            _ = slice.copy(cert_buf[..next_cert.len], next_cert)
             cur_cert = #cast(str, cert_buf[..next_cert.len])
           } else {
             in out {
@@ -332,6 +336,7 @@ fn serve_connect_udp(
   spare_at := core.now_unix_secs()
   cur_cert := cert
   cert_buf: [8192]u8
+  defer cryptocore.zeroize(cert_buf[..])
   served := false
   buf := #alloc([]u8, core.MaxUdpDatagram + 1)
   for {
@@ -363,7 +368,7 @@ fn serve_connect_udp(
     if core.udp_peer_find_and_offer(t, &from, buf[..r.count], now) >= 0 { continue }
     // Slow path for a new peer: authorize a session and spawn its tunnel.
     if once && served { continue }
-    region scratch(label: "door.connect.udp_peer", limit: 256 * 1024) {
+    region scratch(label: "door.connect.udp_peer", limit: 256 * 1024, zero_on_exit: true) {
       idx := core.udp_peer_claim(t, &from, now)
       if idx < 0 {
         console.eprintln("door: dropped a datagram from {}: {} peers already open", core.udp_addr_text(&from), core.MaxUdpPeers)
@@ -383,7 +388,7 @@ fn serve_connect_udp(
         a := authorize_with_remint(srv, tok, &next_cert, dial_opts, target, reason)
         if next_cert != cur_cert {
           if next_cert.len <= cert_buf.len {
-            for ci in 0..next_cert.len { cert_buf[ci] = next_cert[ci] }
+            _ = slice.copy(cert_buf[..next_cert.len], next_cert)
             cur_cert = #cast(str, cert_buf[..next_cert.len])
           } else {
             in out {
@@ -482,7 +487,7 @@ fn await_jit_grant(srv: str, tok: str, cert: str, rid: str, wait_secs: i64) JitG
   waited: i64 = 0
   announced := false
   for {
-    region poll_mem(label: "door.connect.jit_poll", limit: 256 * 1024) {
+    region poll_mem(label: "door.connect.jit_poll", limit: 256 * 1024, zero_on_exit: true) {
       resp := core.door_api_request(srv, tok, cert, "GET", path, "") catch {
         in out { return .{ error: strings.format("cannot reach door gateway at {}", srv) } }
       }

@@ -379,17 +379,57 @@ pub const InitOk: u8 = 0
 pub const InitExists: u8 = 1
 pub const InitWriteErr: u8 = 2
 
+// Splits `path` (relative or absolute) into its parent directory `fs.Root` and plain leaf name,
+// then opens the leaf through kernel-jailed `fs.open_in` (`openat2` RESOLVE_BENEATH |
+// RESOLVE_NO_SYMLINKS on Linux 5.6+, component checks + O_NOFOLLOW elsewhere).
+pub fn open_file_jailed(path: str) fs.File!io.IoErr {
+  if path.len == 0 { fail .InvalidInput }
+  dir: str = "."
+  base: str = path
+  slash := strings.find_last_byte(path, '/') catch path.len
+  if slash < path.len {
+    if slash == 0 {
+      dir = "/"
+    } else {
+      dir = path[..slash]
+    }
+    base = path[slash + 1..]
+  }
+  return try fs.open_in(fs.Root{ path: dir }, base)
+}
+
+// Reads `path` (bounded by `max_bytes`) through kernel-jailed `fs.read_in`.
+pub fn read_file_jailed(path: str, max_bytes: usize) []u8!io.IoErr in region {
+  if path.len == 0 { fail .InvalidInput }
+  dir: str = "."
+  base: str = path
+  slash := strings.find_last_byte(path, '/') catch path.len
+  if slash < path.len {
+    if slash == 0 {
+      dir = "/"
+    } else {
+      dir = path[..slash]
+    }
+    base = path[slash + 1..]
+  }
+  return try fs.read_in(fs.Root{ path: dir }, base, max_bytes)
+}
+
 pub fn write_starter_config(path: str) u8 {
-  if fs.exists(path) { return InitExists }
-  fs.write_text(path, StarterConfigSrc) catch { return InitWriteErr }
+  f := fs.create_exclusive(path) catch err {
+    if err == .AlreadyExists { return InitExists }
+    return InitWriteErr
+  }
+  defer fs.close(&f)
+  fs.write(&f, StarterConfigSrc) catch { return InitWriteErr }
   return InitOk
 }
 
 pub fn load_door_config_file(path: str) DoorLoadResult in region {
-  raw := fs.read_text_bounded(path, 4 * 1024 * 1024) catch {
+  raw := read_file_jailed(path, 4 * 1024 * 1024) catch {
     return .{ ok: false, error: strings.format("cannot read door config '{}'", path) }
   }
-  return parse_door_config_source(raw)
+  return parse_door_config_source(#cast(str, raw))
 }
 
 pub fn join_csv(items: []const str) str in region {

@@ -107,7 +107,7 @@ fn test_tls_trust_ca_and_pins() {
     port := listening_port(l.descriptor, 0)
     addr = socket.ipv4(127, 0, 0, 1, port)
     srv := TlsEchoSrv{ lock: sync.mutex(), listener: #take(&l), ctx: ctx }
-    th := posix.spawn<TlsEchoSrv>(tls_echo_loop, &srv, .{ stack_size: 256 * 1024 }) catch nil
+    th := spawn_borrowed(tls_echo_loop, &srv, 256 * 1024) catch nil
 
     ca := ClientTlsOpts{ ca_file: paths[0] }
     got := tls_roundtrip(port, &ca, "127.0.0.1")
@@ -199,7 +199,7 @@ fn spawn_tls_agent(r: *TlsAgentRunner, gw_port: u16, token: str, opts: ClientTls
     tls_opts: opts,
     max_backoff_secs: 1,
   })
-  t := posix.spawn<TlsAgentRunner>(tls_agent_loop, r, .{ stack_size: 256 * 1024 }) catch nil
+  t := spawn_borrowed(tls_agent_loop, r, 256 * 1024) catch nil
   return t
 }
 
@@ -225,7 +225,7 @@ fn test_connector_tls_link_and_plain_gateway_refusal() {
     gw := #alloc(PlainGw)
     gw.lock = sync.mutex()
     gw.listener = #take(&gl)
-    gth := posix.spawn<PlainGw>(plain_gw_loop, gw, .{ stack_size: 256 * 1024 }) catch nil
+    gth := spawn_borrowed(plain_gw_loop, gw, 256 * 1024) catch nil
     r0 := #alloc(TlsAgentRunner)
     ath := spawn_tls_agent(r0, gport, "dcn_secret_never_in_clear", .{ ca_file: paths[0] })
     // Wait until the connector has talked to the plain gateway (a loaded machine may take a

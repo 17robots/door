@@ -1,0 +1,14 @@
+#raw
+// Isolated typed wrapper over posix.spawn_raw so callers across door/ stay safe Dyn.
+// Callers must guarantee the borrowed context stays alive until the returned Thread is joined.
+
+use "core/io"
+use "std/thread/posix"
+
+pub fn spawn_borrowed<T>(entry: fn(*T), ctx: *T, stack_size: usize) *posix.Thread!io.IoErr in region {
+  return try posix.spawn_raw(
+    #cast(fn(rawptr), entry),
+    #cast(rawptr, ctx),
+    .{ stack_size: stack_size },
+  )
+}

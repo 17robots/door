@@ -1,17 +1,17 @@
+#raw
 #target(kernel: darwin)
-// macOS TLS for door. OpenSSL server TLS (std/net/tls) is Linux-only in Dyn 0.1.0-preview.72,
+// macOS TLS for door. OpenSSL server TLS (std/net/tls) is Linux-only in Dyn,
 // so a macOS build cannot serve TLS (`door server --tls-cert` needs Linux). Client TLS uses
-// the pure-Dyn TLS 1.3 client (std/net/tls13) with system roots or --ca; --pin needs the
+// the pure-Dyn TLS 1.3 client (std/net/tls) with system roots or --ca; --pin needs the
 // OpenSSL client and is refused here with a clear message.
 
 use "core/io"
 use "core/strings"
-use "std/fs"
 use "std/net"
 use "std/net/http"
 use "std/net/http/evented"
 use "std/net/socket"
-use tls13 "std/net/tls13"
+use tls "std/net/tls"
 use "std/time"
 
 pub fn tls_server_supported() bool {
@@ -36,11 +36,11 @@ pub fn tls_stream_accept(_s: *DoorStream, _ctx: rawptr, _timeout_ns: i64) str {
 
 fn client_anchors(opts: *const ClientTlsOpts) []const []const u8 in region {
   if opts.ca_file.len > 0 {
-    raw := fs.read_all(opts.ca_file, 4 * 1024 * 1024) catch []
+    raw := read_file_jailed(opts.ca_file, 4 * 1024 * 1024) catch []
     if raw.len == 0 { return [] }
-    return tls13.load_pem_roots(raw) catch []
+    return tls.load_pem_roots(raw) catch []
   }
-  return tls13.load_system_roots() catch []
+  return tls.load_system_roots() catch []
 }
 
 pub fn tls_stream_connect(s: *DoorStream, opts: *const ClientTlsOpts, host: str, timeout_ns: i64) str in region out {
@@ -68,7 +68,7 @@ pub fn tls_stream_connect(s: *DoorStream, opts: *const ClientTlsOpts, host: str,
       s.tls_alloc.mem = region(label: "door.tls.session", limit: 512 * 1024, zero_on_exit: true)
       in s.tls_alloc.mem {
         for _ in 0..1 {
-          sess := tls13.client_handshake(net.connection_reader(&s.conn), net.connection_writer(&s.conn), .{
+          sess := tls.client_handshake(net.connection_reader(&s.conn), net.connection_writer(&s.conn), .{
             hostname: host,
             anchors: anchors,
             now_unix: time.realtime_now().seconds,
@@ -103,10 +103,10 @@ pub fn tls_stream_connect(s: *DoorStream, opts: *const ClientTlsOpts, host: str,
   return ""
 }
 
-// tls13 keeps separate read and write state, so the two halves of a splice may use one
+// tls keeps separate read and write state, so the two halves of a splice may use one
 // session concurrently; writes are serialized by the stream's write_lock.
 pub fn tls_stream_read(s: *DoorStream, dst: []u8, timeout_ns: i64) StreamRead!io.IoErr {
-  sess := #cast(*tls13.Session, s.tls)
+  sess := #cast(*tls.Session, s.tls)
   if sess.read_pos >= sess.read_len && timeout_ns >= 0 {
     ev := try socket.wait(s.conn.descriptor, socket.PollReadable, timeout_ns)
     if ev == 0 { return .{ timed_out: true } }
@@ -116,7 +116,7 @@ pub fn tls_stream_read(s: *DoorStream, dst: []u8, timeout_ns: i64) StreamRead!io
   } else if timeout_ns < 0 {
     socket.receive_timeout(s.conn.descriptor, 0) catch {}
   }
-  n := tls13.read(sess, dst) catch err {
+  n := tls.read(sess, dst) catch err {
     if timeout_ns >= 0 && socket.would_block(err) { return .{ timed_out: true } }
     fail err
   }
@@ -130,10 +130,10 @@ pub fn tls_stream_write_all_timeout(s: *DoorStream, data: []const u8, timeout_ns
   defer {
     socket.send_timeout(s.conn.descriptor, 0) catch {}
   }
-  sess := #cast(*tls13.Session, s.tls)
+  sess := #cast(*tls.Session, s.tls)
   sent: usize = 0
   for sent < data.len {
-    n := try tls13.write(sess, data[sent..])
+    n := try tls.write(sess, data[sent..])
     if n == 0 { fail .System(0) }
     sent += n
   }
@@ -145,7 +145,7 @@ pub fn tls_stream_write_all(s: *DoorStream, data: []const u8) !io.IoErr {
 
 pub fn tls_stream_close_notify(s: *DoorStream) {
   if s.tls != nil {
-    tls13.close_notify(#cast(*tls13.Session, s.tls)) catch {}
+    tls.close_notify(#cast(*tls.Session, s.tls)) catch {}
   }
 }
 

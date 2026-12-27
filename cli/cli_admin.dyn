@@ -597,25 +597,41 @@ fn cmd_connector(args: []const str) i32 in region {
 }
 
 // The connector token, from a 0600 file or an environment variable, never from argv.
-fn read_connector_token(args: []const str) str in region {
+fn read_connector_token(args: []const str) str in region out {
   if has_flag(args, "--token") {
     console.eprintln("error: connector tokens are never accepted on the command line; use DOOR_CONNECTOR_TOKEN or --token-file FILE")
     return ""
   }
   file := find_flag(args, "--token-file", "")
   if file.len > 0 {
-    md := fs.metadata(file) catch {
+    f := core.open_file_jailed(file) catch {
       console.eprintln("error: cannot read --token-file '{}'", file)
+      return ""
+    }
+    defer fs.close(&f)
+    md := fs.file_metadata(&f) catch {
+      console.eprintln("error: cannot read --token-file '{}'", file)
+      return ""
+    }
+    if !fs.is_file(md) {
+      console.eprintln("error: --token-file '{}' must be a regular file", file)
       return ""
     }
     if (md.mode & 63) != 0 {
       console.eprintln("error: --token-file '{}' is readable or writable by group/others; chmod 600 it", file)
       return ""
     }
-    raw := fs.read_text_bounded(file, 4096) catch ""
-    t := strings.trim(raw)
-    if t.len == 0 { console.eprintln("error: --token-file '{}' is empty", file) }
-    return t
+    region sec(label: "door.cli.connector_token", limit: 32 * 1024, zero_on_exit: true) {
+      raw := fs.read_contents(&f, 4096) catch []
+      t := strings.trim(#cast(str, raw))
+      if t.len == 0 {
+        console.eprintln("error: --token-file '{}' is empty", file)
+        return ""
+      }
+      in out {
+        return #clone(t)
+      }
+    }
   }
   t := env_or("DOOR_CONNECTOR_TOKEN", "")
   if t.len == 0 { console.eprintln("error: no connector token: set DOOR_CONNECTOR_TOKEN or pass --token-file FILE (mode 0600)") }
@@ -659,7 +675,7 @@ fn cmd_connector_run(args: []const str) i32 in region {
     token: token,
     allow: allow,
     use_tls: !insecure,
-    tls_opts: core.get_client_tls_options().*,
+    tls_opts: core.get_client_tls_options(),
     max_backoff_secs: max_backoff,
     client_tunnels: cts.items,
   })
@@ -684,7 +700,7 @@ fn cmd_connector_run(args: []const str) i32 in region {
   atomic.store_u32(&sig_ctx.done, 0, atomic.SeqCst)
   sig_th: *posix.Thread = nil
   if sig_watch.active {
-    sig_th = posix.spawn<ConnectorSignalCtx>(connector_signal_loop, &sig_ctx, .{ stack_size: 128 * 1024 }) catch nil
+    sig_th = core.spawn_borrowed(connector_signal_loop, &sig_ctx, 128 * 1024) catch nil
   }
   rc := core.run_connector(agent)
   atomic.store_u32(&sig_ctx.done, 1, atomic.SeqCst)

@@ -1,9 +1,19 @@
 #target(kernel: linux)
-// SIGPIPE handling on Linux (direct libc signal).
+// SIGPIPE handling on Linux via direct rt_sigaction syscall (no #raw / libc FFI).
 
-extern fn c_signal "signal"(sig: i32, handler: usize) usize
+use "std/os/linux/sys"
+
+// Kernel struct sigaction for SIG_IGN: handler at offset 0 followed by zeroed flags/restorer/mask
+// (valid on x86_64, aarch64, and riscv64 when flags == 0 and handler == SIG_IGN).
+struct KernelSigaction {
+  handler: usize,
+  flags: usize,
+  restorer: usize,
+  mask: u64,
+}
 
 // SIGPIPE (13 on Linux and macOS) ignored: writing to a vanished peer then fails with EPIPE.
 pub fn ignore_sigpipe() {
-  _ = c_signal(13, 1) // SIGPIPE = 13, SIG_IGN = 1
+  act := KernelSigaction{ handler: 1 } // SIG_IGN = 1
+  _ = sys.syscall4(sys.RtSigaction, 13, &act, 0, 8)
 }
