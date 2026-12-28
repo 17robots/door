@@ -395,7 +395,7 @@ pub fn open_file_jailed(path: str) fs.File!io.IoErr {
     }
     base = path[slash + 1..]
   }
-  return try fs.open_in(fs.Root{ path: dir }, base)
+  return try fs.open_in(.{ path: dir }, base)
 }
 
 // Reads `path` (bounded by `max_bytes`) through kernel-jailed `fs.read_in`.
@@ -412,7 +412,7 @@ pub fn read_file_jailed(path: str, max_bytes: usize) []u8!io.IoErr in region {
     }
     base = path[slash + 1..]
   }
-  return try fs.read_in(fs.Root{ path: dir }, base, max_bytes)
+  return try fs.read_in(.{ path: dir }, base, max_bytes)
 }
 
 pub fn write_starter_config(path: str) u8 {

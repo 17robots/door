@@ -313,7 +313,7 @@ fn cmd_ssh(args: []const str) i32 in region {
   }
 
   console.eprintln("door ssh: {} -> 127.0.0.1:{} (session={})", dest.target, eph.port, auth.session_id)
-  child := process.spawn(ssh_path, ssh_argv, process.Options{}) catch {
+  child := process.spawn(ssh_path, ssh_argv, .{}) catch {
     console.eprintln("error: failed to launch '{}'", ssh_path)
     return 1
   }
