@@ -36,6 +36,7 @@ pub struct DoorServerConfig {
   port: u16,
   tunnel_port: u16,
   enable_ui: bool,
+  dev_mode: bool,
   dial_ca_pubkey: str,
   // `roles { ... subjects }` from door.dcf; grants roles to dial-cert subjects.
   roles: []RoleSpec,
@@ -105,6 +106,7 @@ nocopy struct DoorServerState {
   connector_port: u16,
   tunnel_port: u16,
   enable_ui: bool,
+  dev_mode: bool,
   dial_ca_pubkey: str,
   roles: []RoleSpec,
   lock: sq.Gate,
@@ -440,14 +442,14 @@ fn d_web_ui_suite(res: *http.Response, _req: *const http.Request, st: *DoorServe
     return
   }
   region req_mem(label: "door.http.web_ui_suite", limit: 64 * 1024) {
-    links := kit.suite_links_from_env()
+    links := kit.suite_links_from_env_or_dev(st.dev_mode)
     try send_json(res, 200, kit.suite_links_json(&links))
   }
 }
 
 fn d_health(res: *http.Response, _req: *const http.Request, st: *DoorServerState) !io.IoErr {
   region req_mem(label: "door.http.health", limit: 64 * 1024) {
-    links := kit.suite_links_from_env()
+    links := kit.suite_links_from_env_or_dev(st.dev_mode)
     w := json.region_writer(256)
     json.object_begin(&w)
     json.field(&w, "status", "ok")
@@ -532,6 +534,7 @@ pub fn serve_door(store: *DoorStore, cfg: *const DoorServerConfig) !io.IoErr {
       tunnel_port: cfg.tunnel_port,
       connector_port: cfg.connector_port,
       enable_ui: cfg.enable_ui,
+      dev_mode: cfg.dev_mode,
       dial_ca_pubkey: cfg.dial_ca_pubkey,
       roles: cfg.roles,
       lock: sq.gate(),

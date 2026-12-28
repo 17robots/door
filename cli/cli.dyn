@@ -1,8 +1,9 @@
-// door CLI: dispatch, usage, shared flag/env helpers, suggestions, and local config/meta commands.
+// door CLI: dispatch, usage, shared flag/env helpers, suggestions, completions, and local config/meta commands.
 // Subcommands live in cli_admin.dyn (`server`, `targets`, `sessions`, `requests`, `token`,
-// `connector`, `audit`), cli_connect.dyn (`connect`, `ssh`, `proxy`), and cli_context.dyn
-// (`login`, `context`).
+// `connector`, `audit`), cli_connect.dyn (`connect`, `ssh`, `ssh-config`, `proxy`, `exec`, `open`),
+// and cli_context.dyn (`login`, `logout`, `whoami`, `doctor`, `context`).
 
+use json "core/encoding/json"
 use "core/parse"
 use "core/strings"
 use "std/console"
@@ -18,6 +19,9 @@ const SelfUpdateMinSigned: str = "0.8.1"
 pub const ClientValueFlags: []const str = [
   "--server",
   "--token",
+  "--token-file",
+  "--token-env",
+  "--admin-token-file",
   "--cert",
   "--ca",
   "--pin",
@@ -27,6 +31,7 @@ pub const ClientValueFlags: []const str = [
   "--udp-idle",
   "--dial-addr",
   "--dial-token",
+  "--dial-token-file",
   "--subject",
   "--cert-ttl",
   "--wait",
@@ -44,19 +49,230 @@ pub const ClientValueFlags: []const str = [
   "--gateway",
   "--allow",
   "--client-tunnels",
-  "--token-file",
   "--max-backoff",
+  "--config",
 ]
+
+pub const ClientGlobalFlagDefs: []const kit.FlagDef = [
+  .{ long: "--server", value_name: "URL", desc: "Gateway base URL", env_var: "DOOR_ADDR" },
+  .{ long: "--token", value_name: "TOKEN", desc: "Bearer token", env_var: "DOOR_TOKEN" },
+  .{ long: "--token-file", value_name: "FILE", desc: "Read bearer token from mode-0600 file" },
+  .{ long: "--token-env", value_name: "VAR", desc: "Read bearer token from environment variable" },
+  .{ long: "--cert", value_name: "FILE", desc: "Dial Ed25519 access certificate file", env_var: "DOOR_CERT" },
+  .{ long: "--context", value_name: "NAME", desc: "Saved context name", env_var: "DOOR_CONTEXT" },
+  .{ long: "--ca", value_name: "FILE", desc: "CA bundle for https:// gateways", env_var: "DOOR_CA" },
+  .{ long: "--pin", value_name: "HASH", desc: "Pinned server SPKI SHA-256", env_var: "DOOR_PIN" },
+]
+
+pub const EmptyFlagDefs: []const kit.FlagDef = []
+
+pub const OutputFormatFlagDefs: []const kit.FlagDef = [
+  .{ long: "--table", desc: "Render human-readable table/summary" },
+  .{ long: "--json", desc: "Render JSON output" },
+]
+
+pub const ServerFlagDefs: []const kit.FlagDef = [
+  .{ long: "--config", value_name: "FILE", desc: "Declarative door.dcf config file" },
+  .{ long: "--bind", value_name: "ADDR", desc: "Listen address" },
+  .{ long: "--port", value_name: "PORT", desc: "HTTP API / Web UI port" },
+  .{ long: "--tunnel-port", value_name: "PORT", desc: "Tunnel data-plane port" },
+  .{ long: "--connector-port", value_name: "PORT", desc: "Connector hub port (0 disables)" },
+  .{ long: "--connector-heartbeat", value_name: "SECS", desc: "Connector heartbeat interval (1-300)" },
+  .{ long: "--state", value_name: "FILE", desc: "SQLite state database path" },
+  .{ long: "--tls-cert", value_name: "FILE", desc: "TLS certificate chain PEM", env_var: "DOOR_TLS_CERT" },
+  .{ long: "--tls-key", value_name: "FILE", desc: "TLS private key PEM", env_var: "DOOR_TLS_KEY" },
+  .{ long: "--admin-token", value_name: "TOKEN", desc: "Bootstrap admin token", env_var: "DOOR_ADMIN_TOKEN" },
+  .{ long: "--admin-token-file", value_name: "FILE", desc: "Read bootstrap admin token from mode-0600 file" },
+  .{ long: "--dial-addr", value_name: "URL", desc: "Dial server URL for CA public key fetch" },
+  .{ long: "--dial-ca-pubkey", value_name: "B64", desc: "Dial Ed25519 Root CA public key" },
+  .{ long: "--audit-anchor", value_name: "FILE", desc: "External audit chain head checkpoint file" },
+  .{ long: "--dev", desc: "Local development mode (dev admin token + Web UI)" },
+  .{ long: "--ui", desc: "Enable embedded Web UI" },
+  .{ long: "--no-ui", desc: "Disable embedded Web UI" },
+]
+
+pub const LoginFlagDefs: []const kit.FlagDef = [
+  .{ long: "--server", value_name: "URL", desc: "Gateway base URL" },
+  .{ long: "--token", value_name: "TOKEN", desc: "Bearer token" },
+  .{ long: "--token-file", value_name: "FILE", desc: "Read bearer token from mode-0600 file" },
+  .{ long: "--token-env", value_name: "VAR", desc: "Read bearer token from environment variable" },
+  .{ long: "--ca", value_name: "FILE", desc: "CA bundle path" },
+  .{ long: "--pin", value_name: "HASH", desc: "Pinned server SPKI SHA-256" },
+  .{ long: "--context", value_name: "NAME", desc: "Saved context name" },
+  .{ long: "--no-verify", desc: "Skip /v1/whoami check before saving" },
+]
+
+pub const LogoutFlagDefs: []const kit.FlagDef = [
+  .{ long: "--context", value_name: "NAME", desc: "Context name to remove" },
+]
+
+pub const DoctorFlagDefs: []const kit.FlagDef = [
+  .{ long: "--json", desc: "Output doctor report as JSON" },
+  .{ long: "--config", value_name: "FILE", desc: "Explicit door.dcf file to validate" },
+]
+
+pub const TargetsAddFlagDefs: []const kit.FlagDef = [
+  .{ long: "--protocol", value_name: "PROTO", desc: "Target protocol" },
+  .{ long: "--roles", value_name: "ROLES", desc: "Allowed roles CSV" },
+  .{ long: "--description", value_name: "TEXT", desc: "Target description" },
+  .{ long: "--max-session-secs", value_name: "SECS", desc: "Maximum session duration in seconds" },
+  .{ long: "--require-approval", desc: "Require JIT admin approval" },
+  .{ long: "--no-record", desc: "Disable session transcript recording" },
+  .{ long: "--via", value_name: "CONNECTORS", desc: "Comma-separated connector names" },
+  .{ long: "--table", desc: "Render human-readable summary" },
+  .{ long: "--json", desc: "Render JSON output" },
+]
+
+pub const ConnectFlagDefs: []const kit.FlagDef = [
+  .{ long: "--listen-port", value_name: "PORT", desc: "Local loopback port (0 for ephemeral)" },
+  .{ long: "--once", desc: "Serve a single connection and exit" },
+  .{ long: "--udp", desc: "Use UDP transport for tcp+udp targets" },
+  .{ long: "--udp-idle", value_name: "SECS", desc: "UDP peer idle timeout (1-3600)" },
+  .{ long: "--via-dial", desc: "Mint short-lived Ed25519 access cert from Dial" },
+  .{ long: "--dial-addr", value_name: "URL", desc: "Dial server URL" },
+  .{ long: "--dial-token", value_name: "TOKEN", desc: "Dial bearer token" },
+  .{ long: "--dial-token-file", value_name: "FILE", desc: "Read Dial bearer token from mode-0600 file" },
+  .{ long: "--subject", value_name: "SUBJECT", desc: "Access certificate subject" },
+  .{ long: "--cert-ttl", value_name: "SECS", desc: "Access certificate TTL in seconds" },
+  .{ long: "--reason", value_name: "TEXT", desc: "Audit/JIT session reason" },
+  .{ long: "--wait", value_name: "SECS", desc: "Max seconds to wait for JIT approval" },
+  .{ long: "--no-wait", desc: "Do not wait for JIT approval" },
+  .{ long: "--request", value_name: "ID", desc: "Attach to existing JIT request ID" },
+]
+
+pub const SshFlagDefs: []const kit.FlagDef = [
+  .{ long: "--user", short: "-l", value_name: "USER", desc: "SSH username" },
+  .{ long: "--ssh-bin", value_name: "PATH", desc: "Path or name of ssh binary" },
+  .{ long: "--via-dial", desc: "Mint short-lived Ed25519 access cert from Dial" },
+  .{ long: "--dial-addr", value_name: "URL", desc: "Dial server URL" },
+  .{ long: "--dial-token", value_name: "TOKEN", desc: "Dial bearer token" },
+  .{ long: "--dial-token-file", value_name: "FILE", desc: "Read Dial bearer token from mode-0600 file" },
+  .{ long: "--subject", value_name: "SUBJECT", desc: "Access certificate subject" },
+  .{ long: "--cert-ttl", value_name: "SECS", desc: "Access certificate TTL in seconds" },
+  .{ long: "--reason", value_name: "TEXT", desc: "Audit/JIT session reason" },
+  .{ long: "--wait", value_name: "SECS", desc: "Max seconds to wait for JIT approval" },
+  .{ long: "--no-wait", desc: "Do not wait for JIT approval" },
+  .{ long: "--request", value_name: "ID", desc: "Attach to existing JIT request ID" },
+]
+
+pub const ProxyExecFlagDefs: []const kit.FlagDef = [
+  .{ long: "--via-dial", desc: "Mint short-lived Ed25519 access cert from Dial" },
+  .{ long: "--dial-addr", value_name: "URL", desc: "Dial server URL" },
+  .{ long: "--dial-token", value_name: "TOKEN", desc: "Dial bearer token" },
+  .{ long: "--dial-token-file", value_name: "FILE", desc: "Read Dial bearer token from mode-0600 file" },
+  .{ long: "--subject", value_name: "SUBJECT", desc: "Access certificate subject" },
+  .{ long: "--cert-ttl", value_name: "SECS", desc: "Access certificate TTL in seconds" },
+  .{ long: "--reason", value_name: "TEXT", desc: "Audit/JIT session reason" },
+  .{ long: "--wait", value_name: "SECS", desc: "Max seconds to wait for JIT approval" },
+  .{ long: "--no-wait", desc: "Do not wait for JIT approval" },
+  .{ long: "--request", value_name: "ID", desc: "Attach to existing JIT request ID" },
+]
+
+pub const SshConfigFlagDefs: []const kit.FlagDef = [
+  .{ long: "--install", desc: "Install into ~/.ssh/config.d/door.conf" },
+]
+
+pub const OpenFlagDefs: []const kit.FlagDef = [
+  .{ long: "--print", desc: "Print URL without launching browser" },
+]
+
+pub const SessionRecordingFlagDefs: []const kit.FlagDef = [
+  .{ long: "--raw", desc: "Print decoded transcript" },
+  .{ long: "--json", desc: "Render JSON output" },
+]
+
+pub const RequestShowFlagDefs: []const kit.FlagDef = [
+  .{ long: "--peek", desc: "Inspect request without consuming grant" },
+  .{ long: "--table", desc: "Render human-readable summary" },
+  .{ long: "--json", desc: "Render JSON output" },
+]
+
+pub const TokenCreateFlagDefs: []const kit.FlagDef = [
+  .{ long: "--subject", value_name: "SUBJECT", desc: "Token subject identity" },
+  .{ long: "--roles", value_name: "ROLES", desc: "Comma-separated roles" },
+  .{ long: "--ttl", value_name: "SECS", desc: "Token lifetime in seconds" },
+  .{ long: "--no-expiry", desc: "Create non-expiring token" },
+  .{ long: "--table", desc: "Render human-readable summary" },
+  .{ long: "--json", desc: "Render JSON output" },
+]
+
+pub const ConnectorCreateFlagDefs: []const kit.FlagDef = [
+  .{ long: "--description", value_name: "TEXT", desc: "Connector description" },
+  .{ long: "--roles", value_name: "ROLES", desc: "Comma-separated client-tunnel roles" },
+  .{ long: "--table", desc: "Render human-readable summary" },
+  .{ long: "--json", desc: "Render JSON output" },
+]
+
+pub const ConnectorRunFlagDefs: []const kit.FlagDef = [
+  .{ long: "--gateway", value_name: "HOST:PORT", desc: "Gateway connector endpoint" },
+  .{ long: "--allow", value_name: "RULES", desc: "Allowed upstream targets" },
+  .{ long: "--client-tunnels", value_name: "SPECS", desc: "Local loopback client tunnel specs" },
+  .{ long: "--token-file", value_name: "FILE", desc: "Read connector token from mode-0600 file" },
+  .{ long: "--ca", value_name: "FILE", desc: "CA bundle for gateway TLS" },
+  .{ long: "--pin", value_name: "HASH", desc: "Pinned gateway SPKI SHA-256" },
+  .{ long: "--max-backoff", value_name: "SECS", desc: "Max reconnect backoff in seconds" },
+  .{ long: "--insecure-dev", desc: "Allow plain TCP connector link (dev only)" },
+]
+
+pub const AuditFlagDefs: []const kit.FlagDef = [
+  .{ long: "--verify", desc: "Verify SHA-256 audit hash chain" },
+  .{ long: "--table", desc: "Render human-readable table/summary" },
+  .{ long: "--json", desc: "Render JSON output" },
+]
+
+pub const AuditReanchorFlagDefs: []const kit.FlagDef = [
+  .{ long: "--confirm", value_name: "HASH", desc: "Confirm current audit chain head hash" },
+  .{ long: "--table", desc: "Render human-readable summary" },
+  .{ long: "--json", desc: "Render JSON output" },
+]
+
+// Strictly validates flags for a subcommand via kit/cli.dyn, rejecting unknown flags
+// with exit_code 2 and Levenshtein "did you mean" suggestions.
+pub fn parse_cmd_flags(
+  args: []const str,
+  cmd_flags: []const kit.FlagDef,
+  include_client_globals: bool,
+) kit.ParsedFlags in region {
+  if include_client_globals {
+    return kit.parse_flags_with_globals(args, cmd_flags, ClientGlobalFlagDefs)
+  }
+  return kit.parse_flags(args, cmd_flags)
+}
+
+fn validate_cmd_flags(
+  args: []const str,
+  cmd_flags: []const kit.FlagDef,
+  include_client_globals: bool,
+) kit.ParsedFlags in region {
+  parsed := parse_cmd_flags(args, cmd_flags, include_client_globals)
+  if parsed.version {
+    parsed.ok = false
+    parsed.exit_code = 2
+    parsed.error = "unknown flag '--version' (use `door --version` or `door version`)"
+    console.eprintln("{}", kit.format_error(parsed.error, kit.use_color(2)))
+    return parsed
+  }
+  if !parsed.ok {
+    console.eprintln("{}", kit.format_error(parsed.error, kit.use_color(2)))
+  }
+  return parsed
+}
 
 pub const KnownCommands: []const str = [
   "init",
   "server",
   "login",
+  "logout",
+  "whoami",
+  "doctor",
   "context",
   "targets",
   "connect",
   "ssh",
+  "ssh-config",
   "proxy",
+  "exec",
+  "open",
   "connector",
   "sessions",
   "requests",
@@ -106,9 +322,7 @@ pub struct DoubleDashSplit {
 // Splits `args` at the first `--` separator. When absent, `after` is empty.
 pub fn split_double_dash(args: []const str) DoubleDashSplit {
   for i in 0..args.len {
-    if args[i] == "--" {
-      return .{ before: args[..i], after: args[i + 1..] }
-    }
+    if args[i] == "--" { return .{ before: args[..i], after: args[i + 1..] } }
   }
   empty: []const str
   return .{ before: args, after: empty }
@@ -162,61 +376,22 @@ pub fn want_raw_recording(args: []const str, stdout_is_tty: bool) bool {
   return stdout_is_tty
 }
 
-fn ascii_lower(c: u8) u8 {
-  if c >= 'A' && c <= 'Z' { return c + 32 }
-  return c
-}
-
-// Levenshtein edit distance (ASCII case-insensitive) for "did you mean" command suggestions.
-pub fn levenshtein(a: str, b: str) usize {
-  m := a.len
-  n := b.len
-  if m == 0 { return n }
-  if n == 0 { return m }
-  region scratch(label: "door.cli.levenshtein", limit: 64 * 1024) {
-    prev := #alloc([]usize, n + 1)
-    curr := #alloc([]usize, n + 1)
-    for j in 0..n + 1 { prev[j] = j }
-    for i in 0..m {
-      curr[0] = i + 1
-      ca := ascii_lower(a[i])
-      for j in 0..n {
-        cost: usize = 1
-        if ca == ascii_lower(b[j]) { cost = 0 }
-        del := prev[j + 1] + 1
-        ins := curr[j] + 1
-        sub := prev[j] + cost
-        best := del
-        if ins < best { best = ins }
-        if sub < best { best = sub }
-        curr[j + 1] = best
-      }
-      for j in 0..n + 1 { prev[j] = curr[j] }
-    }
-    return prev[n]
-  }
-}
-
 // Returns the closest known command name when within edit distance threshold, else "".
 pub fn suggest_command(input: str) str {
-  if input.len == 0 { return "" }
-  max_dist: usize = 2
-  if input.len <= 2 {
-    max_dist = 1
-  } else if input.len >= 7 {
-    max_dist = 3
-  }
-  best_cmd := ""
-  best_dist: usize = max_dist + 1
-  for c in KnownCommands {
-    d := levenshtein(input, c)
-    if d < best_dist {
-      best_dist = d
-      best_cmd = c
-    }
-  }
-  if best_dist <= max_dist { return best_cmd }
-  return ""
+  return kit.did_you_mean(input, KnownCommands)
+}
+
+fn door_schema_files() [1]kit.SchemaFile {
+  return [
+    .{ rel_path: "config.schema.dcf", content: schemas.ConfigSchemaSrc },
+  ]
+}
+
+// Auto-installs embedded DCF schemas and registers the `$door` prefix for `dcf lsp`
+// when missing or after a version bump. Silent on failure so startup never aborts.
+fn ensure_door_schemas() {
+  files := door_schema_files()
+  kit.ensure_schemas("door", core.door_version(), files[..])
 }
 
 fn resolve_cert_b64(args: []const str) str in region out {
@@ -244,19 +419,7 @@ pub fn run(args: []const str) i32 in region {
   // `--help` / `-h` on any subcommand prints its usage and exits before any side effect
   // (no state DB, no listener, no gateway call). self-update has its own --help.
   if cmd == "help" && rest.len > 0 && print_command_usage(rest[0]) { return 0 }
-  if wants_help(rest) && cmd != "self-update" && cmd != "schemas" && cmd != "completions" && print_command_usage(cmd) { return 0 }
-  // A peer that vanishes mid-write (OpenSSL writes with plain send) must be an error, not a signal.
-  core.ignore_sigpipe()
-  // How every client command checks the gateway's TLS certificate (https:// servers).
-  if cmd != "login" {
-    topts := core.ClientTlsOpts{ ca_file: resolve_ca(rest) }
-    pin := resolve_pin(rest)
-    if pin.len > 0 && !core.parse_tls_pin(&topts, pin) {
-      console.eprintln("error: --pin / DOOR_PIN must be sha256:<64 hex digits> (the SHA-256 of the server certificate's public key)")
-      return 2
-    }
-    core.set_client_tls_options(topts)
-  }
+  if wants_help(rest) && cmd != "self-update" && cmd != "schemas" && cmd != "completions" && cmd != "__complete" && print_command_usage(cmd) { return 0 }
   if cmd == "help" || cmd == "-h" || cmd == "--help" {
     print_usage()
     return 0
@@ -265,16 +428,45 @@ pub fn run(args: []const str) i32 in region {
     console.println("door {}", core.door_version())
     return 0
   }
+  // A peer that vanishes mid-write (OpenSSL writes with plain send) must be an error, not a signal.
+  core.ignore_sigpipe()
+  // How every client command checks the gateway's TLS certificate (https:// servers).
+  is_offline_cmd := cmd == "login" || cmd == "logout" || cmd == "init" || cmd == "validate" ||
+    cmd == "context" || cmd == "schemas" || cmd == "completions" || cmd == "self-update" || cmd == "server"
+  if !is_offline_cmd {
+    ca_file := ""
+    pin := ""
+    if cmd == "connector" && rest.len > 0 && rest[0] == "run" {
+      ca_file = find_flag(rest, "--ca", env_or("DOOR_CA", ""))
+      pin = find_flag(rest, "--pin", env_or("DOOR_PIN", ""))
+    } else {
+      ca_file = resolve_ca(rest)
+      pin = resolve_pin(rest)
+    }
+    topts := core.ClientTlsOpts{ ca_file: ca_file }
+    if pin.len > 0 && !core.parse_tls_pin(&topts, pin) {
+      if cmd == "__complete" { return 0 }
+      console.eprintln("error: --pin / DOOR_PIN must be sha256:<64 hex digits> (the SHA-256 of the server certificate's public key)")
+      return 2
+    }
+    core.set_client_tls_options(topts)
+  }
   case cmd {
     "self-update" => return kit.run_self_update("17robots/door", "door", core.door_version(), SelfUpdateMinSigned, rest, "Restart running door servers to pick up the new binary.")
     "init" => return cmd_init(rest)
     "server" => return cmd_server(rest)
     "login" => return cmd_login(rest)
+    "logout" => return cmd_logout(rest)
+    "whoami" => return cmd_whoami(rest)
+    "doctor" => return cmd_doctor(rest)
     "context" => return cmd_context(rest)
     "targets" => return cmd_targets(rest)
     "connect" => return cmd_connect(rest)
     "ssh" => return cmd_ssh(rest)
+    "ssh-config" => return cmd_ssh_config(rest)
     "proxy" => return cmd_proxy(rest)
+    "exec" => return cmd_exec(rest)
+    "open" => return cmd_open(rest)
     "sessions" => return cmd_sessions(rest)
     "requests" => return cmd_requests(rest)
     "token" => return cmd_token(rest)
@@ -283,6 +475,7 @@ pub fn run(args: []const str) i32 in region {
     "schemas" => return cmd_schemas(rest)
     "validate" => return cmd_validate(rest)
     "completions" => return cmd_completions(rest)
+    "__complete" => return cmd_complete_helper(rest)
     _ => {
       console.eprintln("error: unknown command '{}'", cmd)
       hint := suggest_command(cmd)
@@ -296,35 +489,43 @@ pub fn run(args: []const str) i32 in region {
 }
 
 pub fn top_usage_text() str in region {
-  b := strings.make_builder(1536)
+  b := strings.make_builder(2048)
   strings.push(&b, strings.format("door {} — Zero-Trust Identity-Aware Access Gateway (SSH/DB/TCP/HTTP)\n", core.door_version()))
   strings.push(&b, "\n")
   strings.push(&b, "Usage:\n")
-  strings.push(&b, "  door init      [door.dcf]\n")
-  strings.push(&b, "  door server    [--config door.dcf] [--port 9200] [--tunnel-port 9202] [--connector-port 9203] [--tls-cert C --tls-key K] [--dial-addr URL] [--audit-anchor FILE] [--dev] [--ui|--no-ui]\n")
-  strings.push(&b, "  door login     [--server URL] [--token TOKEN] [--ca PATH] [--pin HASH] [--context NAME] [--no-verify]\n")
-  strings.push(&b, "  door context   list [--table|--json] | use <name> | rm <name> | current\n")
-  strings.push(&b, "  door targets   list [--table|--json] | add <name> <host:port> [--via c1,c2] ... | rm <name>\n")
-  strings.push(&b, "  door connect   <target> [--listen-port 19222] [--once] [--udp] [--udp-idle 60] [--via-dial] [--reason TEXT] [--cert FILE] [--wait 300|--no-wait] [--request ID]\n")
-  strings.push(&b, "  door ssh       [user@]<target> [--reason TEXT] [-- <ssh-args...>]\n")
-  strings.push(&b, "  door proxy     <target> [--reason TEXT]   (OpenSSH ProxyCommand: ProxyCommand door proxy %h)\n")
-  strings.push(&b, "  door connector create <name> [--roles R] | list [--table|--json] | revoke <name> | roles <name> [R1,R2]\n")
-  strings.push(&b, "  door connector run --gateway HOST:9203 --allow [udp:]CIDR|HOST:PORTS,... [--client-tunnels [udp:]TARGET=127.0.0.1:PORT,...] [--token-file F] [--insecure-dev]\n")
-  strings.push(&b, "  door sessions  list [--table|--json] | kill <id> | recording <id> [--raw|--json]\n")
-  strings.push(&b, "  door requests  list [--table|--json] | show <id> [--peek] | approve <id> | deny <id>\n")
-  strings.push(&b, "  door token     create [--subject S] [--roles R] [--ttl SECS|--no-expiry] | list [--table|--json] | revoke <id>\n")
-  strings.push(&b, "  door audit     [--verify] | reanchor --confirm <head_hash>\n")
-  strings.push(&b, "  door validate  <door.dcf>\n")
-  strings.push(&b, "  door schemas   [DIR]\n")
+  strings.push(&b, "  door init       [door.dcf]\n")
+  strings.push(&b, "  door server     [--config door.dcf] [--port 9200] [--tunnel-port 9202] [--connector-port 9203] [--tls-cert C --tls-key K] [--admin-token-file F] [--dial-addr URL] [--audit-anchor FILE] [--dev] [--ui|--no-ui]\n")
+  strings.push(&b, "  door login      [--server URL] [--token TOKEN | --token-file FILE | --token-env VAR] [--ca PATH] [--pin HASH] [--context NAME] [--no-verify]\n")
+  strings.push(&b, "  door logout     [context]\n")
+  strings.push(&b, "  door whoami     [--table|--json]\n")
+  strings.push(&b, "  door doctor     [--config door.dcf] [--json]\n")
+  strings.push(&b, "  door context    list [--table|--json] | use <name> | rm <name> | current\n")
+  strings.push(&b, "  door targets    list [--table|--json] | add <name> <host:port> [--via c1,c2] ... | rm <name>\n")
+  strings.push(&b, "  door connect    <target> [--listen-port 19222|0] [--once] [--udp] [--udp-idle 60] [--via-dial] [--dial-token-file F] [--reason TEXT] [--cert FILE] [--wait 300|--no-wait] [--request ID]\n")
+  strings.push(&b, "  door ssh        [user@]<target> [--reason TEXT] [-- <ssh-args...>]\n")
+  strings.push(&b, "  door ssh-config [--install]\n")
+  strings.push(&b, "  door proxy      <target> [--reason TEXT]   (OpenSSH ProxyCommand: ProxyCommand door proxy %h)\n")
+  strings.push(&b, "  door exec       <target> [--reason TEXT] -- <cmd...>\n")
+  strings.push(&b, "  door open       <http-target> [--print]\n")
+  strings.push(&b, "  door connector  create <name> [--roles R] | list [--table|--json] | revoke <name> | roles <name> [R1,R2]\n")
+  strings.push(&b, "  door connector  run --gateway HOST:9203 --allow [udp:]CIDR|HOST:PORTS,... [--client-tunnels [udp:]TARGET=127.0.0.1:PORT,...] [--token-file F] [--insecure-dev]\n")
+  strings.push(&b, "  door sessions   list [--table|--json] | kill <id> | recording <id> [--raw|--json]\n")
+  strings.push(&b, "  door requests   list [--table|--json] | show <id> [--peek] | approve <id> | deny <id>\n")
+  strings.push(&b, "  door token      create [--subject S] [--roles R] [--ttl SECS|--no-expiry] | list [--table|--json] | revoke <id>\n")
+  strings.push(&b, "  door audit      [--verify] | reanchor --confirm <head_hash>\n")
+  strings.push(&b, "  door validate   [door.dcf]\n")
+  strings.push(&b, "  door schemas    [DIR]\n")
   strings.push(&b, "  door completions <bash|zsh|fish>\n")
   strings.push(&b, "  door self-update [VERSION] [--check] [--force]\n")
-  strings.push(&b, "  door version   (-V, --version)\n")
+  strings.push(&b, "  door version    (-V, --version)\n")
   strings.push(&b, "\n")
   strings.push(&b, "Global client options (flags override env vars, which override ~/.door/config.dcf):\n")
   strings.push(&b, "  --server URL       | DOOR_ADDR     Gateway base URL (default: http://127.0.0.1:9200)\n")
   strings.push(&b, "  --token TOKEN      | DOOR_TOKEN    Bearer token for gateway authentication\n")
+  strings.push(&b, "  --token-file FILE                  Read bearer token from a mode-0600 file\n")
+  strings.push(&b, "  --token-env VAR                    Read bearer token from environment variable VAR\n")
   strings.push(&b, "  --context NAME     | DOOR_CONTEXT  Saved context name from ~/.door/config.dcf\n")
-  strings.push(&b, "  --table / --json                   Output format for list commands (TTY: table, piped: JSON)\n")
+  strings.push(&b, "  --table / --json                   Output format (TTY: human summary/table, piped: JSON)\n")
   strings.push(&b, "  --ca FILE          | DOOR_CA       CA bundle for https:// gateways (default: system roots)\n")
   strings.push(&b, "  --pin sha256:HEX   | DOOR_PIN      Pinned server SPKI SHA-256 for https:// gateways\n")
   return strings.text(&b)
@@ -348,24 +549,48 @@ pub fn command_usage_text(cmd: str) str in region {
     return "usage: door init [door.dcf]\n\nCreates a minimal starter door.dcf with an admin role and a sample HTTP target.\nRefuses to overwrite an existing file.\n"
   }
   if cmd == "server" {
-    b := strings.make_builder(512)
+    b := strings.make_builder(640)
     strings.push(&b, "usage: door server [--config door.dcf] [--bind 127.0.0.1] [--port 9200] [--tunnel-port 9202]\n")
     strings.push(&b, "                   [--connector-port 9203 (0 disables)] [--connector-heartbeat 10] [--state .door/gateway.db]\n")
-    strings.push(&b, "                   [--tls-cert C --tls-key K] [--admin-token T | DOOR_ADMIN_TOKEN] [--dial-addr URL]\n")
-    strings.push(&b, "                   [--dial-ca-pubkey B64] [--audit-anchor FILE] [--dev] [--ui|--no-ui]\n")
+    strings.push(&b, "                   [--tls-cert C --tls-key K] [--admin-token T | --admin-token-file F | DOOR_ADMIN_TOKEN]\n")
+    strings.push(&b, "                   [--dial-addr URL] [--dial-ca-pubkey B64] [--audit-anchor FILE] [--dev] [--ui|--no-ui]\n")
     strings.push(&b, "\n")
     strings.push(&b, "Runs the gateway: HTTP API, tunnel port and connector port. Creates the state DB if missing.\n")
-    strings.push(&b, "--dev sets the dev admin token and auto-enables the Web UI (pass --no-ui to disable it).\n")
+    strings.push(&b, "When --config is omitted and ./door.dcf exists in the current directory, it is loaded automatically.\n")
+    strings.push(&b, "--dev sets the dev admin token, enables the Web UI, and links sibling localhost dev portals.\n")
     return strings.text(&b)
   }
   if cmd == "login" {
     b := strings.make_builder(512)
-    strings.push(&b, "usage: door login [--server URL] [--token TOKEN] [--ca PATH] [--pin sha256:HEX] [--context NAME] [--no-verify]\n")
+    strings.push(&b, "usage: door login [--server URL] [--token TOKEN | --token-file FILE | --token-env VAR]\n")
+    strings.push(&b, "                  [--ca PATH] [--pin sha256:HEX] [--context NAME] [--no-verify]\n")
     strings.push(&b, "\n")
     strings.push(&b, "Verifies credentials against GET /v1/whoami (unless --no-verify is passed) and saves a\n")
     strings.push(&b, "named connection context in ~/.door/config.dcf (mode 0600), setting it as active.\n")
-    strings.push(&b, "Subsequent CLI commands automatically use the active context whenever --server/DOOR_ADDR,\n")
-    strings.push(&b, "--token/DOOR_TOKEN, --ca/DOOR_CA, or --pin/DOOR_PIN are not explicitly provided.\n")
+    strings.push(&b, "Interactive bearer token prompts disable terminal echo via kit.read_secret.\n")
+    return strings.text(&b)
+  }
+  if cmd == "logout" {
+    b := strings.make_builder(256)
+    strings.push(&b, "usage: door logout [context]\n")
+    strings.push(&b, "\n")
+    strings.push(&b, "Removes the active (or named) saved context from ~/.door/config.dcf.\n")
+    return strings.text(&b)
+  }
+  if cmd == "whoami" {
+    b := strings.make_builder(256)
+    strings.push(&b, "usage: door whoami [--table|--json]\n")
+    strings.push(&b, "\n")
+    strings.push(&b, "Queries GET /v1/whoami on the active gateway and prints the caller's identity, roles, and auth mode.\n")
+    return strings.text(&b)
+  }
+  if cmd == "doctor" {
+    b := strings.make_builder(384)
+    strings.push(&b, "usage: door doctor [--config door.dcf] [--json]\n")
+    strings.push(&b, "\n")
+    strings.push(&b, "Diagnoses local Door CLI setup: version, dcf & $door schemas, ssh on PATH, door.dcf validity,\n")
+    strings.push(&b, "Dial client discovery, saved context permissions, TLS/pin settings, gateway /v1/health,\n")
+    strings.push(&b, "/v1/whoami authentication, and connector status.\n")
     return strings.text(&b)
   }
   if cmd == "context" {
@@ -388,14 +613,15 @@ pub fn command_usage_text(cmd: str) str in region {
     return strings.text(&b)
   }
   if cmd == "connect" {
-    b := strings.make_builder(768)
-    strings.push(&b, "usage: door connect <target> [--listen-port 19222] [--once] [--reason TEXT] [--wait 300|--no-wait] [--request ID]\n")
+    b := strings.make_builder(896)
+    strings.push(&b, "usage: door connect <target> [--listen-port 19222|0] [--once] [--reason TEXT] [--wait 300|--no-wait] [--request ID]\n")
     strings.push(&b, "                    [--udp] [--udp-idle 60]\n")
-    strings.push(&b, "                    [--cert FILE] [--via-dial] [--dial-addr URL] [--dial-token T] [--subject S] [--cert-ttl 300]\n")
+    strings.push(&b, "                    [--cert FILE] [--via-dial] [--dial-addr URL] [--dial-token T | --dial-token-file F] [--subject S] [--cert-ttl 300]\n")
     strings.push(&b, "\n")
     strings.push(&b, "Listens on 127.0.0.1:<listen-port> and carries every local connection over its own gateway\n")
-    strings.push(&b, "session until Ctrl-C. --once serves one connection and exits. Sessions on approval-gated\n")
-    strings.push(&b, "targets (JIT) always carry exactly one connection.\n")
+    strings.push(&b, "session until Ctrl-C. Pass --listen-port 0 to bind a free ephemeral port; if --listen-port is\n")
+    strings.push(&b, "omitted and default port 19222 is busy, door automatically falls back to a free ephemeral port.\n")
+    strings.push(&b, "--once serves one connection and exits. Approval-gated (JIT) sessions always carry one connection.\n")
     strings.push(&b, "\n")
     strings.push(&b, "UDP targets (protocol udp, or tcp+udp with --udp) listen on local UDP <listen-port>: each\n")
     strings.push(&b, "local peer (source address and port) gets its own session, closed after --udp-idle seconds\n")
@@ -403,18 +629,28 @@ pub fn command_usage_text(cmd: str) str in region {
     return strings.text(&b)
   }
   if cmd == "ssh" {
-    b := strings.make_builder(512)
+    b := strings.make_builder(640)
     strings.push(&b, "usage: door ssh [user@]<target> [--user USER] [--reason TEXT] [--wait 300|--no-wait] [--request ID]\n")
     strings.push(&b, "                [--cert FILE] [--via-dial] [--dial-addr URL] [--dial-token T] [--subject S] [--cert-ttl 300]\n")
     strings.push(&b, "                [-- <ssh-args...>]\n")
     strings.push(&b, "\n")
     strings.push(&b, "Authorizes a single audited Door session, binds an ephemeral local tunnel (127.0.0.1:0),\n")
-    strings.push(&b, "launches `ssh -p <port> [user@]127.0.0.1 [extra-args...]`, waits for ssh to exit, and tears\n")
-    strings.push(&b, "down the tunnel cleanly.\n")
+    strings.push(&b, "launches `ssh -o HostKeyAlias=<target> -p <port> [user@]127.0.0.1 [extra-args...]`, waits\n")
+    strings.push(&b, "for ssh to exit, and tears down the tunnel cleanly.\n")
     strings.push(&b, "\n")
     strings.push(&b, "Examples:\n")
     strings.push(&b, "  door ssh prod-bastion\n")
     strings.push(&b, "  door ssh ops@prod-bastion -- -L 5432:localhost:5432\n")
+    return strings.text(&b)
+  }
+  if cmd == "ssh-config" {
+    b := strings.make_builder(512)
+    strings.push(&b, "usage: door ssh-config [--install]\n")
+    strings.push(&b, "\n")
+    strings.push(&b, "Fetches SSH targets from the active gateway and outputs OpenSSH Host blocks using\n")
+    strings.push(&b, "`ProxyCommand door proxy <target>` and `HostKeyAlias <target>`.\n")
+    strings.push(&b, "With --install, writes ~/.ssh/config.d/door.conf (mode 0600) and idempotently prepends\n")
+    strings.push(&b, "`Include config.d/door.conf` at the top of ~/.ssh/config.\n")
     return strings.text(&b)
   }
   if cmd == "proxy" {
@@ -428,6 +664,30 @@ pub fn command_usage_text(cmd: str) str in region {
     strings.push(&b, "  # ~/.ssh/config\n")
     strings.push(&b, "  Host prod-*\n")
     strings.push(&b, "    ProxyCommand door proxy %h\n")
+    return strings.text(&b)
+  }
+  if cmd == "exec" {
+    b := strings.make_builder(640)
+    strings.push(&b, "usage: door exec <target> [--reason TEXT] [--wait 300|--no-wait] [--request ID]\n")
+    strings.push(&b, "                 [--cert FILE] [--via-dial] [--dial-addr URL] [--dial-token T] [--subject S] [--cert-ttl 300]\n")
+    strings.push(&b, "                 -- <cmd...>\n")
+    strings.push(&b, "\n")
+    strings.push(&b, "Opens an ephemeral local tunnel (127.0.0.1:0) to <target>, sets DOOR_LOCAL_HOST, DOOR_LOCAL_PORT,\n")
+    strings.push(&b, "DOOR_TARGET, and protocol-specific variables (PGHOST/PGPORT for postgres, REDISCLI_HOST/REDISCLI_PORT\n")
+    strings.push(&b, "for redis, MYSQL_HOST/MYSQL_TCP_PORT for mysql, DOOR_LOCAL_URL for http), runs <cmd...>, tears\n")
+    strings.push(&b, "down the tunnel on exit, and propagates the command's exit code.\n")
+    strings.push(&b, "\n")
+    strings.push(&b, "Examples:\n")
+    strings.push(&b, "  door exec prod-db -- psql -U app -c 'SELECT now()'\n")
+    strings.push(&b, "  door exec prod-redis -- redis-cli PING\n")
+    return strings.text(&b)
+  }
+  if cmd == "open" {
+    b := strings.make_builder(384)
+    strings.push(&b, "usage: door open <http-target> [--print]\n")
+    strings.push(&b, "\n")
+    strings.push(&b, "Prints the gateway Browser Web App Launcher URL (`/app/<target>/`) for an HTTP target and\n")
+    strings.push(&b, "opens it in your default browser when attached to a TTY (use --print to only print the URL).\n")
     return strings.text(&b)
   }
   if cmd == "sessions" {
@@ -456,10 +716,10 @@ pub fn command_usage_text(cmd: str) str in region {
     return strings.text(&b)
   }
   if cmd == "audit" {
-    return "usage: door audit [--verify] | reanchor --confirm <head_hash>\n"
+    return "usage: door audit [--verify] [--table|--json] | reanchor --confirm <head_hash>\n"
   }
   if cmd == "validate" {
-    return "usage: door validate <door.dcf>\n"
+    return "usage: door validate [door.dcf]\n\nValidates a door.dcf configuration file (auto-discovers door.dcf upward from the current directory when omitted).\n"
   }
   if cmd == "schemas" {
     return "usage: door schemas [DIR]   (writes the DCF schema under $HOME/.door/schemas or DIR)\n"
@@ -476,9 +736,7 @@ pub fn command_usage_text(cmd: str) str in region {
   if cmd == "version" || cmd == "--version" || cmd == "-V" {
     return "usage: door version | --version | -V\n"
   }
-  if cmd == "help" || cmd == "-h" || cmd == "--help" {
-    return top_usage_text()
-  }
+  if cmd == "help" || cmd == "-h" || cmd == "--help" { return top_usage_text() }
   return ""
 }
 
@@ -491,25 +749,19 @@ fn print_command_usage(cmd: str) bool in region {
 }
 
 fn cmd_init(args: []const str) i32 in region {
+  parsed := validate_cmd_flags(args, EmptyFlagDefs, false)
+  if !parsed.ok {
+    _ = print_command_usage("init")
+    return parsed.exit_code
+  }
+  if parsed.positionals.len > 1 {
+    console.eprintln("error: unexpected argument '{}'", parsed.positionals[1])
+    _ = print_command_usage("init")
+    return 2
+  }
   path: str = "door.dcf"
-  have_path := false
-  for a in args {
-    if a == "--help" || a == "-h" {
-      _ = print_command_usage("init")
-      return 0
-    }
-    if strings.starts_with(a, "-") {
-      console.eprintln("error: unknown flag '{}' for init", a)
-      _ = print_command_usage("init")
-      return 2
-    }
-    if have_path {
-      console.eprintln("error: unexpected argument '{}'", a)
-      _ = print_command_usage("init")
-      return 2
-    }
-    path = a
-    have_path = true
+  if parsed.positionals.len == 1 {
+    path = parsed.positionals[0]
   }
   rc := core.write_starter_config(path)
   if rc == core.InitExists {
@@ -520,121 +772,365 @@ fn cmd_init(args: []const str) i32 in region {
     console.eprintln("error: failed to write '{}'", path)
     return 1
   }
+  ensure_door_schemas()
   console.println("created {} — validate with `door validate {}` and start with `door server --dev --config {}`", path, path, path)
   return 0
 }
 
-fn cmd_completions(args: []const str) i32 {
+// Classifies the preceding tokens on a shell command line for dynamic completion:
+// returns "targets", "contexts", or "".
+pub fn classify_complete_tokens(tokens: []const str) str {
+  if tokens.len == 0 { return "" }
+  last := tokens[tokens.len - 1]
+  if last == "--context" { return "contexts" }
+
+  // Skip leading program name (`door` or path ending in `/door`).
+  start: usize = 0
+  if tokens[0] == "door" || strings.ends_with(tokens[0], "/door") {
+    start = 1
+  }
+  w0 := ""
+  w1 := ""
+  word_n: usize = 0
+  i := start
+  for i < tokens.len {
+    t := tokens[i]
+    if strings.starts_with(t, "-") {
+      if core.find_byte(t, '=') == t.len && is_value_flag(t, ClientValueFlags) && i + 1 < tokens.len {
+        i += 2
+      } else {
+        i += 1
+      }
+      continue
+    }
+    if word_n == 0 {
+      w0 = t
+    } else if word_n == 1 {
+      w1 = t
+    }
+    word_n += 1
+    i += 1
+  }
+  if word_n == 1 {
+    if w0 == "connect" || w0 == "ssh" || w0 == "proxy" || w0 == "exec" || w0 == "open" {
+      return "targets"
+    }
+    if w0 == "logout" { return "contexts" }
+    return ""
+  }
+  if word_n == 2 {
+    if w0 == "context" && (w1 == "use" || w1 == "rm") { return "contexts" }
+    if w0 == "targets" && w1 == "rm" { return "targets" }
+  }
+  return ""
+}
+
+fn print_dynamic_contexts() in region {
+  cfg := load_client_config_file(default_config_path())
+  for i in 0..cfg.contexts.len {
+    if cfg.contexts[i].name.len > 0 {
+      console.println("{}", cfg.contexts[i].name)
+    }
+  }
+}
+
+fn print_dynamic_targets(args: []const str) in region {
+  srv := resolve_server(args)
+  tok := resolve_token(args)
+  cert := resolve_cert_b64(args)
+  if tok.len == 0 && cert.len == 0 { return }
+  resp := core.door_api_request_timeout(srv, tok, cert, "GET", "/v1/targets", "", 2) catch { return }
+  if !resp.ok { return }
+  p := json.parse_borrowed_bytes(resp.body) catch { return }
+  arr := json.object_get(p, "targets")
+  if !json.is_array(arr) { return }
+  n := json.count(arr)
+  for i in 0..n {
+    it := json.at(arr, i)
+    name := json.get<str>(it, "name") catch ""
+    if core.valid_target_name(name) {
+      console.println("{}", name)
+    }
+  }
+}
+
+// Hidden helper invoked by generated shell completion scripts (`door __complete <kind>`).
+// Always exits 0 and never prints errors so tab-completion stays quiet when offline.
+fn cmd_complete_helper(args: []const str) i32 in region {
+  if args.len == 0 { return 0 }
+  kind := args[0]
+  if kind == "contexts" {
+    print_dynamic_contexts()
+    return 0
+  }
+  if kind == "targets" {
+    print_dynamic_targets(args[1..])
+    return 0
+  }
+  if kind == "fish-args" {
+    which := classify_complete_tokens(args[1..])
+    if which == "contexts" {
+      print_dynamic_contexts()
+    } else if which == "targets" {
+      print_dynamic_targets(args[1..])
+    }
+    return 0
+  }
+  return 0
+}
+
+struct CompletionExec {
+  exit_code: i32,
+  script: str,
+}
+
+fn run_door_completions_inner(shell: str, args: []const str, run_cli: bool) CompletionExec in region {
   spec := kit.CompletionSpec{
     tool: "door",
     commands: [
       .{ name: "init", desc: "Create a starter door.dcf configuration" },
-      .{ name: "server", desc: "Run the Door zero-trust access gateway" },
-      .{ name: "login", desc: "Authenticate and save a named gateway context" },
-      .{ name: "context", desc: "List, switch, or remove saved gateway contexts" },
-      .{ name: "targets", desc: "List, add, or remove access targets" },
-      .{ name: "connect", desc: "Open an audited local tunnel to a target" },
-      .{ name: "ssh", desc: "Open an ephemeral tunnel and launch ssh directly" },
-      .{ name: "proxy", desc: "Relay stdin/stdout over a tunnel (OpenSSH ProxyCommand)" },
-      .{ name: "connector", desc: "Manage or run outbound private-network connectors" },
-      .{ name: "sessions", desc: "List, kill, or inspect session recordings" },
-      .{ name: "requests", desc: "List, show, approve, or deny JIT access requests" },
-      .{ name: "token", desc: "Create, list, or revoke RBAC access tokens" },
-      .{ name: "audit", desc: "Inspect, verify, or reanchor the SHA-256 audit chain" },
+      .{
+        name: "server",
+        desc: "Run the Door zero-trust access gateway",
+        flags: [
+          "--config", "--bind", "--port", "--tunnel-port", "--connector-port",
+          "--connector-heartbeat", "--state", "--tls-cert", "--tls-key",
+          "--admin-token", "--admin-token-file", "--dial-addr", "--dial-ca-pubkey", "--audit-anchor",
+          "--dev", "--ui", "--no-ui",
+        ],
+      },
+      .{
+        name: "login",
+        desc: "Authenticate and save a named gateway context",
+        flags: ["--server", "--token", "--token-file", "--token-env", "--ca", "--pin", "--context", "--no-verify"],
+      },
+      .{
+        name: "logout",
+        desc: "Remove the active or named gateway context",
+        flags: ["--context"],
+      },
+      .{
+        name: "whoami",
+        desc: "Show the authenticated identity and roles",
+        flags: ["--table", "--json"],
+      },
+      .{
+        name: "doctor",
+        desc: "Check local config, schemas, Dial discovery, TLS, gateway health, and auth",
+        flags: ["--config", "--json"],
+      },
+      .{
+        name: "context",
+        desc: "List, switch, or remove saved gateway contexts",
+        subcommands: [
+          .{ name: "list", desc: "List saved contexts", flags: ["--table", "--json"] },
+          .{ name: "use", desc: "Switch active context" },
+          .{ name: "rm", desc: "Remove a saved context" },
+          .{ name: "current", desc: "Print active context name" },
+        ],
+      },
+      .{
+        name: "targets",
+        desc: "List, add, or remove access targets",
+        subcommands: [
+          .{ name: "list", desc: "List accessible targets", flags: ["--table", "--json"] },
+          .{
+            name: "add",
+            desc: "Register or update a target",
+            flags: [
+              "--protocol", "--roles", "--description", "--max-session-secs",
+              "--require-approval", "--no-record", "--via",
+            ],
+          },
+          .{ name: "rm", desc: "Remove a target" },
+        ],
+      },
+      .{
+        name: "connect",
+        desc: "Open an audited local tunnel to a target",
+        flags: [
+          "--listen-port", "--once", "--udp", "--udp-idle", "--via-dial",
+          "--dial-addr", "--dial-token", "--dial-token-file", "--subject", "--cert-ttl",
+          "--reason", "--cert", "--wait", "--no-wait", "--request",
+        ],
+      },
+      .{
+        name: "ssh",
+        desc: "Open an ephemeral tunnel and launch ssh directly",
+        flags: [
+          "--user", "-l", "--ssh-bin", "--via-dial", "--dial-addr",
+          "--dial-token", "--dial-token-file", "--subject", "--cert-ttl", "--reason",
+          "--cert", "--wait", "--no-wait", "--request",
+        ],
+      },
+      .{
+        name: "ssh-config",
+        desc: "Generate or install OpenSSH Host blocks for SSH targets",
+        flags: ["--install"],
+      },
+      .{
+        name: "proxy",
+        desc: "Relay stdin/stdout over a tunnel (OpenSSH ProxyCommand)",
+        flags: [
+          "--via-dial", "--dial-addr", "--dial-token", "--dial-token-file", "--subject",
+          "--cert-ttl", "--reason", "--cert", "--wait", "--no-wait", "--request",
+        ],
+      },
+      .{
+        name: "exec",
+        desc: "Run a command with an ephemeral local tunnel and env vars",
+        flags: [
+          "--via-dial", "--dial-addr", "--dial-token", "--dial-token-file", "--subject",
+          "--cert-ttl", "--reason", "--cert", "--wait", "--no-wait", "--request",
+        ],
+      },
+      .{
+        name: "open",
+        desc: "Open an HTTP target in your browser via /app/<target>/",
+        flags: ["--print"],
+      },
+      .{
+        name: "connector",
+        desc: "Manage or run outbound private-network connectors",
+        subcommands: [
+          .{ name: "create", desc: "Create a connector and mint its token", flags: ["--description", "--roles"] },
+          .{ name: "list", desc: "List connectors and status", flags: ["--table", "--json"] },
+          .{ name: "revoke", desc: "Revoke a connector token and cut tunnels" },
+          .{ name: "roles", desc: "Set or clear a connector's client-tunnel roles" },
+          .{
+            name: "run",
+            desc: "Run an outbound connector agent",
+            flags: [
+              "--gateway", "--allow", "--client-tunnels", "--token-file",
+              "--ca", "--pin", "--max-backoff", "--insecure-dev",
+            ],
+          },
+        ],
+      },
+      .{
+        name: "sessions",
+        desc: "List, kill, or inspect session recordings",
+        subcommands: [
+          .{ name: "list", desc: "List sessions", flags: ["--table", "--json"] },
+          .{ name: "kill", desc: "Terminate a live session" },
+          .{ name: "recording", desc: "Read a session transcript", flags: ["--raw", "--json"] },
+        ],
+      },
+      .{
+        name: "requests",
+        desc: "List, show, approve, or deny JIT access requests",
+        subcommands: [
+          .{ name: "list", desc: "List JIT requests", flags: ["--table", "--json"] },
+          .{ name: "show", desc: "Inspect one JIT request", flags: ["--peek"] },
+          .{ name: "approve", desc: "Approve a pending JIT request" },
+          .{ name: "deny", desc: "Deny or revoke a JIT request" },
+        ],
+      },
+      .{
+        name: "token",
+        desc: "Create, list, or revoke RBAC access tokens",
+        subcommands: [
+          .{ name: "create", desc: "Mint a scoped RBAC token", flags: ["--subject", "--roles", "--ttl", "--no-expiry"] },
+          .{ name: "list", desc: "List minted tokens", flags: ["--table", "--json"] },
+          .{ name: "revoke", desc: "Revoke a token and cut its tunnels" },
+        ],
+      },
+      .{
+        name: "audit",
+        desc: "Inspect, verify, or reanchor the SHA-256 audit chain",
+        flags: ["--verify", "--table", "--json"],
+        subcommands: [
+          .{ name: "reanchor", desc: "Reanchor the audit head checkpoint", flags: ["--confirm"] },
+        ],
+      },
       .{ name: "validate", desc: "Validate a door.dcf configuration file" },
       .{ name: "schemas", desc: "Write DCF schemas for editor LSP support" },
-      .{ name: "completions", desc: "Generate bash, zsh, or fish shell completions" },
-      .{ name: "self-update", desc: "Upgrade door to the latest signed release" },
+      .{
+        name: "completions",
+        desc: "Generate bash, zsh, or fish shell completions",
+        subcommands: [
+          .{ name: "bash", desc: "Bash completion script" },
+          .{ name: "zsh", desc: "Zsh completion script" },
+          .{ name: "fish", desc: "Fish completion script" },
+        ],
+      },
+      .{ name: "self-update", desc: "Upgrade door to the latest signed release", flags: ["--check", "--force"] },
       .{ name: "version", desc: "Print the door version" },
       .{ name: "help", desc: "Show help for door or a subcommand" },
     ],
     flags: [
-      "--config",
-      "--bind",
-      "--port",
-      "--tunnel-port",
-      "--connector-port",
-      "--connector-heartbeat",
-      "--state",
-      "--tls-cert",
-      "--tls-key",
-      "--admin-token",
-      "--dial-addr",
-      "--dial-ca-pubkey",
-      "--audit-anchor",
-      "--dev",
-      "--ui",
-      "--no-ui",
       "--server",
       "--token",
+      "--token-file",
+      "--token-env",
       "--context",
-      "--no-verify",
-      "--cert",
       "--ca",
       "--pin",
-      "--protocol",
-      "--roles",
-      "--description",
-      "--max-session-secs",
-      "--require-approval",
-      "--no-record",
-      "--via",
-      "--peek",
       "--table",
       "--json",
-      "--raw",
-      "--listen-port",
-      "--once",
-      "--udp",
-      "--udp-idle",
-      "--via-dial",
-      "--dial-token",
-      "--subject",
-      "--cert-ttl",
-      "--reason",
-      "--wait",
-      "--no-wait",
-      "--request",
-      "--user",
-      "--ssh-bin",
-      "--ttl",
-      "--no-expiry",
-      "--gateway",
-      "--allow",
-      "--client-tunnels",
-      "--token-file",
-      "--max-backoff",
-      "--insecure-dev",
-      "--verify",
-      "--confirm",
-      "--check",
-      "--force",
     ],
+    dynamic_bash: "if (( COMP_CWORD > 1 )); then if [[ \"$prev\" == \"--context\" || \"${COMP_WORDS[1]}\" == \"logout\" || (\"${COMP_WORDS[1]}\" == \"context\" && (\"$prev\" == \"use\" || \"$prev\" == \"rm\")) ]]; then extra=\"$(door __complete contexts 2>/dev/null)\"; elif [[ \"$prev\" == \"connect\" || \"$prev\" == \"ssh\" || \"$prev\" == \"proxy\" || \"$prev\" == \"exec\" || \"$prev\" == \"open\" || (\"${COMP_WORDS[1]}\" == \"targets\" && \"$prev\" == \"rm\") ]]; then extra=\"$(door __complete targets 2>/dev/null)\"; fi; fi",
+    dynamic_zsh: "if (( CURRENT > 2 )); then if [[ \"$words[2]\" == \"logout\" ]]; then dynamic_items=(${(f)\"$(door __complete contexts 2>/dev/null)\"}); else dynamic_items=(${(f)\"$(door __complete targets 2>/dev/null)\"}); fi; fi",
+    dynamic_fish: "door __complete fish-args (commandline -opc) 2>/dev/null",
+    dynamic_subcmds: ["connect", "ssh", "proxy", "exec", "open", "logout", "use", "rm", "--context"],
   }
-  return kit.run_completions_cmd(&spec, args)
+  if run_cli { return .{ exit_code: kit.run_completions_cmd(&spec, args) } }
+  return .{ script: kit.render_completions(&spec, shell) }
+}
+
+pub fn render_door_completions(shell: str) str in region {
+  empty: []const str
+  return run_door_completions_inner(shell, empty, false).script
+}
+
+fn cmd_completions(args: []const str) i32 in region {
+  return run_door_completions_inner("", args, true).exit_code
 }
 
 fn cmd_schemas(args: []const str) i32 {
+  files := door_schema_files()
   return kit.run_schemas_cmd(
     "door",
     core.door_version(),
     "config",
     "",
-    [.{ rel_path: "config.schema.dcf", content: schemas.ConfigSchemaSrc }],
+    files[..],
     args,
   )
 }
 
+// Resolves a `door.dcf` path for `door validate` (or `door doctor`): uses `explicit` when given,
+// otherwise walks upward from `cwd` (defaulting to current working directory when empty).
+pub fn resolve_validate_path(explicit: str, cwd: str) str in region {
+  if explicit.len > 0 { return explicit }
+  return kit.find_upward(cwd, "door.dcf")
+}
+
 fn cmd_validate(args: []const str) i32 in region {
-  if args.len < 1 {
-    console.eprintln("usage: door validate <door.dcf>")
+  parsed := validate_cmd_flags(args, EmptyFlagDefs, false)
+  if !parsed.ok { return parsed.exit_code }
+  if parsed.positionals.len > 1 {
+    console.eprintln("error: unexpected argument '{}'", parsed.positionals[1])
+    console.eprintln("usage: door validate [door.dcf]")
     return 2
   }
-  loaded := core.load_door_config_file(args[0])
+  explicit := ""
+  if parsed.positionals.len == 1 { explicit = parsed.positionals[0] }
+  path := resolve_validate_path(explicit, "")
+  if path.len == 0 {
+    console.eprintln("error: no door.dcf found in current or parent directories (pass a path or run `door init` to create one)")
+    return 2
+  }
+  loaded := core.load_door_config_file(path)
   if !loaded.ok {
-    console.eprintln("invalid '{}': {}", args[0], loaded.error)
+    console.eprintln("invalid '{}': {}", path, loaded.error)
     return 1
   }
-  console.println("valid: gateway '{}' ({} target(s), {} role(s), {} connector(s))", loaded.config.name, loaded.config.targets.len, loaded.config.roles.len, loaded.config.connectors.len)
+  ensure_door_schemas()
+  if explicit.len == 0 {
+    console.println("valid ({}): gateway '{}' ({} target(s), {} role(s), {} connector(s))", path, loaded.config.name, loaded.config.targets.len, loaded.config.roles.len, loaded.config.connectors.len)
+  } else {
+    console.println("valid: gateway '{}' ({} target(s), {} role(s), {} connector(s))", loaded.config.name, loaded.config.targets.len, loaded.config.roles.len, loaded.config.connectors.len)
+  }
   return 0
 }

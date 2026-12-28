@@ -1,5 +1,6 @@
 build/
 dist/
+.door/
 *.db
 *.db-shm
 *.db-wal

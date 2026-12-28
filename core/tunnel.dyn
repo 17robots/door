@@ -1108,6 +1108,20 @@ pub fn tunnel_client_handshake(
   return ""
 }
 
+pub fn run_local_tunnel_once_listener(
+  listener: *net.Listener,
+  tunnel_addr: str,
+  session_id: str,
+  grant_token: str,
+  tls_opts: *const ClientTlsOpts,
+) !io.IoErr in region {
+  lconn := try net.listener_accept(listener)
+  local: DoorStream
+  stream_init_plain(&local, #take(&lconn))
+  defer stream_close(&local)
+  try local_tunnel_serve(&local, tunnel_addr, session_id, grant_token, tls_opts)
+}
+
 pub fn run_local_tunnel_once(
   local_port: u16,
   tunnel_addr: str,
@@ -1117,13 +1131,9 @@ pub fn run_local_tunnel_once(
 ) !io.IoErr in region {
   listener := try local_tunnel_listen(local_port)
   defer net.listener_close(&listener)
-  console.println("door tunnel ready on 127.0.0.1:{} (session={}) — waiting for client connection...", local_port, session_id)
-
-  lconn := try net.listener_accept(&listener)
-  local: DoorStream
-  stream_init_plain(&local, #take(&lconn))
-  defer stream_close(&local)
-  try local_tunnel_serve(&local, tunnel_addr, session_id, grant_token, tls_opts)
+  actual_port := listening_port(listener.descriptor, local_port)
+  console.println("door tunnel ready on 127.0.0.1:{} (session={}) — waiting for client connection...", actual_port, session_id)
+  try run_local_tunnel_once_listener(&listener, tunnel_addr, session_id, grant_token, tls_opts)
 }
 
 // The port a listening socket is bound to (the kernel's choice when it was bound to port 0);
@@ -1394,9 +1404,7 @@ pub fn run_stdio_tunnel(
   pump := StdioTunnelPump{ gw: &gw }
   atomic.store_u32(&pump.done, 0, atomic.SeqCst)
   th := spawn_borrowed(stdio_stdin_to_gw, &pump, 256 * 1024) catch nil
-  if th == nil {
-    fail .InvalidInput
-  }
+  if th == nil { fail .InvalidInput }
   cout := console.stdout()
   buf: [32768]u8
   for {

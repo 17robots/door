@@ -165,6 +165,7 @@ fn d_session_authorize(res: *http.Response, req: *const http.Request, st: *DoorS
       json.field(&w, "pending_approval", true)
       json.field(&w, "request_id", rid)
       json.field(&w, "target", tgt.name)
+      json.field(&w, "protocol", tgt.protocol)
       json.object_end(&w)
       try send_json(res, 202, json.finish(&w) catch "{}")
       return

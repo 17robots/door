@@ -1,10 +1,14 @@
-// Saved client contexts (`~/.door/config.dcf`, mode 0600), `door login`, and `door context`.
+// Saved client contexts (`~/.door/config.dcf`, mode 0600), `door login`, `door logout`,
+// `door whoami`, `door doctor`, and `door context`.
 
+use cryptocore "core/crypto/core"
 use "core/io"
+use "core/slice"
 use json "core/encoding/json"
 use "core/strings"
 use "std/console"
 use "std/fs"
+use "std/sync"
 use "std/terminal"
 use core "../core"
 use dcf "../deps/dcf"
@@ -29,6 +33,47 @@ pub struct ContextOpResult {
   config: DoorClientConfig,
 }
 
+// Per-process cache of `~/.door/config.dcf` so resolving server/token/ca/pin in one CLI
+// invocation reads the file (and emits any permission warning) at most once.
+struct ClientConfigCache {
+  loaded: bool,
+  exists: bool,
+  path_buf: [2048]u8,
+  path_len: usize,
+  raw_buf: [65536]u8,
+  raw_len: usize,
+  warned_perms: bool,
+  disk_reads: usize,
+}
+
+client_cfg_cache: sync.Locked<ClientConfigCache> = .{}
+
+pub fn reset_client_config_cache() {
+  c := sync.acquire(&client_cfg_cache)
+  if c.raw_len > 0 {
+    cryptocore.zeroize(c.raw_buf[..c.raw_len])
+  }
+  c.loaded = false
+  c.exists = false
+  c.path_len = 0
+  c.raw_len = 0
+  c.warned_perms = false
+  c.disk_reads = 0
+  sync.release(&client_cfg_cache)
+}
+
+pub fn client_config_disk_reads() usize {
+  c := sync.acquire(&client_cfg_cache)
+  n := c.disk_reads
+  sync.release(&client_cfg_cache)
+  return n
+}
+
+fn cache_path_matches_locked(c: *const ClientConfigCache, path: str) bool {
+  if !c.loaded || path.len != c.path_len { return false }
+  return #cast(str, c.path_buf[..c.path_len]) == path
+}
+
 pub fn valid_context_name(name: str) bool {
   return core.valid_target_name(name)
 }
@@ -38,9 +83,7 @@ pub fn default_config_path() str in region {
   if override.len > 0 { return override }
   home := env_or("HOME", "")
   if home.len == 0 { return "" }
-  if strings.ends_with(home, "/") {
-    return strings.format("{}.door/config.dcf", home)
-  }
+  if strings.ends_with(home, "/") { return strings.format("{}.door/config.dcf", home) }
   return strings.format("{}/.door/config.dcf", home)
 }
 
@@ -62,9 +105,7 @@ pub fn parse_client_config_source(src: str) DoorClientConfig in region {
     active: dcf_str_field(root, "active"),
   }
   cnode := dcf.get(root, "contexts")
-  if dcf.is_missing(cnode) || dcf.kind(cnode) != .Table {
-    return cfg
-  }
+  if dcf.is_missing(cnode) || dcf.kind(cnode) != .Table { return cfg }
   count: usize = 0
   it := cnode.first
   for it != nil {
@@ -131,14 +172,98 @@ pub fn format_client_config_dcf(cfg: *const DoorClientConfig) str in region {
 
 pub fn load_client_config_file(path: str) DoorClientConfig in region {
   if path.len == 0 { return .{} }
-  f := core.open_file_jailed(path) catch { return .{} }
+  cached_hit := false
+  cached_len: usize = 0
+  {
+    c := sync.acquire(&client_cfg_cache)
+    if cache_path_matches_locked(c, path) {
+      cached_hit = true
+      if c.exists { cached_len = c.raw_len }
+    }
+    sync.release(&client_cfg_cache)
+  }
+  if cached_hit {
+    if cached_len == 0 { return .{} }
+    buf := #alloc([]u8, cached_len)
+    copied := false
+    {
+      c := sync.acquire(&client_cfg_cache)
+      if cache_path_matches_locked(c, path) && c.exists && c.raw_len == cached_len {
+        _ = slice.copy(buf, c.raw_buf[..cached_len])
+        copied = true
+      }
+      sync.release(&client_cfg_cache)
+    }
+    if copied { return parse_client_config_source(#cast(str, buf)) }
+  }
+
+  f := core.open_file_jailed(path) catch {
+    c := sync.acquire(&client_cfg_cache)
+    if c.raw_len > 0 { cryptocore.zeroize(c.raw_buf[..c.raw_len]) }
+    c.disk_reads += 1
+    c.exists = false
+    c.raw_len = 0
+    c.warned_perms = false
+    if path.len <= c.path_buf.len {
+      _ = slice.copy(c.path_buf[..path.len], path)
+      c.path_len = path.len
+      c.loaded = true
+    } else {
+      c.path_len = 0
+      c.loaded = false
+    }
+    sync.release(&client_cfg_cache)
+    return .{}
+  }
   defer fs.close(&f)
-  md := fs.file_metadata(&f) catch { return .{} }
-  if !fs.is_file(md) { return .{} }
-  if (md.mode & 0o077) != 0 {
-    console.eprintln("warning: '{}' is accessible by group/others; run `chmod 600 {}`", path, path)
+  md := fs.file_metadata(&f) catch {
+    c := sync.acquire(&client_cfg_cache)
+    c.disk_reads += 1
+    sync.release(&client_cfg_cache)
+    return .{}
+  }
+  if !fs.is_file(md) {
+    c := sync.acquire(&client_cfg_cache)
+    c.disk_reads += 1
+    sync.release(&client_cfg_cache)
+    return .{}
   }
   raw := fs.read_contents(&f, 256 * 1024) catch []
+  should_warn := false
+  {
+    c := sync.acquire(&client_cfg_cache)
+    if c.raw_len > 0 { cryptocore.zeroize(c.raw_buf[..c.raw_len]) }
+    same_path := c.path_len == path.len && path.len > 0 && #cast(str, c.path_buf[..c.path_len]) == path
+    c.disk_reads += 1
+    c.exists = true
+    c.raw_len = 0
+    c.loaded = false
+    if (md.mode & 0o077) != 0 {
+      if !same_path || !c.warned_perms {
+        c.warned_perms = true
+        should_warn = true
+      }
+    } else {
+      c.warned_perms = false
+    }
+    if path.len <= c.path_buf.len {
+      _ = slice.copy(c.path_buf[..path.len], path)
+      c.path_len = path.len
+      if raw.len <= c.raw_buf.len {
+        if raw.len > 0 {
+          _ = slice.copy(c.raw_buf[..raw.len], raw)
+        }
+        c.raw_len = raw.len
+        c.loaded = true
+      }
+    } else {
+      c.path_len = 0
+    }
+    sync.release(&client_cfg_cache)
+  }
+  if should_warn {
+    console.eprintln("warning: '{}' is accessible by group/others; run `chmod 600 {}`", path, path)
+  }
   if raw.len == 0 { return .{} }
   return parse_client_config_source(#cast(str, raw))
 }
@@ -174,14 +299,21 @@ pub fn save_client_config_file(path: str, cfg: *const DoorClientConfig) !io.IoEr
     fs.remove(tmp_path) catch {}
     fail err
   }
+  // Invalidate cache so subsequent reads in the same process observe the saved config.
+  c := sync.acquire(&client_cfg_cache)
+  if c.raw_len > 0 {
+    cryptocore.zeroize(c.raw_buf[..c.raw_len])
+  }
+  c.loaded = false
+  c.exists = false
+  c.raw_len = 0
+  sync.release(&client_cfg_cache)
 }
 
 pub fn config_find_context(cfg: *const DoorClientConfig, name: str) DoorContext {
   if name.len == 0 { return .{} }
   for i in 0..cfg.contexts.len {
-    if cfg.contexts[i].name == name {
-      return cfg.contexts[i]
-    }
+    if cfg.contexts[i].name == name { return cfg.contexts[i] }
   }
   return .{}
 }
@@ -225,9 +357,7 @@ pub fn config_remove_context(cfg: *const DoorClientConfig, name: str) ContextOpR
       break
     }
   }
-  if !found {
-    return .{ ok: false, error: strings.format("context '{}' not found", name) }
-  }
+  if !found { return .{ ok: false, error: strings.format("context '{}' not found", name) } }
   out := #alloc([]DoorContext, cfg.contexts.len - 1)
   idx: usize = 0
   for i in 0..cfg.contexts.len {
@@ -258,14 +388,75 @@ fn resolve_server(args: []const str) str in region {
   return "http://127.0.0.1:9200"
 }
 
-fn resolve_token(args: []const str) str in region {
+pub struct SecretReadResult {
+  ok: bool,
+  value: str,
+  error: str,
+}
+
+// Reads a secret bearer/admin/connector token from a regular, mode-0600 file (refusing symlinks
+// and group/world-accessible files), scrubbing intermediate buffers on exit.
+pub fn read_token_from_file(flag_name: str, path: str) SecretReadResult in region out {
+  if path.len == 0 {
+    return .{ ok: false, error: strings.format("{} requires a file path", flag_name) }
+  }
+  f := core.open_file_jailed(path) catch {
+    return .{ ok: false, error: strings.format("cannot read {} '{}'", flag_name, path) }
+  }
+  defer fs.close(&f)
+  md := fs.file_metadata(&f) catch {
+    return .{ ok: false, error: strings.format("cannot stat {} '{}'", flag_name, path) }
+  }
+  if !fs.is_file(md) {
+    return .{ ok: false, error: strings.format("{} '{}' must be a regular file", flag_name, path) }
+  }
+  if (md.mode & 0o077) != 0 {
+    return .{ ok: false, error: strings.format("{} '{}' is accessible by group/others; run `chmod 600 {}`", flag_name, path, path) }
+  }
+  region sec(label: "door.cli.token_file", limit: 32 * 1024, zero_on_exit: true) {
+    raw := fs.read_contents(&f, 4096) catch []
+    t := strings.trim(#cast(str, raw))
+    if t.len == 0 {
+      in out {
+        return .{ ok: false, error: strings.format("{} '{}' is empty", flag_name, path) }
+      }
+    }
+    in out {
+      return .{ ok: true, value: #clone(t) }
+    }
+  }
+}
+
+// Reads a token from the named environment variable (for `--token-env VAR`).
+pub fn read_token_from_env(flag_name: str, env_name: str) SecretReadResult in region {
+  if env_name.len == 0 {
+    return .{ ok: false, error: strings.format("{} requires an environment variable name", flag_name) }
+  }
+  v := env_or(env_name, "")
+  if v.len == 0 {
+    return .{ ok: false, error: strings.format("environment variable '{}' (from {}) is not set or empty", env_name, flag_name) }
+  }
+  return .{ ok: true, value: v }
+}
+
+pub fn resolve_token_checked(args: []const str) SecretReadResult in region {
   t := find_flag(args, "--token", "")
-  if t.len > 0 { return t }
+  if t.len > 0 { return .{ ok: true, value: t } }
+  tf := find_flag(args, "--token-file", "")
+  if tf.len > 0 { return read_token_from_file("--token-file", tf) }
+  te := find_flag(args, "--token-env", "")
+  if te.len > 0 { return read_token_from_env("--token-env", te) }
   e := env_or("DOOR_TOKEN", "")
-  if e.len > 0 { return e }
+  if e.len > 0 { return .{ ok: true, value: e } }
   ctx := resolve_active_context(args)
-  if ctx.token.len > 0 { return ctx.token }
-  return ""
+  if ctx.token.len > 0 { return .{ ok: true, value: ctx.token } }
+  return .{ ok: true, value: "" }
+}
+
+fn resolve_token(args: []const str) str in region {
+  r := resolve_token_checked(args)
+  if !r.ok { return "" }
+  return r.value
 }
 
 fn resolve_ca(args: []const str) str in region {
@@ -340,14 +531,20 @@ pub fn format_contexts_json(cfg: *const DoorClientConfig) str in region {
 }
 
 fn cmd_login(args: []const str) i32 in region {
+  parsed := validate_cmd_flags(args, LoginFlagDefs, false)
+  if !parsed.ok { return parsed.exit_code }
+  if parsed.positionals.len > 1 {
+    console.eprintln("error: unexpected argument '{}'", parsed.positionals[1])
+    return 2
+  }
   cfg_path := default_config_path()
   if cfg_path.len == 0 {
     console.eprintln("error: cannot determine config path (set HOME or DOOR_CONFIG)")
     return 1
   }
   cfg := load_client_config_file(cfg_path)
-  pos := extract_positionals(args, ClientValueFlags)
-  ctx_name := find_flag(args, "--context", "")
+  pos := parsed.positionals
+  ctx_name := kit.parsed_get(&parsed, "--context", "")
   if ctx_name.len == 0 { ctx_name = "default" }
   if !valid_context_name(ctx_name) {
     console.eprintln("error: invalid context name '{}' (use 1-64 characters of letters, digits, '.', '_' and '-')", ctx_name)
@@ -355,7 +552,7 @@ fn cmd_login(args: []const str) i32 in region {
   }
   prev := config_find_context(&cfg, ctx_name)
 
-  srv := find_flag(args, "--server", "")
+  srv := kit.parsed_get(&parsed, "--server", "")
   if srv.len == 0 && pos.len > 0 { srv = pos[0] }
   if srv.len == 0 { srv = env_or("DOOR_ADDR", "") }
   if srv.len == 0 && prev.server.len > 0 { srv = prev.server }
@@ -366,23 +563,48 @@ fn cmd_login(args: []const str) i32 in region {
   }
   if srv.len == 0 { srv = "http://127.0.0.1:9200" }
 
-  tok := find_flag(args, "--token", "")
+  tok := kit.parsed_get(&parsed, "--token", "")
+  tok_file := kit.parsed_get(&parsed, "--token-file", "")
+  tok_env := kit.parsed_get(&parsed, "--token-env", "")
+  if tok.len == 0 && tok_file.len > 0 {
+    fr := read_token_from_file("--token-file", tok_file)
+    if !fr.ok {
+      console.eprintln("error: {}", fr.error)
+      return 2
+    }
+    tok = fr.value
+  }
+  if tok.len == 0 && tok_env.len > 0 {
+    er := read_token_from_env("--token-env", tok_env)
+    if !er.ok {
+      console.eprintln("error: {}", er.error)
+      return 2
+    }
+    tok = er.value
+  }
   if tok.len == 0 { tok = env_or("DOOR_TOKEN", "") }
   if tok.len == 0 && terminal.is_attached(0) {
-    console.eprint("Bearer token: ")
-    line := console.read_line() catch ""
-    tok = strings.trim(line)
+    sec := kit.read_secret("Bearer token: ")
+    if sec.cancelled {
+      console.eprintln("login cancelled")
+      return 130
+    }
+    if !sec.ok {
+      console.eprintln("error: {}", sec.error)
+      return 1
+    }
+    tok = strings.trim(sec.value)
   }
   if tok.len == 0 && prev.token.len > 0 { tok = prev.token }
   if tok.len == 0 {
-    console.eprintln("error: --token (or DOOR_TOKEN) is required")
+    console.eprintln("error: --token, --token-file, --token-env, or DOOR_TOKEN is required")
     return 2
   }
 
-  ca := find_flag(args, "--ca", env_or("DOOR_CA", ""))
-  if ca.len == 0 && !has_flag(args, "--ca") { ca = prev.ca }
-  pin := find_flag(args, "--pin", env_or("DOOR_PIN", ""))
-  if pin.len == 0 && !has_flag(args, "--pin") { pin = prev.pin }
+  ca := kit.parsed_get(&parsed, "--ca", env_or("DOOR_CA", ""))
+  if ca.len == 0 && !kit.parsed_has(&parsed, "--ca") { ca = prev.ca }
+  pin := kit.parsed_get(&parsed, "--pin", env_or("DOOR_PIN", ""))
+  if pin.len == 0 && !kit.parsed_has(&parsed, "--pin") { pin = prev.pin }
 
   topts := core.ClientTlsOpts{ ca_file: ca }
   if pin.len > 0 && !core.parse_tls_pin(&topts, pin) {
@@ -393,13 +615,13 @@ fn cmd_login(args: []const str) i32 in region {
 
   subj := ""
   roles := ""
-  if !has_flag(args, "--no-verify") {
+  if !kit.parsed_has(&parsed, "--no-verify") {
     resp := core.door_api_request(srv, tok, "", "GET", "/v1/whoami", "") catch {
       console.eprintln("error: cannot reach door gateway at {} (pass --no-verify to save without verifying)", srv)
       return 1
     }
     if !resp.ok {
-      console.eprintln("error: login failed (HTTP {}): {}", resp.status, resp.body)
+      console.eprintln("error: login failed (HTTP {}): {}", resp.status, extract_api_error(resp.body))
       return 1
     }
     p := json.parse_borrowed_bytes(resp.body) catch nil
@@ -428,6 +650,424 @@ fn cmd_login(args: []const str) i32 in region {
   return 0
 }
 
+fn cmd_logout(args: []const str) i32 in region {
+  parsed := validate_cmd_flags(args, LogoutFlagDefs, false)
+  if !parsed.ok { return parsed.exit_code }
+  if parsed.positionals.len > 1 {
+    console.eprintln("error: unexpected argument '{}'", parsed.positionals[1])
+    return 2
+  }
+  cfg_path := default_config_path()
+  if cfg_path.len == 0 {
+    console.eprintln("error: cannot determine config path (set HOME or DOOR_CONFIG)")
+    return 1
+  }
+  cfg := load_client_config_file(cfg_path)
+  name := ""
+  if parsed.positionals.len > 0 {
+    name = parsed.positionals[0]
+  } else {
+    name = kit.parsed_get(&parsed, "--context", env_or("DOOR_CONTEXT", ""))
+  }
+  if name.len == 0 { name = cfg.active }
+  if name.len == 0 {
+    console.println("not logged in (no active context)")
+    return 0
+  }
+  existing := config_find_context(&cfg, name)
+  res := config_remove_context(&cfg, name)
+  if !res.ok {
+    console.eprintln("error: {}", res.error)
+    return 1
+  }
+  save_client_config_file(cfg_path, &res.config) catch {
+    console.eprintln("error: failed to save config to '{}'", cfg_path)
+    return 1
+  }
+  if existing.server.len > 0 {
+    console.println("logged out of context '{}' ({})", name, existing.server)
+  } else {
+    console.println("logged out of context '{}'", name)
+  }
+  return 0
+}
+
+pub fn format_whoami_human(body: []const u8, srv: str, ctx_name: str) str in region {
+  p := json.parse_borrowed_bytes(body) catch {
+    return strings.format("{}\n", #cast(str, body))
+  }
+  subj := json.get<str>(p, "subject") catch ""
+  roles := json.get<str>(p, "roles") catch ""
+  is_admin := json.get<bool>(p, "admin") catch false
+  via_cert := json.get<bool>(p, "via_cert") catch false
+  admin_s := "no"
+  if is_admin { admin_s = "yes" }
+  auth_s := "token"
+  if via_cert { auth_s = "dial certificate" }
+  b := strings.make_builder(256)
+  strings.push(&b, strings.format("Subject:  {}\n", str_or(subj, "-")))
+  strings.push(&b, strings.format("Roles:    {}\n", str_or(roles, "-")))
+  strings.push(&b, strings.format("Admin:    {}\n", admin_s))
+  strings.push(&b, strings.format("Auth:     {}\n", auth_s))
+  if srv.len > 0 {
+    strings.push(&b, strings.format("Server:   {}\n", srv))
+  }
+  if ctx_name.len > 0 {
+    strings.push(&b, strings.format("Context:  {}\n", ctx_name))
+  }
+  return strings.text(&b)
+}
+
+fn cmd_whoami(args: []const str) i32 in region {
+  parsed := validate_cmd_flags(args, OutputFormatFlagDefs, true)
+  if !parsed.ok { return parsed.exit_code }
+  if parsed.positionals.len > 0 {
+    console.eprintln("error: unexpected argument '{}'", parsed.positionals[0])
+    return 2
+  }
+  srv := resolve_server(args)
+  rt := resolve_token_checked(args)
+  if !rt.ok {
+    console.eprintln("error: {}", rt.error)
+    return 2
+  }
+  tok := rt.value
+  cert := resolve_cert_b64(args)
+  ctx := resolve_active_context(args)
+  call := cli_api_call(srv, tok, cert, "GET", "/v1/whoami", "")
+  if !call.ok { return 1 }
+  is_human := want_table(args, terminal.is_attached(1))
+  if call.resp.ok {
+    if is_human {
+      console.write_str(format_whoami_human(call.resp.body, srv, ctx.name))
+    } else {
+      console.println("{}", call.resp.body)
+    }
+    return 0
+  }
+  if is_human {
+    console.eprintln("error: authentication failed (HTTP {}): {}", call.resp.status, extract_api_error(call.resp.body))
+    console.eprintln("  hint: run `door login` or set DOOR_TOKEN")
+  } else {
+    console.println("{}", call.resp.body)
+  }
+  return 1
+}
+
+fn is_loopback_host(host: str) bool {
+  return host == "127.0.0.1" || host == "localhost" || host == "[::1]" || host == "::1"
+}
+
+// Probes local `door.dcf` validity (using `explicit_cfg` or upward discovery from `cwd`).
+pub fn doctor_check_door_dcf(explicit_cfg: str, cwd: str) kit.DoctorCheck in region {
+  path := resolve_validate_path(explicit_cfg, cwd)
+  if path.len == 0 {
+    return .{
+      name: "door.dcf",
+      status: .Ok,
+      detail: "none in current or parent directories (optional for client usage)",
+    }
+  }
+  loaded := core.load_door_config_file(path)
+  if !loaded.ok {
+    return .{
+      name: "door.dcf",
+      status: .Fail,
+      detail: strings.format("{}: {}", path, loaded.error),
+      hint: strings.format("fix '{}' and run `door validate {}`", path, path),
+    }
+  }
+  return .{
+    name: "door.dcf",
+    status: .Ok,
+    detail: strings.format("{} (gateway '{}', {} target(s), {} role(s), {} connector(s))", path, loaded.config.name, loaded.config.targets.len, loaded.config.roles.len, loaded.config.connectors.len),
+  }
+}
+
+// Probes resolved Dial client configuration status for `door connect --via-dial`.
+pub fn doctor_check_dial_config(dcfg: *const kit.DialClientConfig) kit.DoctorCheck in region {
+  if dcfg.addr.len == 0 && dcfg.token.len == 0 {
+    return .{
+      name: "dial client",
+      status: .Warn,
+      detail: "not configured (optional; needed only for --via-dial)",
+      hint: "run `dial login` or create .dial.dcf to enable 1-command `door connect --via-dial`",
+    }
+  }
+  ca_note := ""
+  if dcfg.cacert.len > 0 {
+    ca_note = strings.format(", cacert={}", dcfg.cacert)
+  }
+  if dcfg.token.len == 0 {
+    return .{
+      name: "dial client",
+      status: .Warn,
+      detail: strings.format("{} (no token, source: {}{})", str_or(dcfg.addr, "(default)"), str_or(dcfg.source, "env"), ca_note),
+      hint: "run `dial login` or set DIAL_TOKEN for `door connect --via-dial`",
+    }
+  }
+  return .{
+    name: "dial client",
+    status: .Ok,
+    detail: strings.format("{} (token set, source: {}{})", str_or(dcfg.addr, "http://127.0.0.1:8200"), str_or(dcfg.source, "env"), ca_note),
+  }
+}
+
+fn cmd_doctor(args: []const str) i32 in region {
+  parsed := validate_cmd_flags(args, DoctorFlagDefs, true)
+  if !parsed.ok { return parsed.exit_code }
+  if parsed.positionals.len > 0 {
+    console.eprintln("error: unexpected argument '{}'", parsed.positionals[0])
+    return 2
+  }
+  cfg_path := default_config_path()
+  cfg := load_client_config_file(cfg_path)
+  ctx := resolve_active_context(args)
+  srv := resolve_server(args)
+  rt := resolve_token_checked(args)
+  if !rt.ok {
+    console.eprintln("error: {}", rt.error)
+    return 2
+  }
+  tok := rt.value
+  cert := resolve_cert_b64(args)
+  ca := resolve_ca(args)
+  pin := resolve_pin(args)
+  explicit_dcf := kit.parsed_get(&parsed, "--config", "")
+  dcfg := kit.resolve_dial_config("")
+
+  checks: [..]kit.DoctorCheck
+  #reserve(&checks, 12)
+
+  // 1. door version
+  #push(&checks, .{
+    name: "door",
+    status: .Ok,
+    detail: strings.format("v{}", core.door_version()),
+  })
+
+  // 2. dcf binary & $door schema prefix
+  #push(&checks, kit.check_binary_on_path("dcf", false, "install dcf for config linting and editor LSP (https://github.com/17robots/dcf)"))
+  #push(&checks, kit.check_dcf_prefix("door"))
+
+  // 3. ssh binary on PATH
+  #push(&checks, kit.check_binary_on_path("ssh", false, "install OpenSSH client to use `door ssh` and `door proxy`"))
+
+  // 4. Local door.dcf validity (if present)
+  #push(&checks, doctor_check_door_dcf(explicit_dcf, ""))
+
+  // 5. Dial client config status
+  #push(&checks, doctor_check_dial_config(&dcfg))
+
+  // 6. Active context & saved config file permissions
+  if cfg_path.len == 0 {
+    #push(&checks, .{
+      name: "context",
+      status: .Warn,
+      detail: "HOME and DOOR_CONFIG unset (using flags/env only)",
+      hint: "set HOME or DOOR_CONFIG to persist contexts with `door login`",
+    })
+  } else {
+    lmd := fs.link_metadata(cfg_path) catch .{}
+    if fs.is_symbolic_link(lmd) {
+      #push(&checks, .{
+        name: "context",
+        status: .Fail,
+        detail: strings.format("{} is a symbolic link (refused for security)", cfg_path),
+        hint: "store door's config.dcf as a regular 0600 file rather than a symlink",
+      })
+    } else if !fs.is_file(lmd) {
+      #push(&checks, .{
+        name: "context",
+        status: .Warn,
+        detail: strings.format("{} not found (using server {})", cfg_path, srv),
+        hint: "run `door login --server URL` to save a context",
+      })
+    } else if (lmd.mode & 0o077) != 0 {
+      #push(&checks, .{
+        name: "context",
+        status: .Warn,
+        detail: strings.format("{} has open permissions (active: {}, server: {})", cfg_path, str_or(ctx.name, "(none)"), srv),
+        hint: strings.format("run `chmod 600 {}`", cfg_path),
+      })
+    } else {
+      #push(&checks, .{
+        name: "context",
+        status: .Ok,
+        detail: strings.format("{} (mode 0600, {} context(s), active: {}, server: {})", cfg_path, cfg.contexts.len, str_or(ctx.name, "(none)"), srv),
+      })
+    }
+  }
+
+  // 7. TLS / CA / pin configuration
+  is_https := strings.starts_with(strings.trim(srv), "https://")
+  if is_https {
+    ca_ok := true
+    if ca.len > 0 {
+      raw_ca := core.read_file_jailed(ca, 4 * 1024 * 1024) catch []
+      if raw_ca.len == 0 {
+        ca_ok = false
+        #push(&checks, .{
+          name: "tls",
+          status: .Fail,
+          detail: strings.format("CA file '{}' cannot be read or is empty", ca),
+          hint: "check --ca / DOOR_CA path and permissions",
+        })
+      }
+    }
+    if ca_ok {
+      tls_desc := "https:// (system roots)"
+      if ca.len > 0 && pin.len > 0 {
+        tls_desc = strings.format("https:// (CA={}, SPKI pin active)", ca)
+      } else if ca.len > 0 {
+        tls_desc = strings.format("https:// (CA={})", ca)
+      } else if pin.len > 0 {
+        tls_desc = "https:// (SPKI pin active)"
+      }
+      #push(&checks, .{ name: "tls", status: .Ok, detail: tls_desc })
+    }
+  } else {
+    h := extract_host_from_url(srv)
+    if is_loopback_host(h) {
+      #push(&checks, .{ name: "tls", status: .Ok, detail: "plaintext http:// on loopback (local dev)" })
+    } else {
+      #push(&checks, .{
+        name: "tls",
+        status: .Warn,
+        detail: strings.format("plaintext http:// to non-loopback host '{}'", h),
+        hint: "enable TLS (--tls-cert/--tls-key) in production",
+      })
+    }
+  }
+
+  // 8. Gateway reachability (/v1/health)
+  health_ok := false
+  hresp := core.door_api_request_timeout(srv, "", "", "GET", "/v1/health", "", 5) catch .{}
+  if hresp.status == 0 {
+    #push(&checks, .{
+      name: "gateway",
+      status: .Fail,
+      detail: strings.format("cannot reach {} (/v1/health)", srv),
+      hint: "start a local gateway with `door server --dev` or check --server / DOOR_ADDR",
+    })
+  } else if !hresp.ok {
+    #push(&checks, .{
+      name: "gateway",
+      status: .Fail,
+      detail: strings.format("/v1/health returned HTTP {}: {}", hresp.status, extract_api_error(hresp.body)),
+    })
+  } else {
+    health_ok = true
+    ver := ""
+    tport: i64 = 0
+    cport: i64 = 0
+    hp := json.parse_borrowed_bytes(hresp.body) catch nil
+    if hp != nil {
+      ver = json.get<str>(hp, "version") catch ""
+      tport = json.get<i64>(hp, "tunnel_port") catch 0
+      cport = json.get<i64>(hp, "connector_port") catch 0
+    }
+    #push(&checks, .{
+      name: "gateway",
+      status: .Ok,
+      detail: strings.format("reachable ({}, door {}, tunnel_port={}, connector_port={})", srv, str_or(ver, "unknown"), tport, cport),
+    })
+  }
+
+  // 9. Caller identity (/v1/whoami)
+  is_admin := false
+  if !health_ok {
+    #push(&checks, .{
+      name: "auth",
+      status: .Fail,
+      detail: "skipped (gateway unreachable)",
+    })
+  } else if tok.len == 0 && cert.len == 0 {
+    #push(&checks, .{
+      name: "auth",
+      status: .Fail,
+      detail: "no token or cert configured",
+      hint: "run `door login` or set DOOR_TOKEN",
+    })
+  } else {
+    wresp := core.door_api_request_timeout(srv, tok, cert, "GET", "/v1/whoami", "", 5) catch .{}
+    if wresp.status == 0 {
+      #push(&checks, .{
+        name: "auth",
+        status: .Fail,
+        detail: "/v1/whoami failed (connection error or timeout)",
+        hint: "verify gateway connectivity and TLS settings",
+      })
+    } else if !wresp.ok {
+      #push(&checks, .{
+        name: "auth",
+        status: .Fail,
+        detail: strings.format("/v1/whoami failed (HTTP {}): {}", wresp.status, extract_api_error(wresp.body)),
+        hint: "run `door login` to refresh credentials",
+      })
+    } else {
+      subj := ""
+      roles := ""
+      wp := json.parse_borrowed_bytes(wresp.body) catch nil
+      if wp != nil {
+        subj = json.get<str>(wp, "subject") catch ""
+        roles = json.get<str>(wp, "roles") catch ""
+        is_admin = json.get<bool>(wp, "admin") catch false
+      }
+      #push(&checks, .{
+        name: "auth",
+        status: .Ok,
+        detail: strings.format("subject='{}' roles={} admin={}", str_or(subj, "-"), str_or(roles, "-"), is_admin),
+      })
+    }
+  }
+
+  // 10. Connector status (/v1/connectors — admin only)
+  if health_ok && is_admin {
+    cresp := core.door_api_request_timeout(srv, tok, cert, "GET", "/v1/connectors", "", 5) catch .{}
+    if cresp.ok {
+      cp := json.parse_borrowed_bytes(cresp.body) catch nil
+      arr := json.object_get(cp, "connectors")
+      if json.is_array(arr) {
+        total := json.count(arr)
+        conn_n: usize = 0
+        disc_n: usize = 0
+        rev_n: usize = 0
+        for i in 0..total {
+          it := json.at(arr, i)
+          st := json.get<str>(it, "status") catch ""
+          if st == "connected" {
+            conn_n += 1
+          } else if st == "revoked" {
+            rev_n += 1
+          } else {
+            disc_n += 1
+          }
+        }
+        if total == 0 {
+          #push(&checks, .{ name: "connectors", status: .Ok, detail: "none configured" })
+        } else if disc_n > 0 {
+          #push(&checks, .{
+            name: "connectors",
+            status: .Warn,
+            detail: strings.format("{} connected, {} disconnected, {} revoked", conn_n, disc_n, rev_n),
+          })
+        } else {
+          #push(&checks, .{
+            name: "connectors",
+            status: .Ok,
+            detail: strings.format("{} connected, {} disconnected, {} revoked", conn_n, disc_n, rev_n),
+          })
+        }
+      }
+    } else if cresp.status > 0 {
+      #push(&checks, .{ name: "connectors", status: .Warn, detail: strings.format("/v1/connectors returned HTTP {}", cresp.status) })
+    }
+  }
+
+  return kit.run_doctor_report("door", core.door_version(), checks[..], kit.parsed_has(&parsed, "--json"))
+}
+
 fn cmd_context(args: []const str) i32 in region {
   sub := "list"
   sub_args := args
@@ -437,8 +1077,14 @@ fn cmd_context(args: []const str) i32 in region {
   }
   cfg_path := default_config_path()
   if sub == "list" {
+    parsed := validate_cmd_flags(sub_args, OutputFormatFlagDefs, false)
+    if !parsed.ok { return parsed.exit_code }
+    if parsed.positionals.len > 0 {
+      console.eprintln("error: unexpected argument '{}'", parsed.positionals[0])
+      return 2
+    }
     cfg := load_client_config_file(cfg_path)
-    if want_table(args, terminal.is_attached(1)) {
+    if want_table(sub_args, terminal.is_attached(1)) {
       if cfg.contexts.len == 0 {
         console.println("no saved contexts (run `door login --server URL --token TOKEN`)")
       } else {
@@ -450,6 +1096,12 @@ fn cmd_context(args: []const str) i32 in region {
     return 0
   }
   if sub == "current" {
+    parsed := validate_cmd_flags(sub_args, EmptyFlagDefs, false)
+    if !parsed.ok { return parsed.exit_code }
+    if parsed.positionals.len > 0 {
+      console.eprintln("error: unexpected argument '{}'", parsed.positionals[0])
+      return 2
+    }
     cfg := load_client_config_file(cfg_path)
     if cfg.active.len == 0 {
       console.println("(none)")
@@ -459,7 +1111,9 @@ fn cmd_context(args: []const str) i32 in region {
     return 0
   }
   if sub == "use" {
-    pos := extract_positionals(sub_args, ClientValueFlags)
+    parsed := validate_cmd_flags(sub_args, EmptyFlagDefs, false)
+    if !parsed.ok { return parsed.exit_code }
+    pos := parsed.positionals
     if pos.len < 1 {
       console.eprintln("usage: door context use <name>")
       return 2
@@ -478,7 +1132,9 @@ fn cmd_context(args: []const str) i32 in region {
     return 0
   }
   if sub == "rm" {
-    pos := extract_positionals(sub_args, ClientValueFlags)
+    parsed := validate_cmd_flags(sub_args, EmptyFlagDefs, false)
+    if !parsed.ok { return parsed.exit_code }
+    pos := parsed.positionals
     if pos.len < 1 {
       console.eprintln("usage: door context rm <name>")
       return 2

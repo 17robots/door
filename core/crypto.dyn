@@ -345,7 +345,7 @@ pub fn native_http_do_tls(
   }
 }
 
-pub fn door_api_request(server_url: str, token: str, cert_b64: str, method: str, path: str, body: str) NativeHttpResp!io.IoErr in region {
+pub fn door_api_request_timeout(server_url: str, token: str, cert_b64: str, method: str, path: str, body: str, timeout_secs: i64) NativeHttpResp!io.IoErr in region {
   base := trim_ascii(server_url)
   for base.len > 0 && base[base.len - 1] == '/' { base = base[..base.len - 1] }
   url := strings.format("{}{}", base, path)
@@ -364,16 +364,22 @@ pub fn door_api_request(server_url: str, token: str, cert_b64: str, method: str,
     hdr_n += 1
   }
   tls_opts := get_client_tls_options()
-  return try native_http_do_tls(method, url, hdrs[..hdr_n], body, true, 30, &tls_opts)
+  return try native_http_do_tls(method, url, hdrs[..hdr_n], body, true, timeout_secs, &tls_opts)
 }
 
-// Auto-fetches the Root CA Ed25519 public key from a live `dial` server (`GET /v1/pki/ca`).
-pub fn fetch_dial_ca_pubkey(dial_addr: str) str in region out {
+pub fn door_api_request(server_url: str, token: str, cert_b64: str, method: str, path: str, body: str) NativeHttpResp!io.IoErr in region {
+  return try door_api_request_timeout(server_url, token, cert_b64, method, path, body, 30)
+}
+
+// Auto-fetches the Root CA Ed25519 public key from a live `dial` server (`GET /v1/pki/ca`),
+// optionally trusting a custom CA bundle (`ca_file`, e.g. from DIAL_CACERT / .dial.dcf).
+pub fn fetch_dial_ca_pubkey_tls(dial_addr: str, ca_file: str) str in region out {
   base := trim_ascii(dial_addr)
   if base.len == 0 { return "" }
   for base.len > 0 && base[base.len - 1] == '/' { base = base[..base.len - 1] }
   region scratch(label: "door.dial.fetch_ca", limit: 256 * 1024) {
-    resp := native_http_do("GET", strings.format("{}/v1/pki/ca", base), [], "", true, 10) catch .{}
+    tls_opts := ClientTlsOpts{ ca_file: ca_file }
+    resp := native_http_do_tls("GET", strings.format("{}/v1/pki/ca", base), [], "", true, 10, &tls_opts) catch .{}
     if !resp.ok { return "" }
     parsed := json.parse_borrowed_bytes(resp.body) catch nil
     if parsed == nil { return "" }
@@ -385,6 +391,11 @@ pub fn fetch_dial_ca_pubkey(dial_addr: str) str in region out {
   }
 }
 
+// Auto-fetches the Root CA Ed25519 public key from a live `dial` server (`GET /v1/pki/ca`).
+pub fn fetch_dial_ca_pubkey(dial_addr: str) str in region out {
+  return fetch_dial_ca_pubkey_tls(dial_addr, "")
+}
+
 pub struct MintCertResult {
   ok: bool,
   cert_b64: str,
@@ -392,20 +403,22 @@ pub struct MintCertResult {
 }
 
 // Mints a short-lived Ed25519 `dial-access-cert-v1` scoped strictly to `[target]`
-// directly from `dial` (`POST /v1/pki/access-cert`) for 1-command `door connect --via-dial`.
-pub fn mint_dial_access_cert(
+// directly from `dial` (`POST /v1/pki/access-cert`) for 1-command `door connect --via-dial`,
+// optionally trusting a custom CA bundle (`ca_file`, e.g. from DIAL_CACERT / .dial.dcf).
+pub fn mint_dial_access_cert_tls(
   dial_addr: str,
   dial_token: str,
+  ca_file: str,
   subject: str,
   target: str,
   ttl_secs: i64,
 ) MintCertResult in region out {
   base := trim_ascii(dial_addr)
   if base.len == 0 {
-    return .{ ok: false, error: "DIAL_ADDR (or --dial-addr) is required for --via-dial" }
+    return .{ ok: false, error: "Dial address is required for --via-dial (run `dial login`, set DIAL_ADDR, or pass --dial-addr)" }
   }
   if dial_token.len == 0 {
-    return .{ ok: false, error: "DIAL_TOKEN (or --dial-token) is required for --via-dial" }
+    return .{ ok: false, error: "Dial token is required for --via-dial (run `dial login`, set DIAL_TOKEN, or pass --dial-token-file / --dial-token)" }
   }
   for base.len > 0 && base[base.len - 1] == '/' { base = base[..base.len - 1] }
   ttl: i64 = 300
@@ -420,7 +433,8 @@ pub fn mint_dial_access_cert(
       json.write_string(target),
       ttl,
     )
-    resp := native_http_do(
+    tls_opts := ClientTlsOpts{ ca_file: ca_file }
+    resp := native_http_do_tls(
       "POST",
       strings.format("{}/v1/pki/access-cert", base),
       [
@@ -430,6 +444,7 @@ pub fn mint_dial_access_cert(
       body,
       true,
       15,
+      &tls_opts,
     ) catch .{}
     if !resp.ok {
       err_msg := strings.format("dial access-cert mint failed (HTTP {}): {}", resp.status, trim_ascii(#cast(str, resp.body)))
@@ -441,4 +456,16 @@ pub fn mint_dial_access_cert(
       return .{ ok: true, cert_b64: base64_encode_str(resp.body) }
     }
   }
+}
+
+// Mints a short-lived Ed25519 `dial-access-cert-v1` scoped strictly to `[target]`
+// directly from `dial` (`POST /v1/pki/access-cert`) for 1-command `door connect --via-dial`.
+pub fn mint_dial_access_cert(
+  dial_addr: str,
+  dial_token: str,
+  subject: str,
+  target: str,
+  ttl_secs: i64,
+) MintCertResult in region out {
+  return mint_dial_access_cert_tls(dial_addr, dial_token, "", subject, target, ttl_secs)
 }

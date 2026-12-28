@@ -51,6 +51,16 @@ recipes {
     sh = "mkdir -p build && {{dyn}} build . --release --output build/door"
   }
 
+  install {
+    doc = "Install release binary and DCF schemas into ~/.local/bin and ~/.door/schemas"
+    deps = [release]
+    sh = """
+      mkdir -p ~/.local/bin
+      install -m 755 build/door ~/.local/bin/door
+      ~/.local/bin/door schemas
+    """
+  }
+
   fmt {
     doc = "Format all Dyn sources"
     sh = "{{dyn}} fmt ."
@@ -70,6 +80,11 @@ recipes {
     """
   }
 
+  "site-check" {
+    doc = "Build and validate the static documentation site (HTML, links, anchors, search.json)"
+    sh = "DYN=\"$(mise which dyn 2>/dev/null || command -v dyn)\" python3 tests/site.py"
+  }
+
   smoke {
     doc = "Run live end-to-end suite against the release binary"
     deps = [release]
@@ -77,7 +92,7 @@ recipes {
   }
 
   verify {
-    doc = "Run vet, unit tests, release build, and live smoke suite"
-    deps = [vet, test, smoke]
+    doc = "Run vet, unit tests, site-check, release build, and live smoke suite"
+    deps = [vet, test, "site-check", smoke]
   }
 }

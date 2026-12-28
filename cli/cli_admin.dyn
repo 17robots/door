@@ -12,6 +12,7 @@ use "std/terminal"
 use "std/thread/posix"
 use "std/time"
 use core "../core"
+use kit "../deps/kit"
 
 const UrlHex: str = "0123456789ABCDEF"
 
@@ -53,6 +54,34 @@ fn cli_api_call(srv: str, tok: str, cert: str, method: str, path: str, body: str
     return .{ ok: false }
   }
   return .{ ok: true, resp: resp }
+}
+
+// Extracts the human-readable `.error` string from a Door API JSON error response,
+// falling back to the trimmed raw body if it is not JSON or has no `error` field.
+pub fn extract_api_error(body: []const u8) str in region {
+  p := json.parse_borrowed_bytes(body) catch {
+    return strings.trim(#cast(str, body))
+  }
+  e := json.get<str>(p, "error") catch ""
+  if e.len > 0 { return e }
+  return strings.trim(#cast(str, body))
+}
+
+fn print_api_error_or_raw(args: []const str, resp: *const core.NativeHttpResp) in region {
+  if want_table(args, terminal.is_attached(1)) {
+    console.eprintln("error (HTTP {}): {}", resp.status, extract_api_error(resp.body))
+  } else {
+    console.println("{}", resp.body)
+  }
+}
+
+// Auto-discovers `candidate` (default `./door.dcf`) when `--config` was not explicitly passed.
+pub fn discover_default_config(explicit_cfg: str, has_config_flag: bool, candidate: str) str {
+  if explicit_cfg.len > 0 || has_config_flag { return explicit_cfg }
+  if candidate.len == 0 { return "" }
+  md := fs.metadata(candidate) catch .{}
+  if fs.is_file(md) { return candidate }
+  return ""
 }
 
 pub fn format_aligned_table(headers: []const str, rows: []const []str) str in region {
@@ -100,9 +129,7 @@ pub fn format_targets_table(body: []const u8) str in region {
     return strings.format("{}\n", #cast(str, body))
   }
   arr := json.object_get(p, "targets")
-  if !json.is_array(arr) {
-    return strings.format("{}\n", #cast(str, body))
-  }
+  if !json.is_array(arr) { return strings.format("{}\n", #cast(str, body)) }
   headers := ["NAME", "PROTOCOL", "ADDRESS", "ROLES", "JIT", "VIA"]
   n := json.count(arr)
   rows := #alloc([][]str, n)
@@ -133,9 +160,7 @@ pub fn format_sessions_table(body: []const u8) str in region {
     return strings.format("{}\n", #cast(str, body))
   }
   arr := json.object_get(p, "sessions")
-  if !json.is_array(arr) {
-    return strings.format("{}\n", #cast(str, body))
-  }
+  if !json.is_array(arr) { return strings.format("{}\n", #cast(str, body)) }
   headers := ["ID", "SUBJECT", "TARGET", "PROTOCOL", "STATUS", "IN", "OUT", "CONNECTOR"]
   n := json.count(arr)
   rows := #alloc([][]str, n)
@@ -168,9 +193,7 @@ pub fn format_requests_table(body: []const u8) str in region {
     return strings.format("{}\n", #cast(str, body))
   }
   arr := json.object_get(p, "requests")
-  if !json.is_array(arr) {
-    return strings.format("{}\n", #cast(str, body))
-  }
+  if !json.is_array(arr) { return strings.format("{}\n", #cast(str, body)) }
   headers := ["ID", "SUBJECT", "TARGET", "STATUS", "REVIEWER", "REASON"]
   n := json.count(arr)
   rows := #alloc([][]str, n)
@@ -199,9 +222,7 @@ pub fn format_tokens_table(body: []const u8) str in region {
     return strings.format("{}\n", #cast(str, body))
   }
   arr := json.object_get(p, "tokens")
-  if !json.is_array(arr) {
-    return strings.format("{}\n", #cast(str, body))
-  }
+  if !json.is_array(arr) { return strings.format("{}\n", #cast(str, body)) }
   headers := ["ID", "SUBJECT", "ROLES", "STATUS", "EXPIRES_AT"]
   n := json.count(arr)
   rows := #alloc([][]str, n)
@@ -232,9 +253,7 @@ pub fn format_connectors_table(body: []const u8) str in region {
     return strings.format("{}\n", #cast(str, body))
   }
   arr := json.object_get(p, "connectors")
-  if !json.is_array(arr) {
-    return strings.format("{}\n", #cast(str, body))
-  }
+  if !json.is_array(arr) { return strings.format("{}\n", #cast(str, body)) }
   headers := ["NAME", "STATUS", "ROLES", "CLIENT_SESS", "VERSION", "REMOTE"]
   n := json.count(arr)
   rows := #alloc([][]str, n)
@@ -263,10 +282,196 @@ pub fn format_session_recording_raw(body: []const u8) str in region {
     return #cast(str, body)
   }
   v := json.object_get(p, "recording")
-  if !json.is_string(v) {
-    return #cast(str, body)
-  }
+  if !json.is_string(v) { return #cast(str, body) }
   return json.get<str>(p, "recording") catch #cast(str, body)
+}
+
+pub fn format_audit_table(body: []const u8) str in region {
+  p := json.parse_borrowed_bytes(body) catch {
+    return strings.format("{}\n", #cast(str, body))
+  }
+  arr := json.object_get(p, "audit")
+  if !json.is_array(arr) { return strings.format("{}\n", #cast(str, body)) }
+  headers := ["ID", "SUBJECT", "ACTION", "TARGET", "OUTCOME", "DETAIL"]
+  n := json.count(arr)
+  rows := #alloc([][]str, n)
+  for i in 0..n {
+    it := json.at(arr, i)
+    id := json.get<i64>(it, "id") catch 0
+    subj := json.get<str>(it, "subject") catch ""
+    act := json.get<str>(it, "action") catch ""
+    tgt := json.get<str>(it, "target") catch ""
+    outc := json.get<str>(it, "outcome") catch ""
+    det := json.get<str>(it, "detail") catch ""
+    row := #alloc([]str, 6)
+    row[0] = strings.format("{}", id)
+    row[1] = str_or(subj, "-")
+    row[2] = str_or(act, "-")
+    row[3] = str_or(tgt, "-")
+    row[4] = str_or(outc, "-")
+    row[5] = str_or(det, "-")
+    rows[i] = row
+  }
+  return format_aligned_table(headers[..], rows)
+}
+
+pub fn format_audit_verify_summary(body: []const u8) str in region {
+  p := json.parse_borrowed_bytes(body) catch {
+    return strings.format("{}\n", #cast(str, body))
+  }
+  ok := json.get<bool>(p, "ok") catch false
+  checked := json.get<i64>(p, "checked") catch 0
+  last_id := json.get<i64>(p, "last_id") catch 0
+  head := json.get<str>(p, "head_hash") catch ""
+  cp := json.get<str>(p, "checkpoint") catch ""
+  if ok {
+    return strings.format(
+      "audit chain OK: {} event(s) verified (last_id={}, checkpoint={}, head={})\n",
+      checked,
+      last_id,
+      str_or(cp, "none"),
+      str_or(head, "-"),
+    )
+  }
+  broken_id := json.get<i64>(p, "broken_id") catch 0
+  err_msg := json.get<str>(p, "error") catch "integrity check failed"
+  return strings.format(
+    "audit chain BROKEN at id {} ({} checked, checkpoint={}, head={}): {}\n",
+    broken_id,
+    checked,
+    str_or(cp, "none"),
+    str_or(head, "-"),
+    err_msg,
+  )
+}
+
+pub fn format_audit_reanchor_summary(body: []const u8) str in region {
+  p := json.parse_borrowed_bytes(body) catch {
+    return strings.format("{}\n", #cast(str, body))
+  }
+  count := json.get<i64>(p, "count") catch 0
+  last_id := json.get<i64>(p, "last_id") catch 0
+  head := json.get<str>(p, "head_hash") catch ""
+  return strings.format("reanchored audit checkpoint ({} event(s), last_id={}, head={})\n", count, last_id, str_or(head, "-"))
+}
+
+pub fn format_token_create_summary(body: []const u8, srv: str) str in region {
+  p := json.parse_borrowed_bytes(body) catch {
+    return strings.format("{}\n", #cast(str, body))
+  }
+  id := json.get<str>(p, "id") catch ""
+  subj := json.get<str>(p, "subject") catch ""
+  roles := json.get<str>(p, "roles") catch ""
+  exp := json.get<i64>(p, "expires_at") catch 0
+  tok := json.get<str>(p, "token") catch ""
+  if tok.len == 0 { return strings.format("{}\n", #cast(str, body)) }
+  exp_s := "never"
+  if exp > 0 { exp_s = strings.format("unix:{}", exp) }
+  b := strings.make_builder(384)
+  strings.push(&b, strings.format("created token {} (subject='{}', roles={}, expires={})\n", id, subj, str_or(roles, "-"), exp_s))
+  strings.push(&b, strings.format("Token (shown once): {}\n", tok))
+  strings.push(&b, "\nNext step:\n")
+  strings.push(&b, strings.format("  door login --server {} --token {}\n", srv, tok))
+  return strings.text(&b)
+}
+
+pub fn format_token_revoke_summary(body: []const u8) str in region {
+  p := json.parse_borrowed_bytes(body) catch {
+    return strings.format("{}\n", #cast(str, body))
+  }
+  id := json.get<str>(p, "id") catch ""
+  cut := json.get<i64>(p, "tunnels_cut") catch 0
+  return strings.format("revoked token {} ({} live tunnel(s) cut)\n", id, cut)
+}
+
+pub fn format_connector_create_summary(body: []const u8, srv: str) str in region {
+  p := json.parse_borrowed_bytes(body) catch {
+    return strings.format("{}\n", #cast(str, body))
+  }
+  name := json.get<str>(p, "name") catch ""
+  tok := json.get<str>(p, "token") catch ""
+  if tok.len == 0 { return strings.format("{}\n", #cast(str, body)) }
+  host := extract_host_from_url(srv)
+  if host.len == 0 { host = "127.0.0.1" }
+  tls_flag := ""
+  if !strings.starts_with(strings.trim(srv), "https://") {
+    tls_flag = " --insecure-dev"
+  }
+  b := strings.make_builder(384)
+  strings.push(&b, strings.format("created connector '{}'\n", name))
+  strings.push(&b, strings.format("Token (shown once — save to a 0600 file or set DOOR_CONNECTOR_TOKEN):\n  {}\n", tok))
+  strings.push(&b, "\nNext step (run inside the private network):\n")
+  strings.push(&b, strings.format("  DOOR_CONNECTOR_TOKEN={} door connector run --gateway {}:9203 --allow 10.0.0.10:5432{}\n", tok, host, tls_flag))
+  return strings.text(&b)
+}
+
+pub fn format_connector_revoke_summary(body: []const u8) str in region {
+  p := json.parse_borrowed_bytes(body) catch {
+    return strings.format("{}\n", #cast(str, body))
+  }
+  name := json.get<str>(p, "name") catch ""
+  cut := json.get<i64>(p, "tunnels_cut") catch 0
+  return strings.format("revoked connector '{}' ({} live tunnel(s) cut)\n", name, cut)
+}
+
+pub fn format_connector_roles_summary(body: []const u8) str in region {
+  p := json.parse_borrowed_bytes(body) catch {
+    return strings.format("{}\n", #cast(str, body))
+  }
+  name := json.get<str>(p, "name") catch ""
+  roles := json.get<str>(p, "roles") catch ""
+  cut := json.get<i64>(p, "client_sessions_cut") catch 0
+  if cut > 0 {
+    return strings.format("updated connector '{}' roles={} ({} client session(s) cut)\n", name, str_or(roles, "(none)"), cut)
+  }
+  return strings.format("updated connector '{}' roles={}\n", name, str_or(roles, "(none)"))
+}
+
+pub fn format_request_show_summary(body: []const u8) str in region {
+  p := json.parse_borrowed_bytes(body) catch {
+    return strings.format("{}\n", #cast(str, body))
+  }
+  id := json.get<str>(p, "id") catch ""
+  subj := json.get<str>(p, "subject") catch ""
+  tgt := json.get<str>(p, "target_name") catch ""
+  st := json.get<str>(p, "status") catch ""
+  rev := json.get<str>(p, "reviewer") catch ""
+  sid := json.get<str>(p, "session_id") catch ""
+  reason := json.get<str>(p, "reason") catch ""
+  b := strings.make_builder(256)
+  strings.push(&b, strings.format("Request:  {}\n", str_or(id, "-")))
+  strings.push(&b, strings.format("Subject:  {}\n", str_or(subj, "-")))
+  strings.push(&b, strings.format("Target:   {}\n", str_or(tgt, "-")))
+  strings.push(&b, strings.format("Status:   {}\n", str_or(st, "-")))
+  if rev.len > 0 { strings.push(&b, strings.format("Reviewer: {}\n", rev)) }
+  if sid.len > 0 { strings.push(&b, strings.format("Session:  {}\n", sid)) }
+  if reason.len > 0 { strings.push(&b, strings.format("Reason:   {}\n", reason)) }
+  return strings.text(&b)
+}
+
+pub fn format_request_decision_summary(action: str, body: []const u8) str in region {
+  p := json.parse_borrowed_bytes(body) catch {
+    return strings.format("{}\n", #cast(str, body))
+  }
+  rid := json.get<str>(p, "request_id") catch ""
+  if action == "approve" {
+    sid := json.get<str>(p, "session_id") catch ""
+    subj := json.get<str>(p, "subject") catch ""
+    return strings.format("approved request {} for '{}' (session={})\n", rid, str_or(subj, "-"), str_or(sid, "-"))
+  }
+  revoked_sid := json.get<str>(p, "revoked_session") catch ""
+  if revoked_sid.len > 0 {
+    return strings.format("denied request {} (revoked session {})\n", rid, revoked_sid)
+  }
+  return strings.format("denied request {}\n", rid)
+}
+
+pub fn format_session_kill_summary(body: []const u8) str in region {
+  p := json.parse_borrowed_bytes(body) catch {
+    return strings.format("{}\n", #cast(str, body))
+  }
+  id := json.get<str>(p, "id") catch ""
+  return strings.format("terminated session {}\n", str_or(id, "-"))
 }
 
 struct ConnectorSignalCtx {
@@ -287,7 +492,24 @@ fn connector_signal_loop(ctx: *ConnectorSignalCtx) {
   }
 }
 
+fn resolve_admin_token(args: []const str, dev_mode: bool) SecretReadResult in region {
+  tok := find_flag(args, "--admin-token", "")
+  if tok.len > 0 { return .{ ok: true, value: tok } }
+  tf := find_flag(args, "--admin-token-file", "")
+  if tf.len > 0 { return read_token_from_file("--admin-token-file", tf) }
+  env_tok := env_or("DOOR_ADMIN_TOKEN", "")
+  if env_tok.len > 0 { return .{ ok: true, value: env_tok } }
+  if dev_mode { return .{ ok: true, value: "door-dev-admin" } }
+  return .{ ok: true, value: "" }
+}
+
 fn cmd_server(args: []const str) i32 in region out {
+  parsed := validate_cmd_flags(args, ServerFlagDefs, false)
+  if !parsed.ok { return parsed.exit_code }
+  if parsed.positionals.len > 0 {
+    console.eprintln("error: unexpected argument '{}'", parsed.positionals[0])
+    return 2
+  }
   port := port_flag(args, "--port", "9200")
   tport := port_flag(args, "--tunnel-port", "9202")
   if port == 0 || tport == 0 {
@@ -306,7 +528,9 @@ fn cmd_server(args: []const str) i32 in region out {
   }
   bind_host := core.bind_url_host(&bind)
   state_path := find_flag(args, "--state", ".door/gateway.db")
-  cfg_file := find_flag(args, "--config", "")
+  explicit_cfg := find_flag(args, "--config", "")
+  cfg_file := discover_default_config(explicit_cfg, has_flag(args, "--config"), "door.dcf")
+  auto_discovered_cfg := explicit_cfg.len == 0 && cfg_file.len > 0
   cport_i := parse.value<i64>(find_flag(args, "--connector-port", "9203")) catch -1
   if cport_i < 0 || cport_i > 65535 {
     console.eprintln("error: --connector-port must be a port number (0 disables connectors)")
@@ -329,7 +553,8 @@ fn cmd_server(args: []const str) i32 in region out {
   dial_addr := find_flag(args, "--dial-addr", "")
   dial_pub := find_flag(args, "--dial-ca-pubkey", "")
   if dial_pub.len == 0 && dial_addr.len > 0 {
-    dial_pub = core.fetch_dial_ca_pubkey(dial_addr)
+    dcfg := kit.resolve_dial_config("")
+    dial_pub = core.fetch_dial_ca_pubkey_tls(dial_addr, dcfg.cacert)
     if dial_pub.len > 0 {
       console.println("door: loaded Ed25519 Root CA public key from dial ({})", dial_addr)
     } else {
@@ -339,17 +564,23 @@ fn cmd_server(args: []const str) i32 in region out {
   }
 
   // Validate admin token before opening state DB, in a tight T0 secret boot scope so any
-  // env-loaded bootstrap token copy is scrubbed before long-lived serving begins.
+  // env/file-loaded bootstrap token copy is scrubbed before long-lived serving begins.
   has_admin_tok := false
   region boot_auth_check(label: "door.server.boot_auth", limit: 64 * 1024, zero_on_exit: true) {
-    admin_tok := find_flag(args, "--admin-token", env_or("DOOR_ADMIN_TOKEN", ""))
-    if admin_tok.len == 0 && dev_mode { admin_tok = "door-dev-admin" }
+    ar := resolve_admin_token(args, dev_mode)
+    if !ar.ok {
+      console.eprintln("error: {}", ar.error)
+      return 2
+    }
+    admin_tok := ar.value
     if !dev_mode && admin_tok == core.DevAdminToken {
-      console.eprintln("error: refusing the well-known dev admin token '{}' without --dev; pass a secret --admin-token", core.DevAdminToken)
+      console.eprintln("error: refusing the well-known dev admin token '{}' without --dev; pass a secret --admin-token or --admin-token-file", core.DevAdminToken)
       return 2
     }
     has_admin_tok = admin_tok.len > 0
   }
+
+  ensure_door_schemas()
 
   store := core.open_door_store(state_path) catch {
     console.eprintln("error: failed to open door store '{}'", state_path)
@@ -376,15 +607,19 @@ fn cmd_server(args: []const str) i32 in region out {
 
   if has_admin_tok {
     region boot_auth(label: "door.server.boot_auth", limit: 64 * 1024, zero_on_exit: true) {
-      admin_tok := find_flag(args, "--admin-token", env_or("DOOR_ADMIN_TOKEN", ""))
-      if admin_tok.len == 0 && dev_mode { admin_tok = "door-dev-admin" }
+      ar := resolve_admin_token(args, dev_mode)
+      if !ar.ok {
+        console.eprintln("error: {}", ar.error)
+        return 2
+      }
+      admin_tok := ar.value
       // A revoked admin token stays revoked across restarts; only a new value replaces it.
       installed := core.install_admin_token(&store, admin_tok) catch {
         console.eprintln("error: failed to store the admin token in '{}'", state_path)
         return 1
       }
       if !installed {
-        console.eprintln("error: the configured admin token was revoked; set a new --admin-token / DOOR_ADMIN_TOKEN")
+        console.eprintln("error: the configured admin token was revoked; set a new --admin-token / DOOR_ADMIN_TOKEN (or --admin-token-file)")
         return 2
       }
       // The API (and its UI) speak TLS exactly when the gateway has a certificate.
@@ -394,13 +629,17 @@ fn cmd_server(args: []const str) i32 in region out {
       if dev_mode && admin_tok == core.DevAdminToken {
         console.println("  WARNING: --dev mode is for local development only (do not use in production)")
         console.println("  Admin token: {}", core.DevAdminToken)
-        console.println("  CLI setup:   export DOOR_ADDR={}://{}:{} DOOR_TOKEN={}", ui_scheme, bind_host, port, core.DevAdminToken)
+        console.println("  CLI login:   door login --server {}://{}:{} --token {}", ui_scheme, bind_host, port, core.DevAdminToken)
+        console.println("  Or via env:  export DOOR_ADDR={}://{}:{} DOOR_TOKEN={}", ui_scheme, bind_host, port, core.DevAdminToken)
       }
     }
   }
 
   cfg_roles: []core.RoleSpec
   if cfg_file.len > 0 {
+    if auto_discovered_cfg {
+      console.println("door: auto-discovered ./{} (pass --config to override)", cfg_file)
+    }
     // T0 boot region: DCF AST, target specs, and connector specs are freed before serve_door().
     region boot_cfg(label: "door.server.boot_cfg", limit: 16 * 1024 * 1024, block: 64 * 1024) {
       loaded := core.load_door_config_file(cfg_file)
@@ -428,6 +667,7 @@ fn cmd_server(args: []const str) i32 in region out {
     port: port,
     tunnel_port: tport,
     enable_ui: ui_on,
+    dev_mode: dev_mode,
     dial_ca_pubkey: dial_pub,
     roles: cfg_roles,
     tls_cert: tls_cert,
@@ -446,10 +686,21 @@ fn cmd_targets(args: []const str) i32 in region {
     sub = args[0]
     sub_args = args[1..]
   }
-  srv := resolve_server(args)
-  tok := resolve_token(args)
-  cert := resolve_cert_b64(args)
   if sub == "list" {
+    parsed := validate_cmd_flags(sub_args, OutputFormatFlagDefs, true)
+    if !parsed.ok { return parsed.exit_code }
+    if parsed.positionals.len > 0 {
+      console.eprintln("error: unexpected argument '{}'", parsed.positionals[0])
+      return 2
+    }
+    srv := resolve_server(args)
+    rt := resolve_token_checked(args)
+    if !rt.ok {
+      console.eprintln("error: {}", rt.error)
+      return 2
+    }
+    tok := rt.value
+    cert := resolve_cert_b64(args)
     call := cli_api_call(srv, tok, cert, "GET", "/v1/targets", "")
     if !call.ok { return 1 }
     if call.resp.ok && want_table(args, terminal.is_attached(1)) {
@@ -460,11 +711,21 @@ fn cmd_targets(args: []const str) i32 in region {
     return ok_exit(call.resp.ok)
   }
   if sub == "add" {
-    pos := extract_positionals(sub_args, ClientValueFlags)
+    parsed := validate_cmd_flags(sub_args, TargetsAddFlagDefs, true)
+    if !parsed.ok { return parsed.exit_code }
+    pos := parsed.positionals
     if pos.len < 2 {
       console.eprintln("usage: door targets add <name> <host:port> [--protocol tcp|ssh|postgres|redis|http|udp|tcp+udp] [--roles admin,dba] [--description TEXT] [--max-session-secs 3600] [--require-approval] [--no-record] [--via connector1,connector2]")
       return 2
     }
+    srv := resolve_server(args)
+    rt := resolve_token_checked(args)
+    if !rt.ok {
+      console.eprintln("error: {}", rt.error)
+      return 2
+    }
+    tok := rt.value
+    cert := resolve_cert_b64(args)
     proto := find_flag(args, "--protocol", "tcp")
     roles := find_flag(args, "--roles", "admin")
     desc := find_flag(args, "--description", "")
@@ -492,19 +753,44 @@ fn cmd_targets(args: []const str) i32 in region {
     )
     call := cli_api_call(srv, tok, cert, "POST", "/v1/targets", body)
     if !call.ok { return 1 }
-    console.println("{}", call.resp.body)
+    if call.resp.ok && want_table(args, terminal.is_attached(1)) {
+      extra := ""
+      if via.len > 0 { extra = strings.format("{}, via={}", extra, via) }
+      if has_flag(args, "--require-approval") { extra = strings.format("{}, JIT", extra) }
+      console.println("saved target '{}' ({} -> {}, roles={}{})", pos[0], proto, pos[1], roles, extra)
+    } else if !call.resp.ok {
+      print_api_error_or_raw(args, &call.resp)
+    } else {
+      console.println("{}", call.resp.body)
+    }
     return ok_exit(call.resp.ok)
   }
   if sub == "rm" {
-    pos := extract_positionals(sub_args, ClientValueFlags)
+    parsed := validate_cmd_flags(sub_args, OutputFormatFlagDefs, true)
+    if !parsed.ok { return parsed.exit_code }
+    pos := parsed.positionals
     if pos.len < 1 {
       console.eprintln("usage: door targets rm <name>")
       return 2
     }
+    srv := resolve_server(args)
+    rt := resolve_token_checked(args)
+    if !rt.ok {
+      console.eprintln("error: {}", rt.error)
+      return 2
+    }
+    tok := rt.value
+    cert := resolve_cert_b64(args)
     body := strings.format("{{\"name\":{}}}", json.write_string(pos[0]))
     call := cli_api_call(srv, tok, cert, "POST", "/v1/targets/delete", body)
     if !call.ok { return 1 }
-    console.println("{}", call.resp.body)
+    if call.resp.ok && want_table(args, terminal.is_attached(1)) {
+      console.println("removed target '{}'", pos[0])
+    } else if !call.resp.ok {
+      print_api_error_or_raw(args, &call.resp)
+    } else {
+      console.println("{}", call.resp.body)
+    }
     return ok_exit(call.resp.ok)
   }
   console.eprintln("usage: door targets list [--table|--json] | add <name> <host:port> [...] | rm <name>")
@@ -518,10 +804,21 @@ fn cmd_sessions(args: []const str) i32 in region {
     sub = args[0]
     sub_args = args[1..]
   }
-  srv := resolve_server(args)
-  tok := resolve_token(args)
-  cert := resolve_cert_b64(args)
   if sub == "list" {
+    parsed := validate_cmd_flags(sub_args, OutputFormatFlagDefs, true)
+    if !parsed.ok { return parsed.exit_code }
+    if parsed.positionals.len > 0 {
+      console.eprintln("error: unexpected argument '{}'", parsed.positionals[0])
+      return 2
+    }
+    srv := resolve_server(args)
+    rt := resolve_token_checked(args)
+    if !rt.ok {
+      console.eprintln("error: {}", rt.error)
+      return 2
+    }
+    tok := rt.value
+    cert := resolve_cert_b64(args)
     call := cli_api_call(srv, tok, cert, "GET", "/v1/sessions", "")
     if !call.ok { return 1 }
     if call.resp.ok && want_table(args, terminal.is_attached(1)) {
@@ -532,22 +829,48 @@ fn cmd_sessions(args: []const str) i32 in region {
     return ok_exit(call.resp.ok)
   }
   if sub == "kill" {
-    pos := extract_positionals(sub_args, ClientValueFlags)
+    parsed := validate_cmd_flags(sub_args, OutputFormatFlagDefs, true)
+    if !parsed.ok { return parsed.exit_code }
+    pos := parsed.positionals
     if pos.len < 1 {
       console.eprintln("usage: door sessions kill <id>")
       return 2
     }
+    srv := resolve_server(args)
+    rt := resolve_token_checked(args)
+    if !rt.ok {
+      console.eprintln("error: {}", rt.error)
+      return 2
+    }
+    tok := rt.value
+    cert := resolve_cert_b64(args)
     call := cli_api_call(srv, tok, cert, "POST", strings.format("/v1/sessions/{}/terminate", url_encode_segment(pos[0])), "{}")
     if !call.ok { return 1 }
-    console.println("{}", call.resp.body)
+    if call.resp.ok && want_table(args, terminal.is_attached(1)) {
+      console.write_str(format_session_kill_summary(call.resp.body))
+    } else if !call.resp.ok {
+      print_api_error_or_raw(args, &call.resp)
+    } else {
+      console.println("{}", call.resp.body)
+    }
     return ok_exit(call.resp.ok)
   }
   if sub == "recording" {
-    pos := extract_positionals(sub_args, ClientValueFlags)
+    parsed := validate_cmd_flags(sub_args, SessionRecordingFlagDefs, true)
+    if !parsed.ok { return parsed.exit_code }
+    pos := parsed.positionals
     if pos.len < 1 {
       console.eprintln("usage: door sessions recording <id> [--raw|--json]")
       return 2
     }
+    srv := resolve_server(args)
+    rt := resolve_token_checked(args)
+    if !rt.ok {
+      console.eprintln("error: {}", rt.error)
+      return 2
+    }
+    tok := rt.value
+    cert := resolve_cert_b64(args)
     call := cli_api_call(srv, tok, cert, "GET", strings.format("/v1/sessions/{}/recording", url_encode_segment(pos[0])), "")
     if !call.ok { return 1 }
     is_tty := terminal.is_attached(1)
@@ -577,10 +900,21 @@ fn cmd_requests(args: []const str) i32 in region {
     sub = args[0]
     sub_args = args[1..]
   }
-  srv := resolve_server(args)
-  tok := resolve_token(args)
-  cert := resolve_cert_b64(args)
   if sub == "list" {
+    parsed := validate_cmd_flags(sub_args, OutputFormatFlagDefs, true)
+    if !parsed.ok { return parsed.exit_code }
+    if parsed.positionals.len > 0 {
+      console.eprintln("error: unexpected argument '{}'", parsed.positionals[0])
+      return 2
+    }
+    srv := resolve_server(args)
+    rt := resolve_token_checked(args)
+    if !rt.ok {
+      console.eprintln("error: {}", rt.error)
+      return 2
+    }
+    tok := rt.value
+    cert := resolve_cert_b64(args)
     call := cli_api_call(srv, tok, cert, "GET", "/v1/requests", "")
     if !call.ok { return 1 }
     if call.resp.ok && want_table(args, terminal.is_attached(1)) {
@@ -591,27 +925,59 @@ fn cmd_requests(args: []const str) i32 in region {
     return ok_exit(call.resp.ok)
   }
   if sub == "show" {
-    pos := extract_positionals(sub_args, ClientValueFlags)
+    parsed := validate_cmd_flags(sub_args, RequestShowFlagDefs, true)
+    if !parsed.ok { return parsed.exit_code }
+    pos := parsed.positionals
     if pos.len < 1 {
       console.eprintln("usage: door requests show <id> [--peek]")
       return 2
     }
+    srv := resolve_server(args)
+    rt := resolve_token_checked(args)
+    if !rt.ok {
+      console.eprintln("error: {}", rt.error)
+      return 2
+    }
+    tok := rt.value
+    cert := resolve_cert_b64(args)
     suffix := ""
     if has_flag(args, "--peek") { suffix = "?peek=1" }
     call := cli_api_call(srv, tok, cert, "GET", strings.format("/v1/requests/{}{}", url_encode_segment(pos[0]), suffix), "")
     if !call.ok { return 1 }
-    console.println("{}", call.resp.body)
+    if call.resp.ok && want_table(args, terminal.is_attached(1)) {
+      console.write_str(format_request_show_summary(call.resp.body))
+    } else if !call.resp.ok {
+      print_api_error_or_raw(args, &call.resp)
+    } else {
+      console.println("{}", call.resp.body)
+    }
     return ok_exit(call.resp.ok)
   }
   if sub == "approve" || sub == "deny" {
-    pos := extract_positionals(sub_args, ClientValueFlags)
+    parsed := validate_cmd_flags(sub_args, OutputFormatFlagDefs, true)
+    if !parsed.ok { return parsed.exit_code }
+    pos := parsed.positionals
     if pos.len < 1 {
       console.eprintln("usage: door requests {} <id>", sub)
       return 2
     }
+    srv := resolve_server(args)
+    rt := resolve_token_checked(args)
+    if !rt.ok {
+      console.eprintln("error: {}", rt.error)
+      return 2
+    }
+    tok := rt.value
+    cert := resolve_cert_b64(args)
     call := cli_api_call(srv, tok, cert, "POST", strings.format("/v1/requests/{}/{}", url_encode_segment(pos[0]), sub), "{}")
     if !call.ok { return 1 }
-    console.println("{}", call.resp.body)
+    if call.resp.ok && want_table(args, terminal.is_attached(1)) {
+      console.write_str(format_request_decision_summary(sub, call.resp.body))
+    } else if !call.resp.ok {
+      print_api_error_or_raw(args, &call.resp)
+    } else {
+      console.println("{}", call.resp.body)
+    }
     return ok_exit(call.resp.ok)
   }
   console.eprintln("usage: door requests list [--table|--json] | show <id> [--peek] | approve <id> | deny <id>")
@@ -625,10 +991,21 @@ fn cmd_token(args: []const str) i32 in region {
     sub = args[0]
     sub_args = args[1..]
   }
-  srv := resolve_server(args)
-  tok := resolve_token(args)
-  cert := resolve_cert_b64(args)
   if sub == "create" {
+    parsed := validate_cmd_flags(sub_args, TokenCreateFlagDefs, true)
+    if !parsed.ok { return parsed.exit_code }
+    if parsed.positionals.len > 0 {
+      console.eprintln("error: unexpected argument '{}'", parsed.positionals[0])
+      return 2
+    }
+    srv := resolve_server(args)
+    rt := resolve_token_checked(args)
+    if !rt.ok {
+      console.eprintln("error: {}", rt.error)
+      return 2
+    }
+    tok := rt.value
+    cert := resolve_cert_b64(args)
     subj := find_flag(args, "--subject", "user")
     roles := find_flag(args, "--roles", "viewer")
     ttl_part: str = ""
@@ -649,28 +1026,66 @@ fn cmd_token(args: []const str) i32 in region {
     body := strings.format("{{\"subject\":{},\"roles\":{},{}}}", json.write_string(subj), json.write_string(roles), ttl_part)
     call := cli_api_call(srv, tok, cert, "POST", "/v1/tokens", body)
     if !call.ok { return 1 }
-    console.println("{}", call.resp.body)
+    if call.resp.ok && want_table(args, terminal.is_attached(1)) {
+      console.write_str(format_token_create_summary(call.resp.body, srv))
+    } else if !call.resp.ok {
+      print_api_error_or_raw(args, &call.resp)
+    } else {
+      console.println("{}", call.resp.body)
+    }
     return ok_exit(call.resp.ok)
   }
   if sub == "list" {
+    parsed := validate_cmd_flags(sub_args, OutputFormatFlagDefs, true)
+    if !parsed.ok { return parsed.exit_code }
+    if parsed.positionals.len > 0 {
+      console.eprintln("error: unexpected argument '{}'", parsed.positionals[0])
+      return 2
+    }
+    srv := resolve_server(args)
+    rt := resolve_token_checked(args)
+    if !rt.ok {
+      console.eprintln("error: {}", rt.error)
+      return 2
+    }
+    tok := rt.value
+    cert := resolve_cert_b64(args)
     call := cli_api_call(srv, tok, cert, "GET", "/v1/tokens", "")
     if !call.ok { return 1 }
     if call.resp.ok && want_table(args, terminal.is_attached(1)) {
       console.write_str(format_tokens_table(call.resp.body))
+    } else if !call.resp.ok {
+      print_api_error_or_raw(args, &call.resp)
     } else {
       console.println("{}", call.resp.body)
     }
     return ok_exit(call.resp.ok)
   }
   if sub == "revoke" {
-    pos := extract_positionals(sub_args, ClientValueFlags)
+    parsed := validate_cmd_flags(sub_args, OutputFormatFlagDefs, true)
+    if !parsed.ok { return parsed.exit_code }
+    pos := parsed.positionals
     if pos.len < 1 {
       console.eprintln("usage: door token revoke <token-id>")
       return 2
     }
+    srv := resolve_server(args)
+    rt := resolve_token_checked(args)
+    if !rt.ok {
+      console.eprintln("error: {}", rt.error)
+      return 2
+    }
+    tok := rt.value
+    cert := resolve_cert_b64(args)
     call := cli_api_call(srv, tok, cert, "POST", strings.format("/v1/tokens/{}/revoke", url_encode_segment(pos[0])), "{}")
     if !call.ok { return 1 }
-    console.println("{}", call.resp.body)
+    if call.resp.ok && want_table(args, terminal.is_attached(1)) {
+      console.write_str(format_token_revoke_summary(call.resp.body))
+    } else if !call.resp.ok {
+      print_api_error_or_raw(args, &call.resp)
+    } else {
+      console.println("{}", call.resp.body)
+    }
     return ok_exit(call.resp.ok)
   }
   console.eprintln("usage: door token create [--subject S] [--roles R] [--ttl SECS|--no-expiry] | list [--table|--json] | revoke <id>")
@@ -685,10 +1100,21 @@ fn cmd_connector(args: []const str) i32 in region {
     sub_args = args[1..]
   }
   if sub == "run" { return cmd_connector_run(sub_args) }
-  srv := resolve_server(args)
-  tok := resolve_token(args)
-  cert := resolve_cert_b64(args)
   if sub == "list" {
+    parsed := validate_cmd_flags(sub_args, OutputFormatFlagDefs, true)
+    if !parsed.ok { return parsed.exit_code }
+    if parsed.positionals.len > 0 {
+      console.eprintln("error: unexpected argument '{}'", parsed.positionals[0])
+      return 2
+    }
+    srv := resolve_server(args)
+    rt := resolve_token_checked(args)
+    if !rt.ok {
+      console.eprintln("error: {}", rt.error)
+      return 2
+    }
+    tok := rt.value
+    cert := resolve_cert_b64(args)
     call := cli_api_call(srv, tok, cert, "GET", "/v1/connectors", "")
     if !call.ok { return 1 }
     if call.resp.ok && want_table(args, terminal.is_attached(1)) {
@@ -699,11 +1125,21 @@ fn cmd_connector(args: []const str) i32 in region {
     return ok_exit(call.resp.ok)
   }
   if sub == "create" {
-    pos := extract_positionals(sub_args, ClientValueFlags)
+    parsed := validate_cmd_flags(sub_args, ConnectorCreateFlagDefs, true)
+    if !parsed.ok { return parsed.exit_code }
+    pos := parsed.positionals
     if pos.len < 1 {
       console.eprintln("usage: door connector create <name> [--description TEXT] [--roles R1,R2]")
       return 2
     }
+    srv := resolve_server(args)
+    rt := resolve_token_checked(args)
+    if !rt.ok {
+      console.eprintln("error: {}", rt.error)
+      return 2
+    }
+    tok := rt.value
+    cert := resolve_cert_b64(args)
     w := json.region_writer(160)
     json.object_begin(&w)
     json.field(&w, "name", pos[0])
@@ -717,32 +1153,70 @@ fn cmd_connector(args: []const str) i32 in region {
     body := json.finish(&w) catch "{}"
     call := cli_api_call(srv, tok, cert, "POST", "/v1/connectors", body)
     if !call.ok { return 1 }
-    console.println("{}", call.resp.body)
+    if call.resp.ok && want_table(args, terminal.is_attached(1)) {
+      console.write_str(format_connector_create_summary(call.resp.body, srv))
+    } else if !call.resp.ok {
+      print_api_error_or_raw(args, &call.resp)
+    } else {
+      console.println("{}", call.resp.body)
+    }
     return ok_exit(call.resp.ok)
   }
   if sub == "revoke" {
-    pos := extract_positionals(sub_args, ClientValueFlags)
+    parsed := validate_cmd_flags(sub_args, OutputFormatFlagDefs, true)
+    if !parsed.ok { return parsed.exit_code }
+    pos := parsed.positionals
     if pos.len < 1 {
       console.eprintln("usage: door connector revoke <name>")
       return 2
     }
+    srv := resolve_server(args)
+    rt := resolve_token_checked(args)
+    if !rt.ok {
+      console.eprintln("error: {}", rt.error)
+      return 2
+    }
+    tok := rt.value
+    cert := resolve_cert_b64(args)
     call := cli_api_call(srv, tok, cert, "POST", strings.format("/v1/connectors/{}/revoke", url_encode_segment(pos[0])), "{}")
     if !call.ok { return 1 }
-    console.println("{}", call.resp.body)
+    if call.resp.ok && want_table(args, terminal.is_attached(1)) {
+      console.write_str(format_connector_revoke_summary(call.resp.body))
+    } else if !call.resp.ok {
+      print_api_error_or_raw(args, &call.resp)
+    } else {
+      console.println("{}", call.resp.body)
+    }
     return ok_exit(call.resp.ok)
   }
   if sub == "roles" {
-    pos := extract_positionals(sub_args, ClientValueFlags)
+    parsed := validate_cmd_flags(sub_args, OutputFormatFlagDefs, true)
+    if !parsed.ok { return parsed.exit_code }
+    pos := parsed.positionals
     if pos.len < 1 {
       console.eprintln("usage: door connector roles <name> [R1,R2]   (no roles: remove them all)")
       return 2
     }
+    srv := resolve_server(args)
+    rt := resolve_token_checked(args)
+    if !rt.ok {
+      console.eprintln("error: {}", rt.error)
+      return 2
+    }
+    tok := rt.value
+    cert := resolve_cert_b64(args)
     roles := ""
     if pos.len >= 2 { roles = pos[1] }
     body := strings.format("{{\"roles\":{}}}", json.write_string(roles))
     call := cli_api_call(srv, tok, cert, "POST", strings.format("/v1/connectors/{}/roles", url_encode_segment(pos[0])), body)
     if !call.ok { return 1 }
-    console.println("{}", call.resp.body)
+    if call.resp.ok && want_table(args, terminal.is_attached(1)) {
+      console.write_str(format_connector_roles_summary(call.resp.body))
+    } else if !call.resp.ok {
+      print_api_error_or_raw(args, &call.resp)
+    } else {
+      console.println("{}", call.resp.body)
+    }
     return ok_exit(call.resp.ok)
   }
   console.eprintln("usage: door connector create <name> [--description TEXT] [--roles R] | list [--table|--json] | revoke <name> | roles <name> [R1,R2] | run ...")
@@ -757,33 +1231,13 @@ fn read_connector_token(args: []const str) str in region out {
   }
   file := find_flag(args, "--token-file", "")
   if file.len > 0 {
-    f := core.open_file_jailed(file) catch {
-      console.eprintln("error: cannot read --token-file '{}'", file)
+    fr := read_token_from_file("--token-file", file)
+    if !fr.ok {
+      console.eprintln("error: {}", fr.error)
       return ""
     }
-    defer fs.close(&f)
-    md := fs.file_metadata(&f) catch {
-      console.eprintln("error: cannot read --token-file '{}'", file)
-      return ""
-    }
-    if !fs.is_file(md) {
-      console.eprintln("error: --token-file '{}' must be a regular file", file)
-      return ""
-    }
-    if (md.mode & 63) != 0 {
-      console.eprintln("error: --token-file '{}' is readable or writable by group/others; chmod 600 it", file)
-      return ""
-    }
-    region sec(label: "door.cli.connector_token", limit: 32 * 1024, zero_on_exit: true) {
-      raw := fs.read_contents(&f, 4096) catch []
-      t := strings.trim(#cast(str, raw))
-      if t.len == 0 {
-        console.eprintln("error: --token-file '{}' is empty", file)
-        return ""
-      }
-      in out {
-        return #clone(t)
-      }
+    in out {
+      return #clone(fr.value)
     }
   }
   t := env_or("DOOR_CONNECTOR_TOKEN", "")
@@ -792,6 +1246,16 @@ fn read_connector_token(args: []const str) str in region out {
 }
 
 fn cmd_connector_run(args: []const str) i32 in region {
+  if has_flag(args, "--token") {
+    console.eprintln("error: connector tokens are never accepted on the command line; use DOOR_CONNECTOR_TOKEN or --token-file FILE")
+    return 2
+  }
+  parsed := validate_cmd_flags(args, ConnectorRunFlagDefs, false)
+  if !parsed.ok { return parsed.exit_code }
+  if parsed.positionals.len > 0 {
+    console.eprintln("error: unexpected argument '{}'", parsed.positionals[0])
+    return 2
+  }
   gw := find_flag(args, "--gateway", env_or("DOOR_CONNECTOR_GATEWAY", ""))
   if gw.len == 0 || core.host_of(gw).len == 0 || !strings.contains(gw, ":") {
     console.eprintln("usage: door connector run --gateway HOST:PORT --allow [udp:]CIDR|IP|HOST:PORTS,... [--client-tunnels [udp:]TARGET=127.0.0.1:PORT,...] [--token-file F] [--ca F | --pin sha256:HEX] [--insecure-dev]")
@@ -864,10 +1328,22 @@ fn cmd_connector_run(args: []const str) i32 in region {
 }
 
 fn cmd_audit(args: []const str) i32 in region {
-  srv := resolve_server(args)
-  tok := resolve_token(args)
-  cert := resolve_cert_b64(args)
+  is_human := want_table(args, terminal.is_attached(1))
   if args.len > 0 && args[0] == "reanchor" {
+    parsed := validate_cmd_flags(args[1..], AuditReanchorFlagDefs, true)
+    if !parsed.ok { return parsed.exit_code }
+    if parsed.positionals.len > 0 {
+      console.eprintln("error: unexpected argument '{}'", parsed.positionals[0])
+      return 2
+    }
+    srv := resolve_server(args)
+    rt := resolve_token_checked(args)
+    if !rt.ok {
+      console.eprintln("error: {}", rt.error)
+      return 2
+    }
+    tok := rt.value
+    cert := resolve_cert_b64(args)
     confirm := find_flag(args, "--confirm", "")
     if confirm.len == 0 {
       console.eprintln("usage: door audit reanchor --confirm <head_hash>   (head_hash from `door audit --verify`)")
@@ -876,13 +1352,45 @@ fn cmd_audit(args: []const str) i32 in region {
     body := strings.format("{{\"confirm_head_hash\":{}}}", json.write_string(confirm))
     call := cli_api_call(srv, tok, cert, "POST", "/v1/audit/reanchor", body)
     if !call.ok { return 1 }
-    console.println("{}", call.resp.body)
+    if call.resp.ok && is_human {
+      console.write_str(format_audit_reanchor_summary(call.resp.body))
+    } else if !call.resp.ok {
+      print_api_error_or_raw(args, &call.resp)
+    } else {
+      console.println("{}", call.resp.body)
+    }
     return ok_exit(call.resp.ok)
   }
+  parsed := validate_cmd_flags(args, AuditFlagDefs, true)
+  if !parsed.ok { return parsed.exit_code }
+  if parsed.positionals.len > 0 {
+    console.eprintln("error: unknown audit subcommand '{}'", parsed.positionals[0])
+    console.eprintln("usage: door audit [--verify] [--table|--json] | reanchor --confirm <head_hash>")
+    return 2
+  }
+  srv := resolve_server(args)
+  rt := resolve_token_checked(args)
+  if !rt.ok {
+    console.eprintln("error: {}", rt.error)
+    return 2
+  }
+  tok := rt.value
+  cert := resolve_cert_b64(args)
+  verify := has_flag(args, "--verify")
   path := "/v1/audit"
-  if has_flag(args, "--verify") { path = "/v1/audit/verify" }
+  if verify { path = "/v1/audit/verify" }
   call := cli_api_call(srv, tok, cert, "GET", path, "")
   if !call.ok { return 1 }
-  console.println("{}", call.resp.body)
+  if is_human {
+    if verify && (call.resp.ok || call.resp.status == 409) {
+      console.write_str(format_audit_verify_summary(call.resp.body))
+    } else if call.resp.ok {
+      console.write_str(format_audit_table(call.resp.body))
+    } else {
+      print_api_error_or_raw(args, &call.resp)
+    }
+  } else {
+    console.println("{}", call.resp.body)
+  }
   return ok_exit(call.resp.ok)
 }

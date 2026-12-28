@@ -597,6 +597,11 @@
               <div id="tk-banner-val" class="secret-val"></div>
               <button type="button" class="btn sm primary" data-act="copy-el" data-el="tk-banner-val">Copy Token</button>
             </div>
+            <div class="faint">Log in with the CLI:</div>
+            <div class="secret-row">
+              <div id="tk-banner-login" class="secret-val"></div>
+              <button type="button" class="btn sm" data-act="copy-el" data-el="tk-banner-login">Copy Login Command</button>
+            </div>
           </div>
         </div>
 
@@ -1099,7 +1104,9 @@ function renderTargets() {
 
   document.getElementById("tbl-targets").innerHTML = filtered.map(function (t) {
     const udpFlag = t.protocol === "udp" ? " --udp" : "";
-    const cmd = "door connect " + shQuote(t.name) + udpFlag + dialFlag;
+    const cmd = t.protocol === "ssh"
+      ? "door ssh " + shQuote(t.name) + dialFlag
+      : "door connect " + shQuote(t.name) + udpFlag + dialFlag;
     const viaHtml = t.via ? '<div class="faint">via ' + esc(t.via.split(",").join(", ")) + "</div>" : "";
     const descHtml = t.description ? '<div class="target-desc" title="' + esc(t.description) + '">' + esc(t.description) + "</div>" : "";
     const srcBadge = t.source === "config" ? '<span class="badge">config</span>' : "";
@@ -1549,7 +1556,8 @@ async function submitAuthorize(ev) {
     const r = await api("POST", "/v1/sessions/authorize", { target: target, reason: reason });
     resEl.classList.remove("hidden");
     if (r.pending_approval) {
-      const cliCmd = "door connect " + shQuote(target) + " --request " + shQuote(r.request_id);
+      const cliBase = r.protocol === "ssh" ? "door ssh " : "door connect ";
+      const cliCmd = cliBase + shQuote(target) + " --request " + shQuote(r.request_id);
       resEl.innerHTML =
         '<div class="banner"><div class="secret-block">' +
         '<div class="banner-title">JIT Approval Requested (' + esc(r.request_id) + ")</div>" +
@@ -1561,7 +1569,8 @@ async function submitAuthorize(ev) {
         "</div></div></div>";
       toast("Created JIT request " + r.request_id);
     } else if (r.authorized) {
-      const cliCmd = "door connect " + shQuote(target);
+      const cliBase = r.protocol === "ssh" ? "door ssh " : "door connect ";
+      const cliCmd = cliBase + shQuote(target);
       resEl.innerHTML =
         '<div class="banner ok"><div class="secret-block">' +
         '<div class="banner-title">Session Authorized — ' + esc(r.session_id) + "</div>" +
@@ -1910,6 +1919,7 @@ async function mintToken(ev) {
     document.getElementById("tk-banner-title").textContent = "Minted Token " + r.id + " for '" + r.subject + "' (shown once)";
     document.getElementById("tk-banner-sub").textContent = "Roles: " + r.roles + " · Expires: " + (r.expires_at === 0 ? "Never" : fmtTime(r.expires_at));
     document.getElementById("tk-banner-val").textContent = r.token;
+    document.getElementById("tk-banner-login").textContent = "door login --server " + shQuote(location.origin) + " --token " + shQuote(r.token);
     document.getElementById("tk-banner").classList.remove("hidden");
     document.getElementById("tk-sub").value = "";
     KitUI.closePanel("token-form-panel");

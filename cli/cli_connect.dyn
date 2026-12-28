@@ -1,19 +1,24 @@
-// `door connect`, `door ssh`, and `door proxy`: local TCP and UDP tunnel listeners,
-// ephemeral SSH tunnels, OpenSSH ProxyCommand stdio relay, session authorization,
-// Dial Ed25519 access-certificate minting, and JIT break-glass approval polling.
+// `door connect`, `door ssh`, `door ssh-config`, `door proxy`, `door exec`, and `door open`:
+// local TCP and UDP tunnel listeners (with ephemeral port support), ephemeral SSH/exec tunnels,
+// OpenSSH config generation, ProxyCommand stdio relay, browser app launcher, session
+// authorization, Dial Ed25519 access-certificate minting, and JIT break-glass approval polling.
 
 use cryptocore "core/crypto/core"
+use "core/io"
 use "core/parse"
 use "core/slice"
 use json "core/encoding/json"
 use "core/strings"
 use "std/console"
+use "std/fs"
 use "std/net"
 use "std/net/socket"
 use "std/process"
 use "std/process/signal"
+use "std/terminal"
 use "std/time"
 use core "../core"
+use kit "../deps/kit"
 
 // Extracts the host part of a gateway URL, preserving brackets for IPv6 literals
 // (e.g. "https://[::1]:9200/ui" -> "[::1]").
@@ -33,13 +38,58 @@ fn extract_host_from_url(url: str) str {
   return strings.cut(s, ":").before
 }
 
-struct DialMintOpts {
+pub struct DialMintOpts {
   enabled: bool,
   dial_addr: str,
   dial_tok: str,
+  dial_cacert: str,
   subject: str,
   target: str,
   ttl: i64,
+}
+
+pub struct DialMintResolveResult {
+  ok: bool,
+  error: str,
+  opts: DialMintOpts,
+}
+
+// Resolves Dial address, token, and CA bundle from CLI flags (`--dial-addr`, `--dial-token`,
+// `--dial-token-file`) layered over `kit.resolve_dial_config(cwd)` (env -> `.dial.dcf` -> `~/.config/dial/config.dcf`).
+pub fn resolve_dial_mint_opts(
+  args: []const str,
+  dcfg: *const kit.DialClientConfig,
+  target: str,
+) DialMintResolveResult in region {
+  dial_addr := find_flag(args, "--dial-addr", "")
+  if dial_addr.len == 0 { dial_addr = dcfg.addr }
+  if dial_addr.len == 0 { dial_addr = "http://127.0.0.1:8200" }
+
+  dial_tok := find_flag(args, "--dial-token", "")
+  if dial_tok.len == 0 {
+    tf := find_flag(args, "--dial-token-file", "")
+    if tf.len > 0 {
+      fr := read_token_from_file("--dial-token-file", tf)
+      if !fr.ok { return .{ ok: false, error: fr.error } }
+      dial_tok = fr.value
+    }
+  }
+  if dial_tok.len == 0 { dial_tok = dcfg.token }
+
+  subj := find_flag(args, "--subject", env_or("USER", "operator"))
+  ttl := parse.value<i64>(find_flag(args, "--cert-ttl", "300")) catch 300
+  return .{
+    ok: true,
+    opts: .{
+      enabled: true,
+      dial_addr: dial_addr,
+      dial_tok: dial_tok,
+      dial_cacert: dcfg.cacert,
+      subject: subj,
+      target: target,
+      ttl: ttl,
+    },
+  }
 }
 
 pub struct SshDest {
@@ -49,10 +99,102 @@ pub struct SshDest {
 
 pub fn parse_ssh_dest(spec: str) SshDest {
   at := core.find_byte(spec, '@')
-  if at > 0 && at + 1 < spec.len {
-    return .{ user: spec[..at], target: spec[at + 1..] }
-  }
+  if at > 0 && at + 1 < spec.len { return .{ user: spec[..at], target: spec[at + 1..] } }
   return .{ user: "", target: spec }
+}
+
+// Builds the argv passed to `ssh` by `door ssh`, pinning `HostKeyAlias=<target>` so
+// ephemeral 127.0.0.1:<port> binds never pollute `~/.ssh/known_hosts` or trigger warnings.
+pub fn build_ssh_argv(
+  ssh_bin: str,
+  target: str,
+  user: str,
+  port: u16,
+  extra_pos: []const str,
+  after_dash: []const str,
+) []str in region {
+  host_key_opt := strings.format("HostKeyAlias={}", target)
+  port_str := strings.format("{}", port)
+  host_arg := "127.0.0.1"
+  if user.len > 0 {
+    host_arg = strings.format("{}@127.0.0.1", user)
+  }
+  argv_len := 6 + extra_pos.len + after_dash.len
+  ssh_argv := #alloc([]str, argv_len)
+  ssh_argv[0] = ssh_bin
+  ssh_argv[1] = "-o"
+  ssh_argv[2] = host_key_opt
+  ssh_argv[3] = "-p"
+  ssh_argv[4] = port_str
+  ssh_argv[5] = host_arg
+  idx: usize = 6
+  for a in extra_pos {
+    ssh_argv[idx] = a
+    idx += 1
+  }
+  for a in after_dash {
+    ssh_argv[idx] = a
+    idx += 1
+  }
+  return ssh_argv
+}
+
+pub struct ListenPortSpec {
+  explicit: bool,
+  port: u16,
+  invalid: bool,
+}
+
+pub fn parse_listen_port_arg(args: []const str) ListenPortSpec {
+  raw := find_flag(args, "--listen-port", "")
+  if raw.len == 0 && !has_flag(args, "--listen-port") {
+    return .{ explicit: false, port: 19222, invalid: false }
+  }
+  if raw.len == 0 { return .{ explicit: true, port: 0, invalid: true } }
+  v := parse.value<i64>(raw) catch -1
+  if v < 0 || v > 65535 { return .{ explicit: true, port: 0, invalid: true } }
+  return .{ explicit: true, port: #cast(u16, v), invalid: false }
+}
+
+pub fn connect_protocol_hint(protocol: str, target: str, port: u16) str in region {
+  if protocol == "postgres" { return strings.format("psql -h 127.0.0.1 -p {}", port) }
+  if protocol == "redis" { return strings.format("redis-cli -h 127.0.0.1 -p {}", port) }
+  if protocol == "ssh" {
+    return strings.format("ssh -o HostKeyAlias={} -p {} 127.0.0.1", target, port)
+  }
+  if protocol == "mysql" { return strings.format("mysql -h 127.0.0.1 -P {}", port) }
+  if protocol == "http" { return strings.format("http://127.0.0.1:{}", port) }
+  return ""
+}
+
+// Environment variable overrides injected by `door exec <target> -- <cmd...>`.
+pub fn build_exec_env_overrides(protocol: str, target: str, port: u16) []str in region {
+  out: [..]str
+  #reserve(&out, 8)
+  #push(&out, "DOOR_LOCAL_HOST=127.0.0.1")
+  #push(&out, strings.format("DOOR_LOCAL_PORT={}", port))
+  #push(&out, strings.format("DOOR_TARGET={}", target))
+  if protocol == "postgres" {
+    #push(&out, "PGHOST=127.0.0.1")
+    #push(&out, strings.format("PGPORT={}", port))
+  } else if protocol == "redis" {
+    #push(&out, "REDISCLI_HOST=127.0.0.1")
+    #push(&out, strings.format("REDISCLI_PORT={}", port))
+  } else if protocol == "mysql" {
+    #push(&out, "MYSQL_HOST=127.0.0.1")
+    #push(&out, strings.format("MYSQL_TCP_PORT={}", port))
+  } else if protocol == "http" {
+    #push(&out, strings.format("DOOR_LOCAL_URL=http://127.0.0.1:{}", port))
+  }
+  return out[..]
+}
+
+pub fn format_app_url(server_url: str, target: str) str in region {
+  base := strings.trim(server_url)
+  for base.len > 0 && base[base.len - 1] == '/' {
+    base = base[..base.len - 1]
+  }
+  return strings.format("{}/app/{}/", base, url_encode_segment(target))
 }
 
 struct PreparedConnectAuth {
@@ -82,6 +224,16 @@ fn connect_log(quiet_stdout: bool, msg: str) {
   }
 }
 
+fn print_auth_failure(status: u16, body: str) in region {
+  msg := extract_api_error(#cast([]const u8, body))
+  console.eprintln("error: authorization failed (HTTP {}): {}", status, msg)
+  if status == 401 {
+    console.eprintln("  hint: run `door login` or check DOOR_TOKEN")
+  } else if status == 403 || status == 404 {
+    console.eprintln("  hint: run `door targets` to see targets available to your account")
+  }
+}
+
 fn prepare_connect_auth(
   args: []const str,
   target: str,
@@ -90,35 +242,43 @@ fn prepare_connect_auth(
   quiet_stdout: bool,
 ) PreparedConnectAuth in region {
   srv := resolve_server(args)
-  tok := resolve_token(args)
+  rt := resolve_token_checked(args)
+  if !rt.ok {
+    console.eprintln("error: {}", rt.error)
+    return .{ exit_code: 2 }
+  }
+  tok := rt.value
   cert := resolve_cert_b64(args)
   reason := find_flag(args, "--reason", default_reason)
 
   explicit_dial := find_flag(args, "--dial-addr", "")
-  via_dial := has_flag(args, "--via-dial") || explicit_dial.len > 0 || env_or("DOOR_VIA_DIAL", "") == "1"
+  dial_tok_file := find_flag(args, "--dial-token-file", "")
+  dial_tok_flag := find_flag(args, "--dial-token", "")
+  via_dial := has_flag(args, "--via-dial") || explicit_dial.len > 0 || dial_tok_file.len > 0 || dial_tok_flag.len > 0 || env_or("DOOR_VIA_DIAL", "") == "1"
   dial_opts := DialMintOpts{}
   if via_dial && cert.len == 0 {
-    dial_addr := explicit_dial
-    if dial_addr.len == 0 { dial_addr = env_or("DIAL_ADDR", "http://127.0.0.1:8200") }
-    dial_tok := find_flag(args, "--dial-token", env_or("DIAL_TOKEN", ""))
-    subj := find_flag(args, "--subject", env_or("USER", "operator"))
-    ttl := parse.value<i64>(find_flag(args, "--cert-ttl", "300")) catch 300
-    dial_opts = .{
-      enabled: true,
-      dial_addr: dial_addr,
-      dial_tok: dial_tok,
-      subject: subj,
-      target: target,
-      ttl: ttl,
+    dcfg := kit.resolve_dial_config("")
+    dm := resolve_dial_mint_opts(args, &dcfg, target)
+    if !dm.ok {
+      console.eprintln("error: {}", dm.error)
+      return .{ exit_code: 2 }
     }
-    minted := core.mint_dial_access_cert(dial_addr, dial_tok, subj, target, ttl)
+    dial_opts = dm.opts
+    minted := core.mint_dial_access_cert_tls(
+      dial_opts.dial_addr,
+      dial_opts.dial_tok,
+      dial_opts.dial_cacert,
+      dial_opts.subject,
+      dial_opts.target,
+      dial_opts.ttl,
+    )
     if !minted.ok {
       console.eprintln("error: {}", minted.error)
       return .{ exit_code: 1 }
     }
     cert = minted.cert_b64
     tok = ""
-    connect_log(quiet_stdout, strings.format("door: minted {}s Ed25519 access cert from dial ({}) for '{}' -> '{}'", ttl, dial_addr, subj, target))
+    connect_log(quiet_stdout, strings.format("door: minted {}s Ed25519 access cert from dial ({}) for '{}' -> '{}'", dial_opts.ttl, dial_opts.dial_addr, dial_opts.subject, target))
   }
 
   wait_secs := parse.value<i64>(find_flag(args, "--wait", "300")) catch -1
@@ -149,7 +309,7 @@ fn prepare_connect_auth(
         return .{ ok: true, pending_no_wait: true }
       }
     } else if a.kind != AuthOk {
-      console.eprintln("authorization failed (HTTP {}): {}", a.status, a.body)
+      print_auth_failure(a.status, a.body)
       return .{ exit_code: 1 }
     } else {
       sid = a.session_id
@@ -191,16 +351,66 @@ fn prepare_connect_auth(
   }
 }
 
+struct BoundTcpListener {
+  ok: bool,
+  fell_back: bool,
+  actual_port: u16,
+  listener: net.Listener,
+}
+
+fn bind_tcp_or_fallback(lport: u16, explicit: bool) BoundTcpListener {
+  listener := core.local_tunnel_listen(lport) catch {
+    if explicit {
+      console.eprintln("error: cannot listen on 127.0.0.1:{}", lport)
+      return .{ ok: false }
+    }
+    fb := core.local_tunnel_listen(0) catch {
+      console.eprintln("error: cannot bind an ephemeral local port on 127.0.0.1")
+      return .{ ok: false }
+    }
+    ap := core.listening_port(fb.descriptor, 0)
+    return .{ ok: true, fell_back: true, actual_port: ap, listener: #take(&fb) }
+  }
+  ap := core.listening_port(listener.descriptor, lport)
+  return .{ ok: true, fell_back: false, actual_port: ap, listener: #take(&listener) }
+}
+
+struct BoundUdpSocket {
+  ok: bool,
+  fell_back: bool,
+  actual_port: u16,
+  fd: isize,
+}
+
+fn bind_udp_or_fallback(lport: u16, explicit: bool) BoundUdpSocket {
+  fd := core.udp_local_bind(lport) catch {
+    if explicit {
+      console.eprintln("error: cannot listen on udp 127.0.0.1:{}", lport)
+      return .{ ok: false, fd: -1 }
+    }
+    fb := core.udp_local_bind(0) catch {
+      console.eprintln("error: cannot bind an ephemeral local UDP port on 127.0.0.1")
+      return .{ ok: false, fd: -1 }
+    }
+    ap := core.listening_port(fb, 0)
+    return .{ ok: true, fell_back: true, actual_port: ap, fd: fb }
+  }
+  ap := core.listening_port(fd, lport)
+  return .{ ok: true, fell_back: false, actual_port: ap, fd: fd }
+}
+
 fn cmd_connect(args: []const str) i32 in region {
-  pos := extract_positionals(args, ClientValueFlags)
+  parsed := validate_cmd_flags(args, ConnectFlagDefs, true)
+  if !parsed.ok { return parsed.exit_code }
+  pos := parsed.positionals
   if pos.len < 1 {
-    console.eprintln("usage: door connect <target> [--once] [--via-dial] [--dial-addr URL] [--cert-ttl 300] [--listen-port 19222] [--reason TEXT] [--cert FILE] [--wait 300|--no-wait] [--request ID]")
+    console.eprintln("usage: door connect <target> [--once] [--via-dial] [--dial-addr URL] [--dial-token-file FILE] [--cert-ttl 300] [--listen-port 19222|0] [--reason TEXT] [--cert FILE] [--wait 300|--no-wait] [--request ID]")
     return 2
   }
   target := pos[0]
-  lport := port_flag(args, "--listen-port", "19222")
-  if lport == 0 {
-    console.eprintln("error: --listen-port must be a port number (1-65535)")
+  lps := parse_listen_port_arg(args)
+  if lps.invalid {
+    console.eprintln("error: --listen-port must be a port number (0-65535; 0 picks a free port)")
     return 2
   }
   want_udp := has_flag(args, "--udp")
@@ -234,22 +444,37 @@ fn cmd_connect(args: []const str) i32 in region {
     return 2
   }
   if want_udp || !core.protocol_allows_tcp(auth.protocol) {
-    return serve_connect_udp(auth.srv, auth.tok, auth.cert, &auth.dial_opts, target, auth.reason, lport, auth.host, auth.session_id, auth.grant_token, auth.tunnel_port, tunnel_tls, once, udp_idle)
+    return serve_connect_udp(auth.srv, auth.tok, auth.cert, &auth.dial_opts, target, auth.reason, lps.port, lps.explicit, auth.host, auth.session_id, auth.grant_token, auth.tunnel_port, tunnel_tls, once, udp_idle)
   }
 
   if once {
-    core.run_local_tunnel_once(lport, auth.taddr, auth.session_id, auth.grant_token, tunnel_tls) catch {
+    bound := bind_tcp_or_fallback(lps.port, lps.explicit)
+    if !bound.ok { return 1 }
+    listener := #take(&bound.listener)
+    defer net.listener_close(&listener)
+    actual_port := bound.actual_port
+    if bound.fell_back {
+      console.println("door: default port {} is busy; bound ephemeral port 127.0.0.1:{}", lps.port, actual_port)
+    }
+    console.println("door tunnel ready on 127.0.0.1:{} (session={}) — waiting for client connection...", actual_port, auth.session_id)
+    hint := connect_protocol_hint(auth.protocol, target, actual_port)
+    if hint.len > 0 {
+      console.println("  connect with: {}", hint)
+    }
+    core.run_local_tunnel_once_listener(&listener, auth.taddr, auth.session_id, auth.grant_token, tunnel_tls) catch {
       console.eprintln("door tunnel ended with error")
       return 1
     }
     return 0
   }
-  return serve_connect(auth.srv, auth.tok, auth.cert, &auth.dial_opts, target, auth.reason, lport, auth.host, auth.session_id, auth.grant_token, auth.tunnel_port, tunnel_tls)
+  return serve_connect(auth.srv, auth.tok, auth.cert, &auth.dial_opts, target, auth.protocol, auth.reason, lps.port, lps.explicit, auth.host, auth.session_id, auth.grant_token, auth.tunnel_port, tunnel_tls)
 }
 
 fn cmd_ssh(args: []const str) i32 in region {
   split := split_double_dash(args)
-  pos := extract_positionals(split.before, ClientValueFlags)
+  parsed := validate_cmd_flags(split.before, SshFlagDefs, true)
+  if !parsed.ok { return parsed.exit_code }
+  pos := parsed.positionals
   if pos.len < 1 {
     console.eprintln("usage: door ssh [user@]<target> [--reason TEXT] [--wait 300|--no-wait] [--request ID] [-- <ssh-args...>]")
     return 2
@@ -290,30 +515,11 @@ fn cmd_ssh(args: []const str) i32 in region {
   }
   defer core.ephemeral_tunnel_stop(eph)
 
-  port_str := strings.format("{}", eph.port)
-  host_arg := "127.0.0.1"
-  if user.len > 0 {
-    host_arg = strings.format("{}@127.0.0.1", user)
-  }
-  extra_pos := pos[1..]
-  argv_len := 4 + extra_pos.len + split.after.len
-  ssh_argv := #alloc([]str, argv_len)
-  ssh_argv[0] = ssh_bin
-  ssh_argv[1] = "-p"
-  ssh_argv[2] = port_str
-  ssh_argv[3] = host_arg
-  idx: usize = 4
-  for a in extra_pos {
-    ssh_argv[idx] = a
-    idx += 1
-  }
-  for a in split.after {
-    ssh_argv[idx] = a
-    idx += 1
-  }
+  ssh_argv := build_ssh_argv(ssh_bin, dest.target, user, eph.port, pos[1..], split.after)
+  parent_env := core.parent_environment()
 
   console.eprintln("door ssh: {} -> 127.0.0.1:{} (session={})", dest.target, eph.port, auth.session_id)
-  child := process.spawn(ssh_path, ssh_argv, .{}) catch {
+  child := process.spawn(ssh_path, ssh_argv, .{ environment: parent_env }) catch {
     console.eprintln("error: failed to launch '{}'", ssh_path)
     return 1
   }
@@ -322,14 +528,199 @@ fn cmd_ssh(args: []const str) i32 in region {
     console.eprintln("error: waiting for ssh failed")
     return 1
   }
-  if exited.signal != 0 {
-    return 128 + #cast(i32, exited.signal)
-  }
+  if exited.signal != 0 { return 128 + #cast(i32, exited.signal) }
   return #cast(i32, exited.code)
 }
 
+pub struct SshConfigResult {
+  content: str,
+  count: usize,
+}
+
+// Formats OpenSSH `Host <name>` blocks for every SSH target in a `GET /v1/targets` JSON payload.
+pub fn format_ssh_config(body: []const u8, explicit_context: str) SshConfigResult in region {
+  p := json.parse_borrowed_bytes(body) catch {
+    return .{ content: "# Generated by door ssh-config\n# No SSH targets available\n", count: 0 }
+  }
+  arr := json.object_get(p, "targets")
+  if !json.is_array(arr) {
+    return .{ content: "# Generated by door ssh-config\n# No SSH targets available\n", count: 0 }
+  }
+  b := strings.make_builder(512)
+  strings.push(&b, "# Generated by door ssh-config — do not edit manually\n")
+  n := json.count(arr)
+  count: usize = 0
+  for i in 0..n {
+    it := json.at(arr, i)
+    proto := json.get<str>(it, "protocol") catch ""
+    if proto != "ssh" { continue }
+    name := json.get<str>(it, "name") catch ""
+    if !core.valid_target_name(name) { continue }
+    strings.push(&b, "\nHost ")
+    strings.push(&b, name)
+    strings.push(&b, "\n  ProxyCommand door proxy ")
+    if explicit_context.len > 0 && valid_context_name(explicit_context) {
+      strings.push(&b, "--context ")
+      strings.push(&b, explicit_context)
+      strings.push_byte(&b, ' ')
+    }
+    strings.push(&b, name)
+    strings.push(&b, "\n  HostKeyAlias ")
+    strings.push(&b, name)
+    strings.push_byte(&b, '\n')
+    count += 1
+  }
+  if count == 0 {
+    strings.push(&b, "# No SSH targets available\n")
+  }
+  return .{ content: strings.text(&b), count: count }
+}
+
+const SshIncludeLine: str = "Include config.d/door.conf"
+
+// Idempotently prepends `Include config.d/door.conf` at the top of an `~/.ssh/config` file.
+pub fn upsert_ssh_include_line(existing: str) str in region {
+  pos: usize = 0
+  for pos < existing.len {
+    nl := pos
+    for nl < existing.len && existing[nl] != '\n' { nl += 1 }
+    line := strings.trim(existing[pos..nl])
+    if line == SshIncludeLine { return existing }
+    pos = nl + 1
+  }
+  if existing.len == 0 { return strings.format("{}\n", SshIncludeLine) }
+  return strings.format("{}\n\n{}", SshIncludeLine, existing)
+}
+
+fn write_private_file_atomic(path: str, content: str) !io.IoErr in region {
+  rnd := kit.random_hex(6) catch "tmp"
+  tmp_path := strings.format("{}.tmp.{}", path, rnd)
+  f := try fs.create_private(tmp_path)
+  errdefer {
+    fs.close(&f)
+    fs.remove(tmp_path) catch {}
+  }
+  fs.set_permissions(&f, 0o600) catch {}
+  try fs.write(&f, #cast([]const u8, content))
+  try fs.sync(&f)
+  fs.close(&f)
+  fs.rename(tmp_path, path) catch err {
+    fs.remove(tmp_path) catch {}
+    fail err
+  }
+}
+
+pub struct SshInstallResult {
+  ok: bool,
+  conf_path: str,
+  config_path: str,
+  include_added: bool,
+  error: str,
+}
+
+pub fn install_ssh_config_in(ssh_dir: str, rendered: str) SshInstallResult in region {
+  if ssh_dir.len == 0 { return .{ ok: false, error: "empty ssh directory" } }
+  base := ssh_dir
+  for base.len > 1 && base[base.len - 1] == '/' {
+    base = base[..base.len - 1]
+  }
+  conf_dir := strings.format("{}/config.d", base)
+  conf_path := strings.format("{}/door.conf", conf_dir)
+  config_path := strings.format("{}/config", base)
+
+  fs.make_directory_mode(base, 0o700) catch {
+    return .{ ok: false, error: strings.format("failed to create '{}'", base) }
+  }
+  fs.make_directory_mode(conf_dir, 0o700) catch {
+    return .{ ok: false, error: strings.format("failed to create '{}'", conf_dir) }
+  }
+  write_private_file_atomic(conf_path, rendered) catch {
+    return .{ ok: false, error: strings.format("failed to write '{}'", conf_path) }
+  }
+
+  existing := ""
+  if fs.exists(config_path) || fs.is_symbolic_link(fs.link_metadata(config_path) catch .{}) {
+    existing_raw := core.read_file_jailed(config_path, 512 * 1024) catch {
+      return .{
+        ok: false,
+        error: strings.format("wrote '{}' but refused to overwrite '{}' (unreadable, too large, or symlink): add 'Include config.d/door.conf' manually", conf_path, config_path),
+      }
+    }
+    if existing_raw.len > 0 {
+      existing = #cast(str, existing_raw)
+    }
+  }
+  updated := upsert_ssh_include_line(existing)
+  include_added := updated != existing
+  if include_added {
+    write_private_file_atomic(config_path, updated) catch {
+      return .{ ok: false, error: strings.format("failed to update '{}'", config_path) }
+    }
+  }
+  return .{
+    ok: true,
+    conf_path: conf_path,
+    config_path: config_path,
+    include_added: include_added,
+  }
+}
+
+fn cmd_ssh_config(args: []const str) i32 in region {
+  parsed := validate_cmd_flags(args, SshConfigFlagDefs, true)
+  if !parsed.ok { return parsed.exit_code }
+  if parsed.positionals.len > 0 {
+    console.eprintln("error: unexpected argument '{}'", parsed.positionals[0])
+    return 2
+  }
+  srv := resolve_server(args)
+  rt := resolve_token_checked(args)
+  if !rt.ok {
+    console.eprintln("error: {}", rt.error)
+    return 2
+  }
+  tok := rt.value
+  cert := resolve_cert_b64(args)
+  call := cli_api_call(srv, tok, cert, "GET", "/v1/targets", "")
+  if !call.ok { return 1 }
+  if !call.resp.ok {
+    console.eprintln("error: failed to list targets (HTTP {}): {}", call.resp.status, extract_api_error(call.resp.body))
+    if call.resp.status == 401 {
+      console.eprintln("  hint: run `door login` or set DOOR_TOKEN")
+    }
+    return 1
+  }
+  explicit_ctx := find_flag(args, "--context", "")
+  res := format_ssh_config(call.resp.body, explicit_ctx)
+  if !has_flag(args, "--install") {
+    console.write_str(res.content)
+    return 0
+  }
+  home := env_or("HOME", "")
+  if home.len == 0 {
+    console.eprintln("error: HOME is not set; cannot determine ~/.ssh directory")
+    return 1
+  }
+  ssh_dir := strings.format("{}/.ssh", strings.trim_right(home))
+  if strings.ends_with(home, "/") {
+    ssh_dir = strings.format("{}.ssh", home)
+  }
+  inst := install_ssh_config_in(ssh_dir, res.content)
+  if !inst.ok {
+    console.eprintln("error: {}", inst.error)
+    return 1
+  }
+  if inst.include_added {
+    console.println("installed {} ({} SSH target(s)) and added `Include config.d/door.conf` to {}", inst.conf_path, res.count, inst.config_path)
+  } else {
+    console.println("updated {} ({} SSH target(s); {} already includes it)", inst.conf_path, res.count, inst.config_path)
+  }
+  return 0
+}
+
 fn cmd_proxy(args: []const str) i32 in region {
-  pos := extract_positionals(args, ClientValueFlags)
+  parsed := validate_cmd_flags(args, ProxyExecFlagDefs, true)
+  if !parsed.ok { return parsed.exit_code }
+  pos := parsed.positionals
   if pos.len < 1 {
     console.eprintln("usage: door proxy <target> [--reason TEXT] [--wait 300|--no-wait] [--request ID]")
     return 2
@@ -356,6 +747,150 @@ fn cmd_proxy(args: []const str) i32 in region {
   return 0
 }
 
+fn cmd_exec(args: []const str) i32 in region {
+  split := split_double_dash(args)
+  parsed := validate_cmd_flags(split.before, ProxyExecFlagDefs, true)
+  if !parsed.ok { return parsed.exit_code }
+  pos := parsed.positionals
+  if pos.len < 1 {
+    console.eprintln("usage: door exec <target> [--reason TEXT] [--wait 300|--no-wait] [--request ID] -- <cmd...>")
+    return 2
+  }
+  target := pos[0]
+  cmd_argv := split.after
+  if cmd_argv.len == 0 && pos.len >= 2 {
+    cmd_argv = pos[1..]
+  }
+  if cmd_argv.len == 0 {
+    console.eprintln("error: missing command to run (pass `-- <cmd...>`)")
+    console.eprintln("usage: door exec <target> [--reason TEXT] [--wait 300|--no-wait] [--request ID] -- <cmd...>")
+    return 2
+  }
+
+  cmd_path := process.find_executable(cmd_argv[0]) catch {
+    console.eprintln("error: '{}' not found in PATH", cmd_argv[0])
+    return 127
+  }
+
+  auth := prepare_connect_auth(split.before, target, "cli exec", "exec", true)
+  if auth.pending_no_wait { return 0 }
+  if !auth.ok { return auth.exit_code }
+
+  if !core.protocol_allows_tcp(auth.protocol) {
+    console.eprintln("error: target '{}' is UDP-only (protocol {}) and cannot be used with door exec", target, auth.protocol)
+    return 2
+  }
+
+  tunnel_tls_val := core.get_client_tls_options()
+  tunnel_tls: *const core.ClientTlsOpts = nil
+  if auth.use_tls {
+    tunnel_tls = &tunnel_tls_val
+  }
+
+  eph := core.ephemeral_tunnel_start(auth.taddr, auth.session_id, auth.grant_token, tunnel_tls) catch {
+    console.eprintln("error: failed to bind local ephemeral tunnel for '{}'", target)
+    return 1
+  }
+  defer core.ephemeral_tunnel_stop(eph)
+
+  overrides := build_exec_env_overrides(auth.protocol, target, eph.port)
+  child_env := core.merge_environment(core.parent_environment(), overrides)
+
+  console.eprintln("door exec: {} -> 127.0.0.1:{} (session={})", target, eph.port, auth.session_id)
+  child := process.spawn(cmd_path, cmd_argv, .{ environment: child_env }) catch {
+    console.eprintln("error: failed to launch '{}'", cmd_path)
+    return 1
+  }
+  defer process.close(child)
+  exited := process.wait(child, false) catch {
+    console.eprintln("error: waiting for '{}' failed", cmd_argv[0])
+    return 1
+  }
+  if exited.signal != 0 { return 128 + #cast(i32, exited.signal) }
+  return #cast(i32, exited.code)
+}
+
+fn cmd_open(args: []const str) i32 in region {
+  parsed := validate_cmd_flags(args, OpenFlagDefs, true)
+  if !parsed.ok { return parsed.exit_code }
+  pos := parsed.positionals
+  if pos.len < 1 {
+    console.eprintln("usage: door open <http-target> [--print]")
+    return 2
+  }
+  target := pos[0]
+  srv := resolve_server(args)
+  rt := resolve_token_checked(args)
+  if !rt.ok {
+    console.eprintln("error: {}", rt.error)
+    return 2
+  }
+  tok := rt.value
+  cert := resolve_cert_b64(args)
+  print_only := has_flag(args, "--print")
+
+  // When credentials are available, verify the target exists and is an HTTP target.
+  if tok.len > 0 || cert.len > 0 {
+    resp := core.door_api_request_timeout(srv, tok, cert, "GET", "/v1/targets", "", 5) catch .{}
+    if resp.ok {
+      p := json.parse_borrowed_bytes(resp.body) catch nil
+      arr := json.object_get(p, "targets")
+      if json.is_array(arr) {
+        found := false
+        proto := ""
+        n := json.count(arr)
+        for i in 0..n {
+          it := json.at(arr, i)
+          name := json.get<str>(it, "name") catch ""
+          if name == target {
+            found = true
+            proto = json.get<str>(it, "protocol") catch ""
+            break
+          }
+        }
+        if !found {
+          console.eprintln("error: target '{}' not found or not accessible", target)
+          console.eprintln("  hint: run `door targets` to see targets available to your account")
+          return 1
+        }
+        if proto != "http" {
+          console.eprintln("error: target '{}' has protocol '{}'; `door open` only opens http targets", target, proto)
+          if proto == "ssh" {
+            console.eprintln("  hint: run `door ssh {}`", target)
+          } else {
+            console.eprintln("  hint: run `door connect {}`", target)
+          }
+          return 2
+        }
+      }
+    } else if !print_only && resp.status == 0 {
+      console.eprintln("error: cannot reach door gateway at {}", srv)
+      return 1
+    } else if !print_only && !resp.ok {
+      console.eprintln("error: failed to look up target (HTTP {}): {}", resp.status, extract_api_error(resp.body))
+      return 1
+    }
+  }
+
+  url := format_app_url(srv, target)
+  console.println("{}", url)
+  if print_only || !terminal.is_attached(1) { return 0 }
+
+  opener := core.browser_opener_name()
+  opener_path := process.find_executable(opener) catch {
+    console.eprintln("note: '{}' not found in PATH; open the URL above in your browser", opener)
+    return 0
+  }
+  argv := [opener, url]
+  child := process.spawn(opener_path, argv[..], .{ environment: core.parent_environment() }) catch {
+    console.eprintln("note: failed to launch '{}'; open the URL above in your browser", opener)
+    return 0
+  }
+  defer process.close(child)
+  _ = process.wait(child, false) catch .{}
+  return 0
+}
+
 // A grant authorized up front is used for the first connection only while it is this fresh;
 // later, a new session is authorized so the connection gets the target's full session time.
 const UpfrontGrantMaxAgeSecs: i64 = 60
@@ -363,7 +898,14 @@ const UpfrontGrantMaxAgeSecs: i64 = 60
 fn authorize_with_remint(srv: str, tok: str, cur_cert: *str, dial_opts: *const DialMintOpts, target: str, reason: str) SessionAuth in region {
   a := authorize_session(srv, tok, cur_cert.*, target, reason)
   if a.kind == AuthFailed && a.status == 401 && dial_opts.enabled {
-    minted := core.mint_dial_access_cert(dial_opts.dial_addr, dial_opts.dial_tok, dial_opts.subject, dial_opts.target, dial_opts.ttl)
+    minted := core.mint_dial_access_cert_tls(
+      dial_opts.dial_addr,
+      dial_opts.dial_tok,
+      dial_opts.dial_cacert,
+      dial_opts.subject,
+      dial_opts.target,
+      dial_opts.ttl,
+    )
     if minted.ok {
       cur_cert.* = minted.cert_b64
       console.println("door: re-minted {}s Ed25519 access cert from dial for '{}'", dial_opts.ttl, target)
@@ -383,8 +925,10 @@ fn serve_connect(
   cert: str,
   dial_opts: *const DialMintOpts,
   target: str,
+  protocol: str,
   reason: str,
   lport: u16,
+  explicit_port: bool,
   host: str,
   first_sid: str,
   first_grant: str,
@@ -393,12 +937,19 @@ fn serve_connect(
 ) i32 in region out {
   sig_watch := signal.watch(.{ interrupt: true, terminate: true }) catch .{}
   defer signal.close(&sig_watch)
-  listener := core.local_tunnel_listen(lport) catch {
-    console.eprintln("error: cannot listen on 127.0.0.1:{}", lport)
-    return 1
-  }
+  bound := bind_tcp_or_fallback(lport, explicit_port)
+  if !bound.ok { return 1 }
+  listener := #take(&bound.listener)
   defer net.listener_close(&listener)
-  console.println("door tunnel ready on 127.0.0.1:{} (session={}) — each connection gets its own session; Ctrl-C to stop", lport, first_sid)
+  actual_port := bound.actual_port
+  if bound.fell_back {
+    console.println("door: default port {} is busy; bound ephemeral port 127.0.0.1:{}", lport, actual_port)
+  }
+  console.println("door tunnel ready on 127.0.0.1:{} (session={}) — each connection gets its own session; Ctrl-C to stop", actual_port, first_sid)
+  hint := connect_protocol_hint(protocol, target, actual_port)
+  if hint.len > 0 {
+    console.println("  connect with: {}", hint)
+  }
   lt := #alloc(core.LocalTunnels)
   core.local_tunnels_init(lt)
   defer core.local_tunnels_close(lt)
@@ -419,12 +970,12 @@ fn serve_connect(
     }
     ev: i16 = socket.wait(listener.descriptor, socket.PollReadable, 200 * time.Millisecond) catch -1
     if ev < 0 {
-      console.eprintln("error: waiting on 127.0.0.1:{} failed", lport)
+      console.eprintln("error: waiting on 127.0.0.1:{} failed", actual_port)
       return 1
     }
     if ev == 0 { continue }
     conn := net.listener_accept(&listener) catch {
-      console.eprintln("error: accepting on 127.0.0.1:{} failed", lport)
+      console.eprintln("error: accepting on 127.0.0.1:{} failed", actual_port)
       return 1
     }
     // Per-connection scratch: a long-running listener must not grow its region forever.
@@ -462,7 +1013,7 @@ fn serve_connect(
           if a.kind == AuthPending {
             console.eprintln("door: '{}' now requires approval; run door connect again to request it", target)
           } else {
-            console.eprintln("door: authorization failed (HTTP {}): {}", a.status, a.body)
+            print_auth_failure(a.status, a.body)
           }
           return 1
         }
@@ -492,6 +1043,7 @@ fn serve_connect_udp(
   target: str,
   reason: str,
   lport: u16,
+  explicit_port: bool,
   host: str,
   first_sid: str,
   first_grant: str,
@@ -502,18 +1054,21 @@ fn serve_connect_udp(
 ) i32 in region out {
   sig_watch := signal.watch(.{ interrupt: true, terminate: true }) catch .{}
   defer signal.close(&sig_watch)
-  fd := core.udp_local_bind(lport) catch {
-    console.eprintln("error: cannot listen on udp 127.0.0.1:{}", lport)
-    return 1
-  }
+  bound := bind_udp_or_fallback(lport, explicit_port)
+  if !bound.ok { return 1 }
+  fd := bound.fd
   defer socket.close(fd)
+  actual_port := bound.actual_port
+  if bound.fell_back {
+    console.println("door: default port {} is busy; bound ephemeral port 127.0.0.1:{}/udp", lport, actual_port)
+  }
   t := #alloc(core.UdpPeerTable)
   core.udp_peer_table_init(t, fd, core.MaxUdpPeers, idle_secs)
   defer core.udp_peer_table_close(t)
   if once {
-    console.println("door tunnel ready on 127.0.0.1:{}/udp (session={}) — serving the first peer; idle timeout {}s", lport, first_sid, idle_secs)
+    console.println("door tunnel ready on 127.0.0.1:{}/udp (session={}) — serving the first peer; idle timeout {}s", actual_port, first_sid, idle_secs)
   } else {
-    console.println("door tunnel ready on 127.0.0.1:{}/udp (session={}) — each peer gets its own session, idle timeout {}s; Ctrl-C to stop", lport, first_sid, idle_secs)
+    console.println("door tunnel ready on 127.0.0.1:{}/udp (session={}) — each peer gets its own session, idle timeout {}s; Ctrl-C to stop", actual_port, first_sid, idle_secs)
   }
   spare_sid := first_sid
   spare_grant := first_grant
@@ -539,7 +1094,7 @@ fn serve_connect_udp(
     _ = core.udp_peer_expire(t, now)
     if !r.ok {
       if r.timed_out { continue }
-      console.eprintln("error: receiving on udp 127.0.0.1:{} failed", lport)
+      console.eprintln("error: receiving on udp 127.0.0.1:{} failed", actual_port)
       return 1
     }
     if r.count == 0 { continue }
@@ -591,7 +1146,7 @@ fn serve_connect_udp(
           if a.kind == AuthPending {
             console.eprintln("door: '{}' now requires approval; run door connect again to request it", target)
           } else {
-            console.eprintln("door: authorization failed (HTTP {}): {}", a.status, a.body)
+            print_auth_failure(a.status, a.body)
           }
           return 1
         }
@@ -677,7 +1232,8 @@ fn await_jit_grant(srv: str, tok: str, cert: str, rid: str, wait_secs: i64, quie
         in out { return .{ error: strings.format("cannot reach door gateway at {}", srv) } }
       }
       if !resp.ok {
-        in out { return .{ error: strings.format("request {} lookup failed (HTTP {}): {}", rid, resp.status, resp.body) } }
+        err_msg := extract_api_error(resp.body)
+        in out { return .{ error: strings.format("request {} lookup failed (HTTP {}): {}", rid, resp.status, err_msg) } }
       }
       p := json.parse_borrowed_bytes(resp.body) catch {
         in out { return .{ error: "invalid gateway response" } }

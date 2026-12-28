@@ -21,12 +21,21 @@ See [`starter-stack`](https://github.com/17robots/starter-stack) for a 7-stage p
 door server --dev
 ```
 
-Open `http://127.0.0.1:9200/ui` and sign in with `door-dev-admin`. Toggle **Simple | Full** in the sidebar to switch between the everyday Targets & Live Sessions view and the full control plane (JIT approvals, outbound connectors, tokens, and audit chain).
+Open `http://127.0.0.1:9200/ui` and sign in with `door-dev-admin`, or log in from the CLI:
+
+```bash
+door login --server http://127.0.0.1:9200 --token door-dev-admin
+door whoami
+door doctor
+```
+
+If `./door.dcf` exists in the current directory, `door server` loads it automatically. Toggle **Simple | Full** in the sidebar to switch between the everyday Targets & Live Sessions view and the full control plane (JIT approvals, outbound connectors, tokens, and audit chain).
 
 ## Features
 
 - **Declarative targets & RBAC**: SSH, PostgreSQL, Redis, HTTP, TCP and UDP targets in `door.dcf`, with role scoping, session TTLs, recording and JIT requirements. See [Targets, RBAC & Dial certs](docs/targets-and-rbac.md).
-- **Browser Web App Launcher (`/app/<target>/`)**: click **Open App** on any `http` target in `/ui` to browse private web apps directly through the gateway — backed by an `HttpOnly` `door_app_session` cookie bound to token revocation, enforcing RBAC, JIT approvals, redirect rewriting, audit logging, and strict `protocol == "http"` isolation.
+- **Zero-friction CLI ergonomics**: saved contexts (`door login`, `door logout`, `door context`, `door whoami`, `door doctor`), direct `door ssh` with `HostKeyAlias` pinning, `door ssh-config --install` + `door proxy` for native OpenSSH, `door exec <target> -- <cmd...>` with automatic `PGHOST`/`PGPORT`/`REDISCLI_*` injection, ephemeral port forwarding (`door connect --listen-port 0`), `door open <http-target>`, and nested/dynamic shell completions (`door completions`).
+- **Browser Web App Launcher (`/app/<target>/`)**: run `door open <target>` or click **Open App** on any `http` target in `/ui` to browse private web apps directly through the gateway — backed by an `HttpOnly` `door_app_session` cookie bound to token revocation, enforcing RBAC, JIT approvals, redirect rewriting, audit logging, and strict `protocol == "http"` isolation.
 - **Two kinds of identity**: revocable role-scoped `drt1` tokens, and short-lived Ed25519 access certificates from [`dial`](https://github.com/17robots/dial) (`door connect --via-dial` mints one per connection).
 - **Just-in-time break-glass**: `require_approval` targets need a reviewer's `door requests approve`; only the requester can collect the single-use grant. See [JIT, recordings & kill-switch](docs/jit-and-auditing.md).
 - **Audited tunnels**: single-use session grants, byte metering, transcript recording, deadlines enforced on live tunnels, and a live kill switch (`door sessions kill`).

@@ -1,0 +1,34 @@
+#raw
+#target(kernel: darwin)
+// macOS parent environment snapshot (via `_NSGetEnviron`) and browser opener name.
+
+use cstr "core/c"
+
+extern fn native_ns_get_environ "_NSGetEnviron"() *(*(*const u8))
+
+pub fn parent_environment() []str in region {
+  out: [..]str
+  ep := native_ns_get_environ()
+  if ep == nil { return out[..] }
+  envp := ep.*
+  if envp == nil { return out[..] }
+  idx: usize = 0
+  for idx < 4096 {
+    entries := cstr.array(envp, idx + 1)
+    p := entries[idx]
+    if p == nil { break }
+    raw := cstr.bytes_from_string(p, 65536) catch []
+    if raw.len > 0 {
+      entry := #cast(str, raw)
+      if env_entry_key(entry).len > 0 {
+        #push(&out, #clone(entry))
+      }
+    }
+    idx += 1
+  }
+  return out[..]
+}
+
+pub fn browser_opener_name() str {
+  return "open"
+}

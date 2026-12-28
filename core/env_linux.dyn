@@ -1,0 +1,26 @@
+#target(kernel: linux)
+// Linux parent environment snapshot (via `/proc/self/environ`) and browser opener name.
+
+use "std/fs"
+
+pub fn parent_environment() []str in region out {
+  region scratch(label: "door.env.linux", limit: 1024 * 1024, block: 64 * 1024) {
+    f := fs.open("/proc/self/environ") catch {
+      empty: []str
+      return empty
+    }
+    defer fs.close(&f)
+    raw := fs.read_contents(&f, 512 * 1024) catch []
+    if raw.len == 0 {
+      empty: []str
+      return empty
+    }
+    in out {
+      return parse_nul_environ(raw)
+    }
+  }
+}
+
+pub fn browser_opener_name() str {
+  return "xdg-open"
+}

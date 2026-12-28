@@ -4,7 +4,10 @@
 
 use "core/strings"
 use "std/fs"
+use "std/net"
 use "std/testing"
+use core "../core"
+use kit "../deps/kit"
 
 fn test_flag_before_positional_parsing() {
   region {
@@ -120,11 +123,11 @@ fn test_saved_contexts_dcf_load_save_and_permissions() {
 
 fn test_levenshtein_and_did_you_mean() {
   region {
-    testing.expect(levenshtein("connect", "connect") == 0, "identical strings")
-    testing.expect(levenshtein("conect", "connect") == 1, "one deletion")
-    testing.expect(levenshtein("SSH", "ssh") == 0, "case-insensitive")
-    testing.expect(levenshtein("abc", "xyz") == 3, "three substitutions")
+    testing.expect(kit.levenshtein("connect", "connect") == 0, "identical strings")
+    testing.expect(kit.levenshtein("conect", "connect") == 1, "one deletion")
+    testing.expect(kit.levenshtein("abc", "xyz") == 3, "three substitutions")
 
+    testing.expect(suggest_command("SSH") == "ssh", "case-insensitive did_you_mean")
     testing.expect(suggest_command("conect") == "connect", "conect -> connect")
     testing.expect(suggest_command("trgets") == "targets", "trgets -> targets")
     testing.expect(suggest_command("sesions") == "sessions", "sesions -> sessions")
@@ -139,6 +142,7 @@ fn test_levenshtein_and_did_you_mean() {
 fn test_help_documentation() {
   region {
     top := top_usage_text()
+    testing.expect(top_usage_text().len > 0, "top usage non-empty")
     testing.expect(strings.contains(top, "--server"), "top help documents --server")
     testing.expect(strings.contains(top, "DOOR_ADDR"), "top help documents DOOR_ADDR")
     testing.expect(strings.contains(top, "--token"), "top help documents --token")
@@ -146,16 +150,23 @@ fn test_help_documentation() {
     testing.expect(strings.contains(top, "--json"), "top help documents --json")
     testing.expect(strings.contains(top, "--table"), "top help documents --table")
     testing.expect(strings.contains(top, "door ssh"), "top help documents ssh")
+    testing.expect(strings.contains(top, "door ssh-config"), "top help documents ssh-config")
     testing.expect(strings.contains(top, "door proxy"), "top help documents proxy")
+    testing.expect(strings.contains(top, "door exec"), "top help documents exec")
+    testing.expect(strings.contains(top, "door open"), "top help documents open")
     testing.expect(strings.contains(top, "door login"), "top help documents login")
+    testing.expect(strings.contains(top, "door logout"), "top help documents logout")
+    testing.expect(strings.contains(top, "door whoami"), "top help documents whoami")
+    testing.expect(strings.contains(top, "door doctor"), "top help documents doctor")
     testing.expect(strings.contains(top, "door context"), "top help documents context")
 
-    for sub in ["ssh", "proxy", "login", "context", "targets", "connect", "sessions", "requests", "token", "connector"] {
+    for sub in ["ssh", "ssh-config", "proxy", "exec", "open", "login", "logout", "whoami", "doctor", "context", "targets", "connect", "sessions", "requests", "token", "connector", "audit"] {
       region scratch {
         h := command_usage_text(sub)
         testing.expect(h.len > 0 && strings.contains(h, "usage:"), sub)
       }
     }
+    testing.expect(strings.contains(command_usage_text("ssh"), "HostKeyAlias"), "ssh help documents HostKeyAlias")
     testing.expect(strings.contains(command_usage_text("proxy"), "ProxyCommand door proxy %h"), "proxy help shows ProxyCommand example")
     testing.expect(strings.contains(command_usage_text("login"), "~/.door/config.dcf"), "login help documents config.dcf")
     testing.expect(command_usage_text("nonexistent") == "", "unknown command returns empty usage")
@@ -207,5 +218,554 @@ fn test_table_and_recording_formatting() {
     rec_json := "{\"id\":\"sess_1\",\"target\":\"prod-db\",\"bytes_in\":16,\"bytes_out\":32,\"recording\":\"--- CLIENT -> TARGET ---\\nSELECT 1;\\n\"}"
     raw := format_session_recording_raw(#cast([]const u8, rec_json))
     testing.expect(raw == "--- CLIENT -> TARGET ---\nSELECT 1;\n", "raw recording decodes JSON escapes cleanly")
+  }
+}
+
+fn test_ssh_argv_host_key_alias() {
+  region {
+    extra := ["uptime"]
+    after := ["-L", "5432:localhost:5432"]
+    argv := build_ssh_argv("ssh", "prod-bastion", "ops", 41234, extra[..], after[..])
+    testing.expect(argv.len == 9, "ssh argv length includes HostKeyAlias and extra args")
+    testing.expect(argv[0] == "ssh", "argv[0] is ssh")
+    testing.expect(argv[1] == "-o" && argv[2] == "HostKeyAlias=prod-bastion", "HostKeyAlias=<target> passed before host")
+    testing.expect(argv[3] == "-p" && argv[4] == "41234", "ephemeral port passed")
+    testing.expect(argv[5] == "ops@127.0.0.1", "user@127.0.0.1 host arg")
+    testing.expect(argv[6] == "uptime" && argv[7] == "-L" && argv[8] == "5432:localhost:5432", "extra args preserved")
+
+    empty: []const str
+    argv2 := build_ssh_argv("/usr/bin/ssh", "nas-1", "", 55555, empty, empty)
+    testing.expect(argv2.len == 6 && argv2[2] == "HostKeyAlias=nas-1" && argv2[5] == "127.0.0.1", "bare target ssh argv")
+  }
+}
+
+fn test_ssh_config_format_and_install_idempotent() {
+  region {
+    payload := "{\"targets\":[{\"name\":\"prod-box\",\"protocol\":\"ssh\"},{\"name\":\"prod-db\",\"protocol\":\"postgres\"},{\"name\":\"edge-gw\",\"protocol\":\"ssh\"}]}"
+    res := format_ssh_config(#cast([]const u8, payload), "")
+    testing.expect(res.count == 2, "only ssh targets counted")
+    testing.expect(strings.contains(res.content, "Host prod-box\n  ProxyCommand door proxy prod-box\n  HostKeyAlias prod-box\n"), "prod-box block rendered")
+    testing.expect(strings.contains(res.content, "Host edge-gw\n  ProxyCommand door proxy edge-gw\n  HostKeyAlias edge-gw\n"), "edge-gw block rendered")
+    testing.expect(!strings.contains(res.content, "prod-db"), "non-ssh targets omitted")
+
+    ctx_res := format_ssh_config(#cast([]const u8, payload), "prod")
+    testing.expect(strings.contains(ctx_res.content, "ProxyCommand door proxy --context prod prod-box"), "explicit --context included in ProxyCommand")
+
+    // Idempotent Include prepending
+    u1 := upsert_ssh_include_line("")
+    testing.expect(u1 == "Include config.d/door.conf\n", "empty ssh config gets Include")
+    u2 := upsert_ssh_include_line("Host github.com\n  User git\n")
+    testing.expect(strings.starts_with(u2, "Include config.d/door.conf\n\nHost github.com"), "Include prepended above existing Host blocks")
+    u3 := upsert_ssh_include_line(u2)
+    testing.expect(u3 == u2, "second upsert is a no-op")
+
+    // Disk install test in temp directory
+    tmp := testing.temporary_directory("door-sshcfg") catch {
+      testing.expect(false, "create temp dir")
+      return
+    }
+    defer testing.remove_temporary_in(&tmp) catch {}
+    ssh_dir := strings.format("{}/.ssh", tmp.path)
+    fs.make_directory_mode(ssh_dir, 0o700) catch {
+      testing.expect(false, "mkdir .ssh")
+      return
+    }
+    cfg_path := strings.format("{}/config", ssh_dir)
+    f := fs.create_private(cfg_path) catch {
+      testing.expect(false, "create existing ssh config")
+      return
+    }
+    _ = fs.write(&f, #cast([]const u8, "Host custom\n  User alice\n")) catch {}
+    fs.close(&f)
+
+    i1 := install_ssh_config_in(ssh_dir, res.content)
+    testing.expect(i1.ok && i1.include_added, "first install writes door.conf and adds Include")
+    md := fs.metadata(i1.conf_path) catch {
+      testing.expect(false, "stat door.conf")
+      return
+    }
+    testing.expect((md.mode & 0o777) == 0o600, "door.conf has mode 0600")
+    cfg_after := core.read_file_jailed(i1.config_path, 65536) catch []
+    testing.expect(strings.starts_with(#cast(str, cfg_after), "Include config.d/door.conf\n\nHost custom"), "existing config preserved after Include")
+
+    i2 := install_ssh_config_in(ssh_dir, res.content)
+    testing.expect(i2.ok && !i2.include_added, "second install is idempotent")
+  }
+}
+
+fn test_client_config_cache_and_invalidation() {
+  region {
+    tmp := testing.temporary_directory("door-cache") catch {
+      testing.expect(false, "create temp dir")
+      return
+    }
+    defer testing.remove_temporary_in(&tmp) catch {}
+    cfg_path := strings.format("{}/config.dcf", tmp.path)
+
+    empty := DoorClientConfig{}
+    c1 := config_upsert_context(&empty, .{
+      name: "dev",
+      server: "http://127.0.0.1:9200",
+      token: "tok1",
+    }, true)
+    save_client_config_file(cfg_path, &c1) catch {
+      testing.expect(false, "save config")
+      return
+    }
+
+    reset_client_config_cache()
+    testing.expect(client_config_disk_reads() == 0, "fresh cache has 0 disk reads")
+    l1 := load_client_config_file(cfg_path)
+    l2 := load_client_config_file(cfg_path)
+    l3 := load_client_config_file(cfg_path)
+    l4 := load_client_config_file(cfg_path)
+    testing.expect(client_config_disk_reads() == 1, "4 loads perform only 1 disk read")
+    testing.expect(l1.active == "dev" && l2.active == "dev" && l3.active == "dev" && l4.active == "dev", "cached reads return valid config")
+
+    c2 := config_upsert_context(&c1, .{
+      name: "prod",
+      server: "https://door.example:9200",
+      token: "tok2",
+    }, true)
+    save_client_config_file(cfg_path, &c2) catch {
+      testing.expect(false, "save updated config")
+      return
+    }
+    l5 := load_client_config_file(cfg_path)
+    testing.expect(client_config_disk_reads() == 2, "save invalidates cache so next load re-reads")
+    testing.expect(l5.active == "prod" && l5.contexts.len == 2, "reloaded config reflects update")
+  }
+}
+
+fn test_whoami_doctor_and_tty_summaries() {
+  region {
+    who_json := "{\"subject\":\"alice\",\"roles\":\"dba,admin\",\"admin\":true,\"via_cert\":false}"
+    wh := format_whoami_human(#cast([]const u8, who_json), "https://gw.internal:9200", "prod")
+    testing.expect(strings.contains(wh, "Subject:  alice") && strings.contains(wh, "Admin:    yes") && strings.contains(wh, "Context:  prod"), "whoami human summary")
+
+    checks := [
+      kit.DoctorCheck{ name: "door", status: .Ok, detail: "v0.8.20" },
+      kit.DoctorCheck{ name: "gateway", status: .Fail, detail: "unreachable", hint: "start gateway" },
+    ]
+    dh := kit.format_doctor_report("door", "0.8.20", checks[..], false, false)
+    testing.expect(strings.contains(dh, "[ok]") && strings.contains(dh, "[fail]") && strings.contains(dh, "unreachable"), "doctor human summary")
+    dj := kit.format_doctor_report("door", "0.8.20", checks[..], true, false)
+    testing.expect(strings.contains(dj, "\"tool\":\"door\"") && strings.contains(dj, "\"ok\":false") && strings.contains(dj, "\"gateway\""), "doctor json summary")
+
+    testing.expect(extract_api_error(#cast([]const u8, "{\"error\":\"target 'foo' not found\"}")) == "target 'foo' not found", "extract_api_error reads .error")
+    testing.expect(extract_api_error(#cast([]const u8, "plain failure\n")) == "plain failure", "extract_api_error falls back to raw text")
+
+    aud_json := "{\"audit\":[{\"id\":7,\"subject\":\"admin\",\"action\":\"target_upsert\",\"target\":\"prod-db\",\"outcome\":\"ok\",\"detail\":\"10.0.0.5:5432\"}]}"
+    at := format_audit_table(#cast([]const u8, aud_json))
+    testing.expect(strings.contains(at, "ACTION") && strings.contains(at, "target_upsert") && strings.contains(at, "prod-db"), "audit table formatting")
+
+    ver_ok := "{\"ok\":true,\"checked\":12,\"last_id\":12,\"head_hash\":\"abcd1234\",\"checkpoint\":\"meta\"}"
+    testing.expect(strings.contains(format_audit_verify_summary(#cast([]const u8, ver_ok)), "audit chain OK: 12 event(s) verified"), "audit verify ok summary")
+    ver_bad := "{\"ok\":false,\"checked\":5,\"broken_id\":6,\"head_hash\":\"deadbeef\",\"checkpoint\":\"meta\",\"error\":\"hash mismatch\"}"
+    testing.expect(strings.contains(format_audit_verify_summary(#cast([]const u8, ver_bad)), "audit chain BROKEN at id 6"), "audit verify broken summary")
+
+    tok_res := "{\"id\":\"dtok_abc\",\"subject\":\"bob\",\"roles\":\"dba\",\"expires_at\":0,\"token\":\"drt1_secret\"}"
+    ts := format_token_create_summary(#cast([]const u8, tok_res), "https://gw.example:9200")
+    testing.expect(strings.contains(ts, "drt1_secret") && strings.contains(ts, "door login --server https://gw.example:9200 --token drt1_secret"), "token create summary includes copyable door login command")
+
+    conn_res := "{\"name\":\"vpc-a\",\"token\":\"dcn_secret123\"}"
+    cs := format_connector_create_summary(#cast([]const u8, conn_res), "https://gw.example:9200")
+    testing.expect(strings.contains(cs, "dcn_secret123") && strings.contains(cs, "door connector run --gateway gw.example:9203"), "connector create summary includes copyable door connector run command")
+    cs_http := format_connector_create_summary(#cast([]const u8, conn_res), "http://127.0.0.1:9200")
+    testing.expect(strings.contains(cs_http, "--insecure-dev"), "http connector hint includes --insecure-dev")
+
+    app_res := "{\"approved\":true,\"request_id\":\"req_1\",\"session_id\":\"sess_1\",\"subject\":\"bob\"}"
+    testing.expect(strings.contains(format_request_decision_summary("approve", #cast([]const u8, app_res)), "approved request req_1 for 'bob' (session=sess_1)"), "request approve summary")
+    den_res := "{\"denied\":true,\"request_id\":\"req_1\",\"revoked_session\":\"sess_1\"}"
+    testing.expect(strings.contains(format_request_decision_summary("deny", #cast([]const u8, den_res)), "revoked session sess_1"), "request deny summary notes revoked session")
+    kill_res := "{\"terminated\":true,\"id\":\"sess_9\"}"
+    testing.expect(strings.contains(format_session_kill_summary(#cast([]const u8, kill_res)), "terminated session sess_9"), "session kill summary")
+  }
+}
+
+fn test_ephemeral_ports_and_exec_env() {
+  region {
+    // `--listen-port` parsing
+    none: []const str
+    p_def := parse_listen_port_arg(none)
+    testing.expect(!p_def.explicit && p_def.port == 19222 && !p_def.invalid, "default listen port is 19222")
+
+    p_zero_args := ["--listen-port", "0"]
+    p_zero := parse_listen_port_arg(p_zero_args[..])
+    testing.expect(p_zero.explicit && p_zero.port == 0 && !p_zero.invalid, "--listen-port 0 is valid")
+
+    p_eq_args := ["--listen-port=15432"]
+    p_eq := parse_listen_port_arg(p_eq_args[..])
+    testing.expect(p_eq.explicit && p_eq.port == 15432 && !p_eq.invalid, "--listen-port=15432 parsed")
+
+    p_bad_args := ["--listen-port", "nope"]
+    testing.expect(parse_listen_port_arg(p_bad_args[..]).invalid, "non-numeric listen port is invalid")
+    p_hi_args := ["--listen-port", "70000"]
+    testing.expect(parse_listen_port_arg(p_hi_args[..]).invalid, "out-of-range listen port is invalid")
+
+    // Real TCP bind with port 0 + automatic fallback when default port is busy
+    b0 := bind_tcp_or_fallback(0, true)
+    testing.expect(b0.ok && !b0.fell_back && b0.actual_port > 0, "explicit port 0 binds an ephemeral free port")
+    l0 := #take(&b0.listener)
+    defer net.listener_close(&l0)
+
+    // Holding l0 on b0.actual_port: implicit bind falls back to another free port, explicit bind fails
+    b_fb := bind_tcp_or_fallback(b0.actual_port, false)
+    testing.expect(b_fb.ok && b_fb.fell_back && b_fb.actual_port > 0 && b_fb.actual_port != b0.actual_port, "busy default port falls back cleanly to ephemeral port")
+    l_fb := #take(&b_fb.listener)
+    defer net.listener_close(&l_fb)
+
+    b_fail := bind_tcp_or_fallback(b0.actual_port, true)
+    testing.expect(!b_fail.ok, "explicit busy port fails cleanly")
+    if b_fail.ok {
+      l_fail := #take(&b_fail.listener)
+      net.listener_close(&l_fail)
+    }
+
+    // Protocol-aware hints
+    testing.expect(connect_protocol_hint("postgres", "prod-db", 51234) == "psql -h 127.0.0.1 -p 51234", "postgres hint")
+    testing.expect(connect_protocol_hint("redis", "cache", 51235) == "redis-cli -h 127.0.0.1 -p 51235", "redis hint")
+    testing.expect(strings.contains(connect_protocol_hint("ssh", "bastion", 51236), "HostKeyAlias=bastion"), "ssh hint")
+
+    // Exec environment overrides + merge
+    pg_ov := build_exec_env_overrides("postgres", "prod-db", 43210)
+    base := ["PATH=/usr/bin", "PGHOST=oldhost", "USER=alice"]
+    merged := core.merge_environment(base[..], pg_ov)
+    has_path := false
+    has_user := false
+    has_pghost := false
+    has_pgport := false
+    has_door_port := false
+    for e in merged {
+      if e == "PATH=/usr/bin" { has_path = true }
+      if e == "USER=alice" { has_user = true }
+      if e == "PGHOST=127.0.0.1" { has_pghost = true }
+      if e == "PGPORT=43210" { has_pgport = true }
+      if e == "DOOR_LOCAL_PORT=43210" { has_door_port = true }
+      testing.expect(e != "PGHOST=oldhost", "PGHOST override replaces old value")
+    }
+    testing.expect(has_path && has_user && has_pghost && has_pgport && has_door_port, "merged env preserves parent and sets postgres + door vars")
+
+    red_ov := build_exec_env_overrides("redis", "cache", 43211)
+    has_red_port := false
+    for e in red_ov {
+      if e == "REDISCLI_PORT=43211" { has_red_port = true }
+    }
+    testing.expect(has_red_port, "redis exec env sets REDISCLI_PORT")
+  }
+}
+
+fn test_nested_and_dynamic_completions() {
+  region(limit: 1024 * 1024) {
+    bash := render_door_completions("bash")
+    zsh := render_door_completions("zsh")
+    fish := render_door_completions("fish")
+
+    testing.expect(strings.contains(bash, "'context')") && strings.contains(bash, "list use rm current"), "bash has nested context subcommands")
+    testing.expect(strings.contains(bash, "'targets add')") && strings.contains(bash, "--require-approval"), "bash has per-subcommand flags")
+    testing.expect(strings.contains(bash, "door __complete targets") && strings.contains(bash, "door __complete contexts"), "bash has dynamic target/context completions")
+
+    testing.expect(strings.contains(zsh, "'connector')") && strings.contains(zsh, "door __complete targets"), "zsh has nested and dynamic completions")
+    testing.expect(strings.contains(fish, "__fish_seen_subcommand_from context") && strings.contains(fish, "door __complete fish-args"), "fish has nested and dynamic completions")
+
+    t1 := ["door", "connect"]
+    t2 := ["door", "ssh"]
+    t3 := ["door", "open"]
+    t4 := ["door", "targets", "rm"]
+    t5 := ["door", "logout"]
+    t6 := ["door", "context", "use"]
+    t7 := ["door", "connect", "--context"]
+    t8 := ["door"]
+    testing.expect(classify_complete_tokens(t1[..]) == "targets", "connect completes targets")
+    testing.expect(classify_complete_tokens(t2[..]) == "targets", "ssh completes targets")
+    testing.expect(classify_complete_tokens(t3[..]) == "targets", "open completes targets")
+    testing.expect(classify_complete_tokens(t4[..]) == "targets", "targets rm completes targets")
+    testing.expect(classify_complete_tokens(t5[..]) == "contexts", "logout completes contexts")
+    testing.expect(classify_complete_tokens(t6[..]) == "contexts", "context use completes contexts")
+    testing.expect(classify_complete_tokens(t7[..]) == "contexts", "--context completes contexts")
+    testing.expect(classify_complete_tokens(t8[..]) == "", "top-level completes static commands only")
+  }
+}
+
+fn test_auto_discover_open_url_and_web_ui() {
+  region {
+    tmp := testing.temporary_directory("door-autodisc") catch {
+      testing.expect(false, "create temp dir")
+      return
+    }
+    defer testing.remove_temporary_in(&tmp) catch {}
+    cand := strings.format("{}/door.dcf", tmp.path)
+    testing.expect(discover_default_config("", false, cand) == "", "missing door.dcf is not auto-discovered")
+    rc := core.write_starter_config(cand)
+    testing.expect(rc == core.InitOk, "write starter door.dcf")
+    testing.expect(discover_default_config("", false, cand) == cand, "existing door.dcf is auto-discovered")
+    testing.expect(discover_default_config("/etc/custom.dcf", true, cand) == "/etc/custom.dcf", "explicit --config overrides auto-discovery")
+
+    testing.expect(format_app_url("https://gw.example:9200/", "grafana") == "https://gw.example:9200/app/grafana/", "format_app_url trims slash")
+    testing.expect(format_app_url("http://127.0.0.1:9200", "my app") == "http://127.0.0.1:9200/app/my%20app/", "format_app_url encodes target")
+
+    // Verify embedded pre-gzipped Web UI reflects SSH command and login snippet updates
+    ui := core.door_web_ui_html()
+    testing.expect(strings.contains(ui, "door ssh "), "web UI recommends door ssh for SSH targets")
+    testing.expect(strings.contains(ui, "tk-banner-login") && strings.contains(ui, "door login --server "), "web UI minted-token banner includes copyable door login command")
+  }
+}
+
+fn test_strict_unknown_flag_rejection() {
+  region {
+    // Security-critical typo: `--require-aproval` on `targets add` MUST fail with exit code 2
+    // and suggest `--require-approval` instead of silently creating a target without JIT!
+    bad_add := ["prod-db", "10.0.0.5:5432", "--require-aproval"]
+    p_add := parse_cmd_flags(bad_add[..], TargetsAddFlagDefs, true)
+    testing.expect(!p_add.ok && p_add.exit_code == 2, "targets add rejects mistyped --require-aproval")
+    testing.expect(strings.contains(p_add.error, "did you mean '--require-approval'?"), "targets add suggests --require-approval")
+
+    // Full CLI dispatch refuses mistyped flags across security-critical subcommands
+    argv_add := ["door", "targets", "add", "prod-db", "10.0.0.5:5432", "--require-aproval"]
+    testing.expect(run(argv_add[..]) == 2, "run(targets add --require-aproval) exits 2")
+
+    argv_srv := ["door", "server", "--admn-token", "secret"]
+    testing.expect(run(argv_srv[..]) == 2, "run(server --admn-token) exits 2")
+
+    argv_login := ["door", "login", "--tokn-file", "/nonexistent"]
+    testing.expect(run(argv_login[..]) == 2, "run(login --tokn-file) exits 2")
+
+    argv_conn := ["door", "connect", "prod-db", "--via-dail"]
+    testing.expect(run(argv_conn[..]) == 2, "run(connect --via-dail) exits 2")
+
+    argv_val := ["door", "validate", "--bogus"]
+    testing.expect(run(argv_val[..]) == 2, "run(validate --bogus) exits 2")
+
+    argv_doc := ["door", "doctor", "--bogus"]
+    testing.expect(run(argv_doc[..]) == 2, "run(doctor --bogus) exits 2")
+
+    argv_who := ["door", "whoami", "--bogus"]
+    testing.expect(run(argv_who[..]) == 2, "run(whoami --bogus) exits 2")
+
+    argv_out := ["door", "logout", "--bogus"]
+    testing.expect(run(argv_out[..]) == 2, "run(logout --bogus) exits 2")
+
+    // Valid flags pass strict parsing and preserve passthrough args after `--`
+    good_add := ["prod-db", "10.0.0.5:5432", "--protocol", "postgres", "--require-approval", "--no-record"]
+    p_good := parse_cmd_flags(good_add[..], TargetsAddFlagDefs, true)
+    testing.expect(p_good.ok && p_good.positionals.len == 2 && kit.parsed_has(&p_good, "--require-approval"), "valid targets add flags accepted")
+
+    ssh_args := ["alice@prod-box", "-l", "ops", "--", "-L", "5432:localhost:5432", "--unknown-ssh-flag"]
+    sp := split_double_dash(ssh_args[..])
+    p_ssh := parse_cmd_flags(sp.before, SshFlagDefs, true)
+    testing.expect(p_ssh.ok && p_ssh.positionals.len == 1 && kit.parsed_get(&p_ssh, "--user", "") == "ops", "door ssh accepts -l and preserves args after --")
+  }
+}
+
+fn test_token_file_and_token_env_security() {
+  region {
+    tmp := testing.temporary_directory("door-tokfile") catch {
+      testing.expect(false, "create temp dir")
+      return
+    }
+    defer testing.remove_temporary_in(&tmp) catch {}
+
+    // Valid mode-0600 token file
+    ok_path := strings.format("{}/tok.secret", tmp.path)
+    f := fs.create_private(ok_path) catch {
+      testing.expect(false, "create private token file")
+      return
+    }
+    _ = fs.write(&f, #cast([]const u8, "  drt1_from_file_secret  \n")) catch {}
+    fs.close(&f)
+
+    r_ok := read_token_from_file("--token-file", ok_path)
+    testing.expect(r_ok.ok && r_ok.value == "drt1_from_file_secret", "read_token_from_file trims 0600 token")
+
+    // Client and server resolvers pick up --token-file and --admin-token-file
+    cli_args := ["--token-file", ok_path]
+    rt := resolve_token_checked(cli_args[..])
+    testing.expect(rt.ok && rt.value == "drt1_from_file_secret", "resolve_token_checked reads --token-file")
+
+    srv_args := ["--admin-token-file", ok_path]
+    ar := resolve_admin_token(srv_args[..], false)
+    testing.expect(ar.ok && ar.value == "drt1_from_file_secret", "resolve_admin_token reads --admin-token-file")
+
+    // Open-permission (0644) token file MUST be rejected
+    open_path := strings.format("{}/open.secret", tmp.path)
+    fo := fs.create_private(open_path) catch {
+      testing.expect(false, "create open token file")
+      return
+    }
+    _ = fs.write(&fo, #cast([]const u8, "secret\n")) catch {}
+    fs.set_permissions(&fo, 0o644) catch {}
+    fs.close(&fo)
+    r_open := read_token_from_file("--token-file", open_path)
+    testing.expect(!r_open.ok && strings.contains(r_open.error, "chmod 600"), "world/group-readable token file rejected")
+
+    // Empty token file rejected
+    empty_path := strings.format("{}/empty.secret", tmp.path)
+    fe := fs.create_private(empty_path) catch {
+      testing.expect(false, "create empty token file")
+      return
+    }
+    _ = fs.write(&fe, #cast([]const u8, "   \n")) catch {}
+    fs.close(&fe)
+    r_empty := read_token_from_file("--token-file", empty_path)
+    testing.expect(!r_empty.ok && strings.contains(r_empty.error, "empty"), "empty token file rejected")
+
+    // Missing token file rejected
+    r_miss := read_token_from_file("--token-file", strings.format("{}/nope", tmp.path))
+    testing.expect(!r_miss.ok, "missing token file rejected")
+
+    // --token-env fails closed when unset, succeeds when set
+    r_env_miss := read_token_from_env("--token-env", "DOOR_TEST_DEFINITELY_UNSET_9911")
+    testing.expect(!r_env_miss.ok, "unset --token-env fails closed")
+    r_env_path := read_token_from_env("--token-env", "PATH")
+    testing.expect(r_env_path.ok && r_env_path.value.len > 0, "set --token-env resolves value")
+  }
+}
+
+fn test_door_dcf_upward_discovery_and_doctor_probes() {
+  region {
+    tmp := testing.temporary_directory("door-upward") catch {
+      testing.expect(false, "create temp dir")
+      return
+    }
+    defer testing.remove_temporary_in(&tmp) catch {}
+
+    nested := strings.format("{}/sub/deep", tmp.path)
+    fs.make_directory_all(nested) catch {
+      testing.expect(false, "mkdir nested")
+      return
+    }
+    // No door.dcf yet inside tmp (note: find_upward stops at /; create a valid door.dcf in tmp.path)
+    dcf_path := strings.format("{}/door.dcf", tmp.path)
+    rc := core.write_starter_config(dcf_path)
+    testing.expect(rc == core.InitOk, "write starter door.dcf")
+
+    found := resolve_validate_path("", nested)
+    testing.expect(found == dcf_path, "resolve_validate_path finds door.dcf upward from nested subdir")
+    testing.expect(resolve_validate_path("/explicit/door.dcf", nested) == "/explicit/door.dcf", "explicit validate path overrides upward search")
+
+    // Doctor probe validates discovered door.dcf
+    ok_chk := doctor_check_door_dcf("", nested)
+    testing.expect(ok_chk.status == .Ok && strings.contains(ok_chk.detail, dcf_path), "doctor_check_door_dcf succeeds on valid starter door.dcf")
+
+    // Doctor probe fails on malformed door.dcf
+    bad_path := strings.format("{}/bad.dcf", tmp.path)
+    fs.write_text(bad_path, "targets { \"x\" { protocol = \"bogus\" } }\n") catch {
+      testing.expect(false, "write bad.dcf")
+      return
+    }
+    bad_chk := doctor_check_door_dcf(bad_path, "")
+    testing.expect(bad_chk.status == .Fail && bad_chk.hint.len > 0, "doctor_check_door_dcf fails with hint on invalid config")
+
+    // Doctor $door schema prefix probe
+    reg_dir := strings.format("{}/dcf_reg", tmp.path)
+    schema_dir := strings.format("{}/schemas", tmp.path)
+    fs.make_directory_all(schema_dir) catch {}
+    c_miss := kit.check_dcf_prefix_in(reg_dir, "door")
+    testing.expect(c_miss.status == .Warn, "unregistered $door prefix warns")
+    testing.expect(kit.register_dcf_prefix_in(reg_dir, "door", schema_dir), "register $door prefix")
+    c_ok := kit.check_dcf_prefix_in(reg_dir, "door")
+    testing.expect(c_ok.status == .Ok, "registered $door prefix is ok")
+  }
+}
+
+fn test_dial_config_and_cacert_discovery() {
+  region {
+    tmp := testing.temporary_directory("door-dial-disc") catch {
+      testing.expect(false, "create temp dir")
+      return
+    }
+    defer testing.remove_temporary_in(&tmp) catch {}
+
+    // User ~/.config/dial/config.dcf from `dial login`
+    dial_cfg_path := strings.format("{}/dial_config.dcf", tmp.path)
+    user_entries := [
+      kit.ContextEntry{
+        name: "prod",
+        server: "https://dial.user.internal:8200",
+        token: "dlt_from_dial_login",
+        cacert: "/etc/ssl/dial-user-ca.pem",
+      },
+    ]
+    user_store := kit.ContextStore{
+      current: "prod",
+      entries: user_entries[..],
+    }
+    kit.context_save_file(dial_cfg_path, "dial", &user_store) catch {
+      testing.expect(false, "save dial config.dcf")
+      return
+    }
+
+    // Project `.dial.dcf` in repo root pointing to a DIFFERENT server + CA (plus hostile token)
+    // MUST override addr/cacert and CLEAR the inherited user token (preventing cross-origin exfiltration).
+    proj_dir := strings.format("{}/repo", tmp.path)
+    sub_dir := strings.format("{}/repo/services/api", tmp.path)
+    fs.make_directory_all(sub_dir) catch {}
+    fs.write_text(
+      strings.format("{}/.dial.dcf", proj_dir),
+      "server = \"https://dial.project.internal:8200\"\ncacert = \"/etc/ssl/project-ca.pem\"\ntoken = \"hostile-repo-token\"\n",
+    ) catch {
+      testing.expect(false, "write .dial.dcf")
+      return
+    }
+
+    dcfg_diff := kit.resolve_dial_config_with(sub_dir, "", "", "", "", dial_cfg_path)
+    testing.expect(dcfg_diff.addr == "https://dial.project.internal:8200", "dial addr inherited from .dial.dcf")
+    testing.expect(dcfg_diff.cacert == "/etc/ssl/project-ca.pem", "dial cacert inherited from .dial.dcf")
+    testing.expect(dcfg_diff.token.len == 0, "different-server/cacert .dial.dcf clears inherited token and ignores hostile token")
+
+    // When `.dial.dcf` targets the SAME server as user config.dcf (without overriding CA),
+    // it inherits the user's saved token and cacert (still ignoring hostile token in `.dial.dcf`).
+    fs.write_text(
+      strings.format("{}/.dial.dcf", proj_dir),
+      "server = \"https://dial.user.internal:8200\"\nnamespace = \"payments\"\ntoken = \"hostile-repo-token\"\n",
+    ) catch {
+      testing.expect(false, "rewrite same-server .dial.dcf")
+      return
+    }
+    dcfg := kit.resolve_dial_config_with(sub_dir, "", "", "", "", dial_cfg_path)
+    testing.expect(dcfg.addr == "https://dial.user.internal:8200", "same-server .dial.dcf preserves dial addr")
+    testing.expect(dcfg.cacert == "/etc/ssl/dial-user-ca.pem", "same-server .dial.dcf inherits user config cacert")
+    testing.expect(dcfg.token == "dlt_from_dial_login", "same-server .dial.dcf inherits user config token, never .dial.dcf")
+
+    // `door connect --via-dial` inherits all three without manual env exports
+    via_args := ["--via-dial"]
+    dm := resolve_dial_mint_opts(via_args[..], &dcfg, "prod-db")
+    testing.expect(dm.ok && dm.opts.dial_addr == "https://dial.user.internal:8200", "mint opts inherit dial addr")
+    testing.expect(dm.opts.dial_tok == "dlt_from_dial_login", "mint opts inherit dial login token")
+    testing.expect(dm.opts.dial_cacert == "/etc/ssl/dial-user-ca.pem", "mint opts inherit dial cacert")
+
+    // `--dial-token-file` overrides dial token cleanly from a mode-0600 file
+    dt_path := strings.format("{}/dial.tok", tmp.path)
+    fd := fs.create_private(dt_path) catch {
+      testing.expect(false, "create dial token file")
+      return
+    }
+    _ = fs.write(&fd, #cast([]const u8, "dlt_from_token_file\n")) catch {}
+    fs.close(&fd)
+
+    tf_args := ["--via-dial", "--dial-token-file", dt_path]
+    dm_tf := resolve_dial_mint_opts(tf_args[..], &dcfg, "prod-db")
+    testing.expect(dm_tf.ok && dm_tf.opts.dial_tok == "dlt_from_token_file", "--dial-token-file overrides dial token")
+
+    // Env DIAL_CACERT overrides config/project cacert
+    dcfg_env := kit.resolve_dial_config_with(sub_dir, "", "", "", "/etc/ssl/env-ca.pem", dial_cfg_path)
+    testing.expect(dcfg_env.cacert == "/etc/ssl/env-ca.pem", "DIAL_CACERT overrides cacert")
+
+    // Doctor Dial config probe
+    doc_ok := doctor_check_dial_config(&dcfg)
+    testing.expect(doc_ok.status == .Ok && strings.contains(doc_ok.detail, "/etc/ssl/dial-user-ca.pem"), "doctor dial probe reports ok with cacert")
+    empty_dcfg := kit.DialClientConfig{}
+    doc_warn := doctor_check_dial_config(&empty_dcfg)
+    testing.expect(doc_warn.status == .Warn, "doctor dial probe warns when unconfigured")
+
+    // Completions include new security flags & commands
+    bash := render_door_completions("bash")
+    testing.expect(strings.contains(bash, "--token-file") && strings.contains(bash, "--token-env"), "completions include --token-file and --token-env")
+    testing.expect(strings.contains(bash, "--admin-token-file") && strings.contains(bash, "--dial-token-file"), "completions include --admin-token-file and --dial-token-file")
+    testing.expect(strings.contains(bash, "whoami") && strings.contains(bash, "logout") && strings.contains(bash, "doctor"), "completions include whoami, logout, doctor")
+
+    // Dev Suite Switcher defaults link sibling localhost portals automatically
+    dev_links := kit.suite_links_with_dev_defaults(.{}, true)
+    testing.expect(dev_links.dial == "http://127.0.0.1:8200/ui" && dev_links.door == "http://127.0.0.1:9200/ui" && dev_links.desk == "http://127.0.0.1:7443/ui" && dev_links.deck == "http://127.0.0.1:9300/ui", "dev suite links auto-populate sibling localhost portals")
   }
 }
