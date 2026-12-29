@@ -1,10 +1,33 @@
 #raw
 #target(kernel: darwin)
-// macOS parent environment snapshot (via `_NSGetEnviron`) and browser opener name.
+// macOS parent environment snapshot (via `_NSGetEnviron`, resolved through std/dynlib
+// because Dyn's declarative libSystem.tbd omits __NSGetEnviron) and browser opener name.
 
 use cstr "core/c"
+use atomic "core/sync/atomic"
+use "std/dynlib"
 
-extern fn native_ns_get_environ "_NSGetEnviron"() *(*(*const u8))
+// 0 = unresolved, 1 = unavailable, otherwise function pointer to _NSGetEnviron.
+cached_ns_get_environ: atomic.AtomicUsize = .{}
+
+fn native_ns_get_environ() *(*(*const u8)) {
+  addr := atomic.load_usize(&cached_ns_get_environ, atomic.Acquire)
+  if addr == 0 {
+    resolved: usize = 1
+    nil_h: dynlib.Handle = nil
+    h := dynlib.open("/usr/lib/libSystem.B.dylib", dynlib.Lazy) catch nil_h
+    if h != nil {
+      nil_p: rawptr = nil
+      sym := dynlib.symbol(h, "_NSGetEnviron") catch nil_p
+      if sym != nil { resolved = #cast(usize, sym) }
+    }
+    atomic.store_usize(&cached_ns_get_environ, resolved, atomic.Release)
+    addr = resolved
+  }
+  if addr <= 1 { return nil }
+  get := #cast(fn() *(*(*const u8)), #cast(rawptr, addr))
+  return get()
+}
 
 pub fn parent_environment() []str in region {
   out: [..]str
