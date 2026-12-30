@@ -14,6 +14,7 @@ use "std/sync"
 use "std/testing"
 use "std/thread/posix"
 use "std/time"
+use "core/mem"
 use sq "vendor/sqlite"
 
 fn test_connector_token_lifecycle() {
@@ -49,9 +50,9 @@ fn test_connector_token_lifecycle() {
     // door.dcf declares connectors; their tokens survive a config re-sync, and a connector
     // removed from the file is deleted while API-created ones are kept.
     specs: []const ConnectorSpec = [.{ name: "cfg-a" }, .{ name: "cfg-b", description: "b" }]
-    _ = sync_config_connectors(&store, specs, "door.dcf") catch []
-    _ = issue_connector_token(&store, "cfg-a", "dcn_cfg") catch false
-    _ = sync_config_connectors(&store, specs, "door.dcf") catch []
+    _ = sync_config_connectors(&store, specs, "door.dcf") catch {}
+    _ = issue_connector_token(&store, "cfg-a", "dcn_cfg") catch {}
+    _ = sync_config_connectors(&store, specs, "door.dcf") catch {}
     ca := lookup_connector_by_token(&store, "dcn_cfg") catch .{}
     testing.expect(ca.name == "cfg-a" && ca.source == "config", "config re-sync keeps a config connector's token")
     removed := sync_config_connectors(&store, specs[..1], "door.dcf") catch []
@@ -68,14 +69,14 @@ fn api_named(st: *DoorServerState, handler: fn(*http.Response, *const http.Reque
     req.params[0] = .{ name: pname, value: pval }
     req.param_count = 1
   }
-  storage := #alloc([]u8, 64 * 1024)
+  storage := #alloc_many(u8, 64 * 1024)
   buf := fmt.buffer(storage)
   res := http.Response{ output: io.buffer_writer(&buf) }
   handler(&res, &req, st) catch { testing.expect(false, "handler failed") }
   out := fmt.text(&buf)
   sep := strings.find(out, "\r\n\r\n") catch out.len
   resp_body := ""
-  if sep + 4 <= out.len { resp_body = #clone(out[sep + 4..]) }
+  if sep + 4 <= out.len { resp_body = mem.clone(out[sep + 4..]) }
   return .{ status: res.status, body: resp_body }
 }
 
@@ -331,7 +332,7 @@ fn multi_echo_loop(e: *MultiEcho) {
       net.connection_write(&c, out[..5 + n]) catch {}
     }
     // Hold the line open until the peer closes, like a real service.
-    _ = net.connection_read(&c, buf[..]) catch 0
+    _ = net.connection_read(&c, buf[..]) catch {}
     net.connection_close(&c)
   }
 }
@@ -396,7 +397,7 @@ fn echo_via(port: u16, sid: str, grant: str) str in region {
   net.connection_write(&c, "ping") catch {}
   buf: [64]u8
   n := net.connection_read(&c, buf[..]) catch 0
-  return #clone(#cast(str, buf[..n]))
+  return mem.clone(#cast(str, buf[..n]))
 }
 
 fn test_live_connectors_route_failover_refuse_and_revoke() {
@@ -418,8 +419,8 @@ fn test_live_connectors_route_failover_refuse_and_revoke() {
     store := open_mem_store()
     defer close_door_store(&store)
     slock := sq.gate()
-    _ = issue_connector_token(&store, "ca", "tok-a") catch false
-    _ = issue_connector_token(&store, "cb", "tok-b") catch false
+    _ = issue_connector_token(&store, "ca", "tok-a") catch {}
+    _ = issue_connector_token(&store, "cb", "tok-b") catch {}
     upsert_target(&store, &TargetRecord{ name: "priv", protocol: "tcp", address: echo_addr, max_session_secs: 600, allowed_roles: "admin", via: "ca,cb" }) catch {}
     upsert_target(&store, &TargetRecord{ name: "outside", protocol: "tcp", address: outside_addr, max_session_secs: 600, allowed_roles: "admin", via: "cb" }) catch {}
 
@@ -485,7 +486,7 @@ fn test_live_connectors_route_failover_refuse_and_revoke() {
     testing.expect(read_reply(&ck) == "OK", "via tunnel opens")
     net.connection_write(&ck, "hi") catch {}
     kb: [32]u8
-    _ = net.connection_read(&ck, kb[..]) catch 0
+    _ = net.connection_read(&ck, kb[..]) catch {}
     testing.expect(tunnel_kill_session(ts, "sess_k"), "kill switch finds the via tunnel")
     tail := net.connection_read(&ck, kb[..]) catch 0
     testing.expect(tail == 0, "killed via tunnel is closed")
@@ -496,7 +497,7 @@ fn test_live_connectors_route_failover_refuse_and_revoke() {
     cr := handshake(ts.port, "sess_r", "g")
     testing.expect(read_reply(&cr) == "OK", "tunnel before revoke opens")
     sq.checkout(&slock)
-    _ = revoke_connector(&store, "cb") catch false
+    _ = revoke_connector(&store, "cb") catch {}
     sq.checkin(&slock)
     testing.expect(hub_drop_connector(hub, "cb"), "revoke drops the live link")
     testing.expect(tunnel_kill_connector(ts, "cb") == 1, "revoke cuts the connector's tunnel")

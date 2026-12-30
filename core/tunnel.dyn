@@ -32,6 +32,7 @@ use "std/net/socket"
 use "std/sync"
 use "std/thread/posix"
 use "std/time"
+use "core/mem"
 use sq "vendor/sqlite"
 
 // Upper bound on concurrent live tunnels. A tunnel that cannot get a slot is refused
@@ -387,7 +388,7 @@ fn tunnel_reaper_loop(ts: *TunnelServer) {
       wait_ns = (rem_secs - 1) * time.Second + 200 * time.Millisecond
     }
     if wait_ns > 5 * time.Second { wait_ns = 5 * time.Second }
-    _ = sync.condition_wait_timeout(&ts.reaper_cond, &ts.slots_lock, wait_ns) catch .TimedOut
+    _ = sync.condition_wait_timeout(&ts.reaper_cond, &ts.slots_lock, wait_ns) catch {}
   }
   sync.unlock(&ts.slots_lock)
 }
@@ -496,7 +497,7 @@ pub fn tunnel_recheck_target_sessions(ts: *TunnelServer, target_name: str) usize
   if active == 0 { return 0 }
   n: usize = 0
   region snap(label: "door.tunnel.recheck_target_snap", limit: 512 * 1024, block: 64 * 1024) {
-    live := #alloc([]TargetSessionSnap, ts.slots.len)
+    live := #alloc_many(TargetSessionSnap, ts.slots.len)
     live_count: usize = 0
     sync.lock(&ts.slots_lock)
     for i in 0..ts.slots.len {
@@ -558,7 +559,7 @@ pub fn tunnel_recheck_connector_sessions(ts: *TunnelServer) usize {
   if active == 0 { return 0 }
   n: usize = 0
   region snap(label: "door.tunnel.recheck_conn_snap", limit: 512 * 1024, block: 64 * 1024) {
-    live := #alloc([]OriginSession, ts.slots.len)
+    live := #alloc_many(OriginSession, ts.slots.len)
     live_count: usize = 0
     sync.lock(&ts.slots_lock)
     for i in 0..ts.slots.len {
@@ -866,8 +867,8 @@ pub fn tunnel_serve_session(ts: *TunnelServer, client: *DoorStream, sid: str, gr
   rec_in := empty_rec
   rec_out := empty_rec
   if record_on {
-    rec_in = #alloc([]u8, 8192)
-    rec_out = #alloc([]u8, 8192)
+    rec_in = #alloc_many(u8, 8192)
+    rec_out = #alloc_many(u8, 8192)
   }
   p_in := TunnelPipe{ src: client, dst: upstream, record: record_on, rec_buf: rec_in }
   p_out := TunnelPipe{ src: upstream, dst: client, record: record_on, rec_buf: rec_out }
@@ -1243,9 +1244,9 @@ pub fn local_tunnel_spawn(
   s.tls_opts = tls_opts
   _ = atomic.fetch_add_u32(&lt.active, 1, atomic.SeqCst)
   in s.alloc.mem {
-    s.tunnel_addr = #clone(tunnel_addr)
-    s.session_id = #clone(session_id)
-    s.grant = #clone(grant_token)
+    s.tunnel_addr = mem.clone(tunnel_addr)
+    s.session_id = mem.clone(session_id)
+    s.grant = mem.clone(grant_token)
     s.alloc.thread = spawn_borrowed(local_tunnel_thread, s, 256 * 1024) catch nil
   }
   if s.alloc.thread == nil {
@@ -1337,9 +1338,9 @@ pub fn ephemeral_tunnel_start(
   h.tls_opts = tls_opts
   slot_thread_prepare(&h.alloc, "door.tunnel.ephemeral_slot", true)
   in h.alloc.mem {
-    h.tunnel_addr = #clone(tunnel_addr)
-    h.session_id = #clone(session_id)
-    h.grant = #clone(grant_token)
+    h.tunnel_addr = mem.clone(tunnel_addr)
+    h.session_id = mem.clone(session_id)
+    h.grant = mem.clone(grant_token)
     h.alloc.thread = spawn_borrowed(ephemeral_tunnel_thread, h, 256 * 1024) catch nil
   }
   if h.alloc.thread == nil {

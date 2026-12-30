@@ -26,6 +26,7 @@ use "std/net/socket"
 use "std/sync"
 use "std/thread/posix"
 use "std/time"
+use "core/mem"
 
 // --- Client tunnel specs ---
 
@@ -116,7 +117,7 @@ pub fn parse_client_tunnels(text: str) ClientTunnelList in region {
         return .{ error: strings.format("client tunnel '{}': listen address '{}' must be loopback (127.0.0.0/8 or localhost)", entry, host) }
       }
     }
-    sp.target = #clone(target)
+    sp.target = mem.clone(target)
     sp.ip[0] = (ip >> 24) & 255
     sp.ip[1] = (ip >> 16) & 255
     sp.ip[2] = (ip >> 8) & 255
@@ -351,7 +352,7 @@ fn agent_open_thread(ctx: *OpenSlot) {
         if resolved.len <= ips_stack.len {
           ips = ips_stack[..resolved.len]
         } else {
-          ips = #try_alloc([]u32, resolved.len) catch ips_stack[..ips_stack.len]
+          ips = #try_alloc_many(u32, resolved.len) catch ips_stack[..ips_stack.len]
         }
         for i in 0..ips.len {
           r := resolved[i]
@@ -544,9 +545,9 @@ fn agent_spawn_open(agent: *ConnectorAgent, sid: str, nonce: str, target: str) {
   s.link = link
   _ = atomic.fetch_add_u32(&link.users, 1, atomic.SeqCst)
   in s.alloc.mem {
-    s.sid = #clone(sid)
-    s.nonce = #clone(nonce)
-    s.target = #clone(target)
+    s.sid = mem.clone(sid)
+    s.nonce = mem.clone(nonce)
+    s.target = mem.clone(target)
     s.alloc.thread = spawn_borrowed(agent_open_thread, s, 256 * 1024) catch nil
   }
   if s.alloc.thread == nil {
@@ -574,7 +575,7 @@ fn split_fields(line: str) []str in region {
     if e > pos { count += 1 }
     pos = e
   }
-  out := #try_alloc([]str, count) catch []
+  out := #try_alloc_many(str, count) catch []
   if out.len == 0 { return out }
   idx: usize = 0
   pos = 0
@@ -674,6 +675,7 @@ fn agent_link_serve(agent: *ConnectorAgent, link: *AgentLink) LinkResult in regi
 
   last_rx := time.monotonic_ns()
   next_ping := last_rx + hb_ns
+  open_req_buf: [2048]u8
   for !agent_stopped(agent) {
     wait := next_ping - time.monotonic_ns()
     if wait < 0 { wait = 0 }
@@ -683,7 +685,7 @@ fn agent_link_serve(agent: *ConnectorAgent, link: *AgentLink) LinkResult in regi
       last_rx = now
       line := trim_ascii(r.line)
       if strings.starts_with(line, "OPEN ") {
-        region open_req(label: "door.connector.open_req", limit: 64 * 1024, zero_on_exit: true) {
+        region open_req(open_req_buf[..], label: "door.connector.open_req", zero_on_exit: true) {
           of := split_fields(line)
           if of.len == 4 {
             agent_spawn_open(agent, of[1], of[2], of[3])
@@ -815,7 +817,7 @@ fn agent_client_open(agent: *ConnectorAgent, target: str, transport: str, gw: *D
     left := ClientRequestTimeout - (time.monotonic_ns() - start)
     if left <= 0 { break }
     if left > 100 * time.Millisecond { left = 100 * time.Millisecond }
-    _ = sync.condition_wait_timeout(&agent.cond, &agent.lock, left) catch .TimedOut
+    _ = sync.condition_wait_timeout(&agent.cond, &agent.lock, left) catch {}
   }
   snap := r.*
   cryptocore.zeroize(r.grant[..])
@@ -832,7 +834,7 @@ fn agent_client_open(agent: *ConnectorAgent, target: str, transport: str, gw: *D
     if agent_stopped(agent) { return "connector stopping" }
     return "no answer from the gateway"
   }
-  if !snap.ok { return #clone(fixed_str(snap.err[..], snap.err_len)) }
+  if !snap.ok { return mem.clone(fixed_str(snap.err[..], snap.err_len)) }
 
   derr := agent_dial_gateway(agent, gw)
   if derr.len > 0 { return strings.format("data connection failed: {}", derr) }
@@ -853,9 +855,9 @@ fn agent_client_open(agent: *ConnectorAgent, target: str, transport: str, gw: *D
   resp := trim_ascii(lr.line)
   if !lr.ok || resp != "OK" {
     stream_close(gw)
-    if strings.starts_with(resp, "ERR ") { return #clone(resp[4..]) }
+    if strings.starts_with(resp, "ERR ") { return mem.clone(resp[4..]) }
     if resp.len == 0 { return "the gateway closed the session" }
-    return #clone(resp)
+    return mem.clone(resp)
   }
   return ""
 }
@@ -999,11 +1001,11 @@ fn agent_ct_udp_loop(ctx: *CtListenCtx) {
   agent := ctx.agent
   fd := agent.ct_udp_fds[ctx.idx]
   region udp_loop(label: "door.connector.udp_loop", limit: 1024 * 1024, block: 64 * 1024) {
-    target := #clone(agent.cfg.client_tunnels[ctx.idx].target)
+    target := mem.clone(agent.cfg.client_tunnels[ctx.idx].target)
     t := #alloc(UdpPeerTable)
     udp_peer_table_init(t, fd, MaxUdpPeers, DefaultUdpIdleSecs)
     defer udp_peer_table_close(t)
-    buf := #alloc([]u8, MaxUdpDatagram + 1)
+    buf := #alloc_many(u8, MaxUdpDatagram + 1)
     for !agent_stopped(agent) {
       from := socket.Address{}
       r := udp_local_recv(fd, buf, &from, 200 * time.Millisecond)
@@ -1111,7 +1113,7 @@ fn agent_ct_shutdown(agent: *ConnectorAgent, ct_threads: []*posix.Thread) {
       stream_shutdown(cs.b)
     }
     sync.condition_broadcast(&agent.cond)
-    _ = sync.condition_wait_timeout(&agent.cond, &agent.lock, 50 * time.Millisecond) catch .TimedOut
+    _ = sync.condition_wait_timeout(&agent.cond, &agent.lock, 50 * time.Millisecond) catch {}
   }
   sync.unlock(&agent.lock)
   agent_ct_close(agent)

@@ -32,7 +32,7 @@ pub fn prepare_session(subject: str, tgt: *const TargetRecord, reason: str, with
   // Layout: "sess_" (5) + 16 = 21 | "sid=" (4) + 21 = 25 | optional "gr_" (3) + 32 = 35 | hash 64
   total: usize = 21 + 25
   if with_grant { total = 21 + 25 + 35 + 64 }
-  buf := #alloc([]u8, total)
+  buf := #alloc_many(u8, total)
   _ = slice.copy(buf[0..5], "sess_")
   _ = slice.copy(buf[5..21], sid_rnd[..])
   sid := #cast(str, buf[0..21])

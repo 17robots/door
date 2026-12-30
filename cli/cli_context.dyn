@@ -10,6 +10,7 @@ use "std/console"
 use "std/fs"
 use "std/sync"
 use "std/terminal"
+use "core/mem"
 use core "../core"
 use dcf "../deps/dcf"
 use kit "../deps/kit"
@@ -113,7 +114,7 @@ pub fn parse_client_config_source(src: str) DoorClientConfig in region {
     it = it.next
   }
   if count == 0 { return cfg }
-  list := #alloc([]DoorContext, count)
+  list := #alloc_many(DoorContext, count)
   idx: usize = 0
   it = cnode.first
   for it != nil {
@@ -184,7 +185,7 @@ pub fn load_client_config_file(path: str) DoorClientConfig in region {
   }
   if cached_hit {
     if cached_len == 0 { return .{} }
-    buf := #alloc([]u8, cached_len)
+    buf := #alloc_many(u8, cached_len)
     copied := false
     {
       c := sync.acquire(&client_cfg_cache)
@@ -328,7 +329,7 @@ pub fn config_upsert_context(cfg: *const DoorClientConfig, ctx: DoorContext, set
   }
   new_len := cfg.contexts.len
   if !found { new_len += 1 }
-  out := #alloc([]DoorContext, new_len)
+  out := #alloc_many(DoorContext, new_len)
   for i in 0..cfg.contexts.len {
     if cfg.contexts[i].name == ctx.name {
       out[i] = ctx
@@ -358,7 +359,7 @@ pub fn config_remove_context(cfg: *const DoorClientConfig, name: str) ContextOpR
     }
   }
   if !found { return .{ ok: false, error: strings.format("context '{}' not found", name) } }
-  out := #alloc([]DoorContext, cfg.contexts.len - 1)
+  out := #alloc_many(DoorContext, cfg.contexts.len - 1)
   idx: usize = 0
   for i in 0..cfg.contexts.len {
     if cfg.contexts[i].name == name { continue }
@@ -422,7 +423,7 @@ pub fn read_token_from_file(flag_name: str, path: str) SecretReadResult in regio
       }
     }
     in out {
-      return .{ ok: true, value: #clone(t) }
+      return .{ ok: true, value: mem.clone(t) }
     }
   }
 }
@@ -481,10 +482,10 @@ fn resolve_pin(args: []const str) str in region {
 
 pub fn format_contexts_table(cfg: *const DoorClientConfig) str in region {
   headers := ["ACTIVE", "NAME", "SERVER", "TOKEN", "CA", "PIN"]
-  rows := #alloc([][]str, cfg.contexts.len)
+  rows := #alloc_many([]str, cfg.contexts.len)
   for i in 0..cfg.contexts.len {
     c := &cfg.contexts[i]
-    row := #alloc([]str, 6)
+    row := #alloc_many(str, 6)
     act := ""
     if c.name == cfg.active { act = "*" }
     tok_s := "-"

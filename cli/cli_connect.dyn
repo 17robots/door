@@ -17,6 +17,7 @@ use "std/process"
 use "std/process/signal"
 use "std/terminal"
 use "std/time"
+use "core/mem"
 use core "../core"
 use kit "../deps/kit"
 
@@ -120,7 +121,7 @@ pub fn build_ssh_argv(
     host_arg = strings.format("{}@127.0.0.1", user)
   }
   argv_len := 6 + extra_pos.len + after_dash.len
-  ssh_argv := #alloc([]str, argv_len)
+  ssh_argv := #alloc_many(str, argv_len)
   ssh_argv[0] = ssh_bin
   ssh_argv[1] = "-o"
   ssh_argv[2] = host_key_opt
@@ -887,7 +888,7 @@ fn cmd_open(args: []const str) i32 in region {
     return 0
   }
   defer process.close(child)
-  _ = process.wait(child, false) catch .{}
+  _ = process.wait(child, false) catch {}
   return 0
 }
 
@@ -999,7 +1000,7 @@ fn serve_connect(
             cur_cert = #cast(str, cert_buf[..next_cert.len])
           } else {
             in out {
-              cur_cert = #clone(next_cert)
+              cur_cert = mem.clone(next_cert)
             }
           }
         }
@@ -1078,7 +1079,7 @@ fn serve_connect_udp(
   cert_buf: [8192]u8
   defer cryptocore.zeroize(cert_buf[..])
   served := false
-  buf := #alloc([]u8, core.MaxUdpDatagram + 1)
+  buf := #alloc_many(u8, core.MaxUdpDatagram + 1)
   for {
     if sig_watch.active {
       sk := signal.poll(&sig_watch) catch .None
@@ -1099,7 +1100,8 @@ fn serve_connect_udp(
     }
     if r.count == 0 { continue }
     if r.count > core.MaxUdpDatagram {
-      region scratch(label: "door.connect.udp_drop", limit: 16 * 1024) {
+      drop_buf: [512]u8
+      region scratch(drop_buf[..], label: "door.connect.udp_drop") {
         console.eprintln("door: dropped an oversized datagram from {} (more than {} bytes)", core.udp_addr_text(&from), core.MaxUdpDatagram)
       }
       continue
@@ -1132,7 +1134,7 @@ fn serve_connect_udp(
             cur_cert = #cast(str, cert_buf[..next_cert.len])
           } else {
             in out {
-              cur_cert = #clone(next_cert)
+              cur_cert = mem.clone(next_cert)
             }
           }
         }
@@ -1251,10 +1253,10 @@ fn await_jit_grant(srv: str, tok: str, cert: str, rid: str, wait_secs: i64, quie
         in out {
           return .{
             ok: true,
-            session_id: #clone(sid),
-            grant_token: #clone(grant),
+            session_id: mem.clone(sid),
+            grant_token: mem.clone(grant),
             tunnel_port: tport,
-            protocol: #clone(proto),
+            protocol: mem.clone(proto),
           }
         }
       }
@@ -1266,7 +1268,8 @@ fn await_jit_grant(srv: str, tok: str, cert: str, rid: str, wait_secs: i64, quie
       return .{ error: strings.format("request {} is still pending; re-run with --request {} once approved", rid, rid) }
     }
     if !announced {
-      region announce_mem(label: "door.connect.jit_wait", limit: 16 * 1024) {
+      ann_buf: [512]u8
+      region announce_mem(ann_buf[..], label: "door.connect.jit_wait") {
         connect_log(quiet_stdout, strings.format("door: waiting up to {}s for approval of {} ...", wait_secs, rid))
       }
       announced = true

@@ -3,6 +3,7 @@
 use cryptocore "core/crypto/core"
 use "core/fmt"
 use "core/io"
+use "core/parse"
 use "core/encoding/base64"
 use json "core/encoding/json"
 use "core/strings"
@@ -323,14 +324,29 @@ fn bc_roles(c: *BodyCheck, obj: *const json.Value, key: str, fallback: str) str 
   return strings.text(&b)
 }
 
-// Parses the request body as a JSON object; on failure sends 400 and returns nil.
+fn json_parse_err_status(err: parse.ParseErr) u16 {
+  case err {
+    .TooLarge(_) => { return http.StatusPayloadTooLarge }
+    _ => { return 400 }
+  }
+}
+
+fn send_json_parse_err(res: *http.Response, err: parse.ParseErr) !io.IoErr {
+  if json_parse_err_status(err) == http.StatusPayloadTooLarge {
+    try send_json(res, http.StatusPayloadTooLarge, "{\"error\":\"payload too large\"}")
+  } else {
+    try send_json(res, 400, "{\"error\":\"invalid JSON\"}")
+  }
+}
+
+// Parses the request body as a JSON object; on failure sends 400 (or 413 on TooLarge) and returns nil.
 fn parse_object_body(res: *http.Response, req: *const http.Request) *const json.Value!io.IoErr in region {
-  parsed := json.parse_borrowed_bytes(req.body) catch {
-    try send_json(res, 400, json_err("invalid JSON"))
+  parsed := json.parse_borrowed_bytes(req.body) catch err {
+    try send_json_parse_err(res, err)
     return nil
   }
   if json.kind(parsed) != .Object {
-    try send_json(res, 400, json_err("request body must be a JSON object"))
+    try send_json(res, 400, "{\"error\":\"request body must be a JSON object\"}")
     return nil
   }
   return parsed

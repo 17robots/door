@@ -7,6 +7,7 @@ use json "core/encoding/json"
 use "core/strings"
 use "std/crypto/random"
 use "std/net/http"
+use "core/mem"
 use sq "vendor/sqlite"
 
 fn write_connector_json(w: *json.Writer, st: *DoorServerState, c: *const ConnectorRecord) in region {
@@ -75,16 +76,16 @@ fn d_connectors_list(res: *http.Response, req: *const http.Request, st: *DoorSer
 pub fn mint_connector_token() str!io.IoErr in region out {
   sec_buf: [512]u8
   region sec(sec_buf[..], label: "door.connector.mint_token", zero_on_exit: true) {
-    raw := #alloc([]u8, 32)
+    raw := #alloc_many(u8, 32)
     random.fill(raw) catch { fail .Unsupported }
-    buf := #alloc([]u8, 68)
+    buf := #alloc_many(u8, 68)
     buf[0] = 'd'
     buf[1] = 'c'
     buf[2] = 'n'
     buf[3] = '_'
     _ = hex_encode_buf(buf[4..], raw)
     in out {
-      return #clone(#cast(str, buf))
+      return mem.clone(#cast(str, buf))
     }
   }
 }
@@ -134,10 +135,10 @@ fn d_connector_create(res: *http.Response, req: *const http.Request, st: *DoorSe
     }
     if issued {
       if has_desc {
-        _ = set_connector_description(st.store, name, description) catch false
+        _ = set_connector_description(st.store, name, description) catch {}
       }
       if has_roles {
-        _ = set_connector_roles(st.store, name, roles) catch false
+        _ = set_connector_roles(st.store, name, roles) catch {}
       }
       record_door_audit(st.store, sub.subject, "connector_create", name, "ok", detail) catch {}
     }

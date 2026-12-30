@@ -34,7 +34,7 @@ fn fuzz_door_parsers(data: []const u8) {
       off += st.consumed
       testing.expect(!st.frame || st.len <= MaxUdpDatagram, "decoded frame over the datagram limit")
     }
-    frame := #alloc([]u8, data.len + 2)
+    frame := #alloc_many(u8, data.len + 2)
     _ = udp_encode_frame(frame, data)
     cts := parse_client_tunnels(text)
     for ct in cts.items {

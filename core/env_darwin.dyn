@@ -6,6 +6,7 @@
 use cstr "core/c"
 use atomic "core/sync/atomic"
 use "std/dynlib"
+use "core/mem"
 
 // 0 = unresolved, 1 = unavailable, otherwise function pointer to _NSGetEnviron.
 cached_ns_get_environ: atomic.AtomicUsize = .{}
@@ -44,7 +45,7 @@ pub fn parent_environment() []str in region {
     if raw.len > 0 {
       entry := #cast(str, raw)
       if env_entry_key(entry).len > 0 {
-        #push(&out, #clone(entry))
+        #push(&out, mem.clone(entry))
       }
     }
     idx += 1

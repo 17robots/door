@@ -9,6 +9,7 @@ use "core/parse"
 use "core/strings"
 use "std/console"
 use "std/fs"
+use "core/mem"
 use sq "vendor/sqlite"
 
 const DoorSchemaSql: str = "CREATE TABLE IF NOT EXISTS targets (name TEXT PRIMARY KEY, protocol TEXT NOT NULL, address TEXT NOT NULL, description TEXT NOT NULL DEFAULT '', max_session_secs INTEGER NOT NULL DEFAULT 3600, require_approval INTEGER NOT NULL DEFAULT 0, record_session INTEGER NOT NULL DEFAULT 1, allowed_roles TEXT NOT NULL DEFAULT '', updated_at INTEGER NOT NULL); CREATE TABLE IF NOT EXISTS sessions (id TEXT PRIMARY KEY, subject TEXT NOT NULL, target_name TEXT NOT NULL, target_address TEXT NOT NULL, protocol TEXT NOT NULL, grant_hash TEXT NOT NULL, status TEXT NOT NULL, reason TEXT NOT NULL DEFAULT '', bytes_in INTEGER NOT NULL DEFAULT 0, bytes_out INTEGER NOT NULL DEFAULT 0, recording TEXT NOT NULL DEFAULT '', expires_at INTEGER NOT NULL, created_at INTEGER NOT NULL, ended_at INTEGER NOT NULL DEFAULT 0); CREATE TABLE IF NOT EXISTS access_requests (id TEXT PRIMARY KEY, subject TEXT NOT NULL, target_name TEXT NOT NULL, reason TEXT NOT NULL DEFAULT '', status TEXT NOT NULL, reviewer TEXT NOT NULL DEFAULT '', session_id TEXT NOT NULL DEFAULT '', created_at INTEGER NOT NULL, decided_at INTEGER NOT NULL DEFAULT 0); CREATE TABLE IF NOT EXISTS tokens (id TEXT PRIMARY KEY, subject TEXT NOT NULL, roles TEXT NOT NULL, token_hash TEXT NOT NULL UNIQUE, expires_at INTEGER NOT NULL DEFAULT 0, revoked INTEGER NOT NULL DEFAULT 0, created_at INTEGER NOT NULL); CREATE TABLE IF NOT EXISTS audit_log (id INTEGER PRIMARY KEY AUTOINCREMENT, subject TEXT NOT NULL, action TEXT NOT NULL, target TEXT NOT NULL, outcome TEXT NOT NULL, detail TEXT NOT NULL, created_at INTEGER NOT NULL, prev_hash TEXT NOT NULL DEFAULT '', entry_hash TEXT NOT NULL DEFAULT '');"
@@ -171,7 +172,7 @@ pub fn open_door_store(db_path: str) DoorStore!io.IoErr in region {
   defer cryptocore.zeroize(sk[..])
   stmts := #alloc(sq.Cache)
   stmts.* = sq.cache(db)
-  store := DoorStore{ db: db, db_path: #clone(db_path), signing_key: sk, stmts: stmts, open: true }
+  store := DoorStore{ db: db, db_path: mem.clone(db_path), signing_key: sk, stmts: stmts, open: true }
   migrate_door_schema(&store) catch err {
     close_door_store(&store)
     fail err
@@ -1004,7 +1005,7 @@ fn format_audit_checkpoint_buf(buf: *[128]u8, ck: *const AuditCheckpoint) str {
 
 pub fn format_audit_checkpoint(ck: *const AuditCheckpoint) str in region {
   buf: [128]u8
-  return #clone(format_audit_checkpoint_buf(&buf, ck))
+  return mem.clone(format_audit_checkpoint_buf(&buf, ck))
 }
 
 pub fn parse_audit_checkpoint(raw: str) AuditCheckpoint {
@@ -1138,7 +1139,7 @@ fn anchor_uninitialised(raw: str) bool {
 // the trusted checkpoint (the in-DB one, else the current audit head), so later verifies can
 // compare against it. A file with content is never overwritten here.
 pub fn set_audit_anchor_path(store: *DoorStore, path: str) !io.IoErr in region {
-  store.audit_anchor_path = #clone(path)
+  store.audit_anchor_path = mem.clone(path)
   if path.len == 0 { return }
   // With an fsynced external anchor file, require FULL SQLite durability so a power loss
   // cannot roll back the latest WAL commit while leaving the anchor file ahead.
@@ -1443,7 +1444,7 @@ fn verify_audit_rows_db(db: sq.Database, meta: *CheckpointProbe, file: *Checkpoi
   for {
     prev_str := fixed_str(prev_buf[..], prev_len)
     has := sq.next(&q.statement) catch {
-      return .{ ok: false, checked: checked, broken_id: last_id, last_id: last_id, head_hash: #clone(prev_str), checkpoint: label, error: strings.format("failed to read audit_log after id {}", last_id) }
+      return .{ ok: false, checked: checked, broken_id: last_id, last_id: last_id, head_hash: mem.clone(prev_str), checkpoint: label, error: strings.format("failed to read audit_log after id {}", last_id) }
     }
     if !has { break }
     id := sq.integer(&q.statement, 0)
@@ -1457,7 +1458,7 @@ fn verify_audit_rows_db(db: sq.Database, meta: *CheckpointProbe, file: *Checkpoi
     eh := sq.borrowed_str(&q.statement, 8)
     ver := sq.integer(&q.statement, 9)
     if ph != prev_str {
-      return .{ ok: false, checked: checked, broken_id: id, last_id: last_id, head_hash: #clone(prev_str), checkpoint: label, error: strings.format("chain broken at id {}", id) }
+      return .{ ok: false, checked: checked, broken_id: id, last_id: last_id, head_hash: mem.clone(prev_str), checkpoint: label, error: strings.format("chain broken at id {}", id) }
     }
     computed: str = ""
     if ver == AuditHashVersion {
@@ -1466,10 +1467,10 @@ fn verify_audit_rows_db(db: sq.Database, meta: *CheckpointProbe, file: *Checkpoi
     } else if ver == AuditHashVersionLegacy && !seen_v2 {
       computed = audit_hash_v1_buf(&hash_buf, ph, ts, subj, act, tgt, outc, det)
     } else {
-      return .{ ok: false, checked: checked, broken_id: id, last_id: last_id, head_hash: #clone(prev_str), checkpoint: label, error: strings.format("invalid hash_version {} at id {}", ver, id) }
+      return .{ ok: false, checked: checked, broken_id: id, last_id: last_id, head_hash: mem.clone(prev_str), checkpoint: label, error: strings.format("invalid hash_version {} at id {}", ver, id) }
     }
     if computed != eh {
-      return .{ ok: false, checked: checked, broken_id: id, last_id: last_id, head_hash: #clone(prev_str), checkpoint: label, error: strings.format("entry tampered at id {}", id) }
+      return .{ ok: false, checked: checked, broken_id: id, last_id: last_id, head_hash: mem.clone(prev_str), checkpoint: label, error: strings.format("entry tampered at id {}", id) }
     }
     checked += 1
     last_id = id
@@ -1478,7 +1479,7 @@ fn verify_audit_rows_db(db: sq.Database, meta: *CheckpointProbe, file: *Checkpoi
     prev_len = copy_into(prev_buf[..], eh)
   }
   head := ""
-  if checked > 0 { head = #clone(fixed_str(prev_buf[..], prev_len)) }
+  if checked > 0 { head = mem.clone(fixed_str(prev_buf[..], prev_len)) }
   merr := probe_error(meta, "meta", "audit checkpoint (meta)", last_id)
   ferr := probe_error(file, "anchor file", "audit anchor file", last_id)
   if merr.len > 0 && ferr.len > 0 {
@@ -1545,7 +1546,7 @@ pub fn reanchor_door_audit(store: *const DoorStore, confirm_head: str, subject: 
   record_door_audit(store, subject, "audit_reanchor", "", "ok", detail) catch {
     return .{ ok: false, error: "re-anchored, but failed to record the re-anchor in the audit log" }
   }
-  return .{ ok: true, previous: previous, last_id: head.last_id, count: head.count, head_hash: #clone(head.head_hash) }
+  return .{ ok: true, previous: previous, last_id: head.last_id, count: head.count, head_hash: mem.clone(head.head_hash) }
 }
 
 // --- Browser Web App Proxy Sessions (`door_app_session` cookies) & JIT checks ---
@@ -1672,7 +1673,7 @@ pub fn list_ui_session_targets_for_token(store: *const DoorStore, token_id: str)
   stmt := try cached_stmt(store, "SELECT DISTINCT target_name FROM ui_sessions WHERE token_id = ? AND target_name != '' LIMIT 32")
   defer sq.done(stmt)
   try sq.bind_str(stmt, 1, token_id)
-  out := #alloc([]str, 32)
+  out := #alloc_many(str, 32)
   n: usize = 0
   for try sq.next(stmt) {
     if n < out.len {
@@ -1688,7 +1689,7 @@ pub fn list_ui_session_targets_for_subject(store: *const DoorStore, subject: str
   stmt := try cached_stmt(store, "SELECT DISTINCT target_name FROM ui_sessions WHERE subject = ? AND target_name != '' LIMIT 32")
   defer sq.done(stmt)
   try sq.bind_str(stmt, 1, subject)
-  out := #alloc([]str, 32)
+  out := #alloc_many(str, 32)
   n: usize = 0
   for try sq.next(stmt) {
     if n < out.len {

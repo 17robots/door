@@ -24,6 +24,7 @@ use "std/net/http/evented"
 use "std/net/socket"
 use "std/sync"
 use "std/time"
+use "core/mem"
 use sq "vendor/sqlite"
 
 pub const AppSessionCookieName: str = "door_app_session"
@@ -46,7 +47,7 @@ struct AppProxyPoolEntry {
   link_id: u64,
   last_used_ns: i64,
   conn: net.Connection,
-  pending: isize,
+  pending: isize = -1,
 }
 
 // Thread-safe pool of idle upstream HTTP/1.1 connections (direct TCP and connector tunnels).
@@ -105,7 +106,7 @@ pub fn strip_cookie_from_header(raw_cookie_hdr: str, drop_name: str) str in regi
   if raw_cookie_hdr.len == 0 || drop_name.len == 0 || !strings.contains(raw_cookie_hdr, drop_name) {
     return raw_cookie_hdr
   }
-  out := #try_alloc([]u8, raw_cookie_hdr.len) catch { return "" }
+  out := #try_alloc_many(u8, raw_cookie_hdr.len) catch { return "" }
   pos: usize = 0
   rest := raw_cookie_hdr
   first := true
@@ -408,8 +409,8 @@ fn d_ui_session_create(res: *http.Response, req: *const http.Request, st: *DoorS
     }
     scope_target: str = ""
     if trim_ascii(#cast(str, req.body)).len > 0 {
-      parsed := json.parse_borrowed_bytes(req.body) catch {
-        try send_json(res, 400, json_err("invalid JSON body"))
+      parsed := json.parse_borrowed_bytes(req.body) catch err {
+        try send_json_parse_err(res, err)
         return
       }
       if json.kind(parsed) != .Object {
@@ -655,7 +656,7 @@ fn app_proxy_pool_take(pool: *AppProxyPool, hub: *ConnectorHub, is_connector: bo
     stale: [AppProxyPoolSlots]AppProxyPoolEntry
     stale_n: usize = 0
     found := false
-    cand := AppProxyPoolEntry{ pending: -1 }
+    cand: AppProxyPoolEntry
     best_idx: isize = -1
     best_ts: i64 = 0
 
@@ -863,7 +864,7 @@ fn app_proxy_do_upstream(req: *const http.Request, st: *DoorServerState, subject
   if fwd_cap <= fwd_stack.len {
     fwd_hdrs = fwd_stack[..]
   } else {
-    fwd_hdrs = #try_alloc([]http.Header, fwd_cap) catch {
+    fwd_hdrs = #try_alloc_many(http.Header, fwd_cap) catch {
       dial_failed_out.* = false
       err_out.* = "too many request headers"
       return false
@@ -941,7 +942,7 @@ fn app_proxy_do_upstream(req: *const http.Request, st: *DoorServerState, subject
   if tgt_via.len > 0 {
     for attempt in 0..2 {
       reused := false
-      entry := AppProxyPoolEntry{ pending: -1 }
+      entry: AppProxyPoolEntry
       if attempt == 0 && can_pool {
         reused = app_proxy_pool_take(&st.proxy_pool, st.hub, true, tgt_via, upstream_addr, &entry)
       }
@@ -1071,7 +1072,7 @@ fn app_proxy_send_result(res: *http.Response, req: *const http.Request, st: *Doo
   if resp_cap <= resp_stack.len {
     resp_hdrs = resp_stack[..]
   } else {
-    resp_hdrs = #try_alloc([]http.Header, resp_cap) catch {
+    resp_hdrs = #try_alloc_many(http.Header, resp_cap) catch {
       try send_json(res, 502, json_err("upstream response headers too large"))
       return
     }
@@ -1282,12 +1283,12 @@ fn d_app_proxy(res: *http.Response, req: *const http.Request, st: *DoorServerSta
       job.st = st
       job.req = req.*
       in job.mem {
-        job.subject = #clone(sub.subject)
-        job.roles = #clone(sub.roles)
-        job.tgt_name = #clone(tgt.name)
-        job.tgt_via = #clone(tgt.via)
-        job.upstream_addr = #clone(upstream_addr)
-        job.upstream_target = #clone(upstream_target)
+        job.subject = mem.clone(sub.subject)
+        job.roles = mem.clone(sub.roles)
+        job.tgt_name = mem.clone(tgt.name)
+        job.tgt_via = mem.clone(tgt.via)
+        job.upstream_addr = mem.clone(upstream_addr)
+        job.upstream_target = mem.clone(upstream_target)
       }
       evented.run<AppProxyJob>(res, job, app_proxy_work, app_proxy_finish) catch {
         release_region(&job.mem)

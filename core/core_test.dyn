@@ -221,7 +221,7 @@ fn test_live_audited_zero_trust_tunnel_and_audit_chain() {
     ui_st := DoorServerState{ enable_ui: true }
     gz_req_raw := "GET /ui HTTP/1.1\r\nHost: localhost\r\nAccept-Encoding: gzip, deflate\r\n\r\n"
     gz_req := http.Request{ raw: gz_req_raw, method: "GET", target: "/ui", path: "/ui", header_length: gz_req_raw.len }
-    gz_storage := #alloc([]u8, 64 * 1024)
+    gz_storage := #alloc_many(u8, 64 * 1024)
     gz_buf := fmt.buffer(gz_storage)
     gz_res := http.Response{ output: io.buffer_writer(&gz_buf) }
     d_web_ui(&gz_res, &gz_req, &ui_st) catch { testing.expect(false, "gzip /ui failed") }
@@ -234,7 +234,7 @@ fn test_live_audited_zero_trust_tunnel_and_audit_chain() {
 
     plain_req_raw := "GET /ui HTTP/1.1\r\nHost: localhost\r\n\r\n"
     plain_req := http.Request{ raw: plain_req_raw, method: "GET", target: "/ui", path: "/ui", header_length: plain_req_raw.len }
-    plain_storage := #alloc([]u8, 128 * 1024)
+    plain_storage := #alloc_many(u8, 128 * 1024)
     plain_buf := fmt.buffer(plain_storage)
     plain_res := http.Response{ output: io.buffer_writer(&plain_buf) }
     d_web_ui(&plain_res, &plain_req, &ui_st) catch { testing.expect(false, "plain /ui failed") }
@@ -419,4 +419,16 @@ fn free_udp_port() u16 {
   p := listening_port(fd, 0)
   socket.close(fd)
   return p
+}
+
+fn test_bounded_json_body_maps_to_413() {
+  payload := "{\"items\":[1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20,21,22,23,24,25,26,27,28,29,30]}"
+  status: u16 = 0
+  region tiny(limit: 256) {
+    _ = json.parse_borrowed_bytes(payload) catch err {
+      status = json_parse_err_status(err)
+    }
+  }
+  testing.expect_equal(status, http.StatusPayloadTooLarge, "bounded json.parse_borrowed_bytes exhaustion maps to 413")
+  testing.expect_equal(json_parse_err_status(.Invalid(0)), 400, "invalid JSON maps to 400")
 }

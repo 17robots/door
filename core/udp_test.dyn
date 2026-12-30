@@ -11,6 +11,7 @@ use "std/sync"
 use "std/testing"
 use "std/thread/posix"
 use "std/time"
+use "core/mem"
 use sq "vendor/sqlite"
 
 // Feeds `wire` to a fresh decoder `chunk` bytes at a time; returns the frames (as text) and
@@ -36,7 +37,7 @@ fn decode_all(wire: []const u8, chunk: usize) DecodedFrames in region {
       off += st.consumed
       if st.oversized { out.oversized += 1 }
       if st.frame && out.count < out.frames.len {
-        out.frames[out.count] = #clone(#cast(str, dec.buf[..st.len]))
+        out.frames[out.count] = mem.clone(#cast(str, dec.buf[..st.len]))
         out.count += 1
       }
     }
@@ -47,7 +48,7 @@ fn decode_all(wire: []const u8, chunk: usize) DecodedFrames in region {
 
 fn test_udp_framing() {
   region {
-    wire := #alloc([]u8, 3 * (MaxUdpDatagram + 2) + 64)
+    wire := #alloc_many(u8, 3 * (MaxUdpDatagram + 2) + 64)
     n: usize = 0
     n += udp_encode_frame(wire[n..], "hello")
     testing.expect(n == 7 && wire[0] == 0 && wire[1] == 5, "a frame is a 2-byte big-endian length and the payload")
@@ -58,7 +59,7 @@ fn test_udp_framing() {
     for k in 0..big { wire[n + 2 + k] = 'Z' }
     n += big + 2
     n += udp_encode_frame(wire[n..], "")
-    max := #alloc([]u8, MaxUdpDatagram)
+    max := #alloc_many(u8, MaxUdpDatagram)
     for k in 0..max.len { max[k] = 'm' }
     mlen := udp_encode_frame(wire[n..], max)
     testing.expect(mlen == MaxUdpDatagram + 2, "a datagram of exactly MaxUdpDatagram bytes is framed")
@@ -76,8 +77,8 @@ fn test_udp_framing() {
       }
     }
 
-    over := #alloc([]u8, MaxUdpDatagram + 1)
-    dst := #alloc([]u8, MaxUdpDatagram + 8)
+    over := #alloc_many(u8, MaxUdpDatagram + 1)
+    dst := #alloc_many(u8, MaxUdpDatagram + 8)
     testing.expect(udp_encode_frame(dst, over) == 0, "encoding refuses a datagram over MaxUdpDatagram")
     small: [4]u8
     testing.expect(udp_encode_frame(small[..], "hello") == 0, "encoding refuses a too-small buffer")
@@ -103,7 +104,7 @@ fn peer_addr(port: u16) socket.Address {
 fn test_udp_peer_table_and_limits() {
   region {
     // UdpPeerTable must not allocate 2 MiB upfront for 64 idle 32 KiB peer buffers.
-    testing.expect(#sizeof(UdpPeerTable) < 64 * 1024, strings.format("UdpPeerTable should stay compact (got {} bytes)", #sizeof(UdpPeerTable)))
+    testing.expect(#typeof(UdpPeerTable).size < 64 * 1024, strings.format("UdpPeerTable should stay compact (got {} bytes)", #typeof(UdpPeerTable).size))
 
     t := #alloc(UdpPeerTable)
     udp_peer_table_init(t, -1, 2, 0)
@@ -125,7 +126,7 @@ fn test_udp_peer_table_and_limits() {
     testing.expect(udp_peers_live(t) == 2, "two live peers")
 
     // While a peer's tunnel opens, its datagrams are held up to UdpPendingBytes, then dropped.
-    d := #alloc([]u8, 1000)
+    d := #alloc_many(u8, 1000)
     queued: usize = 0
     for _ in 0..100 {
       if udp_peer_offer(t, ia, d, now) == UdpOfferQueued { queued += 1 }
@@ -133,7 +134,7 @@ fn test_udp_peer_table_and_limits() {
     testing.expect(t.peers[#cast(usize, ia)].pending_buf.data.len == UdpPendingBytes, "pending buffer allocated lazily on first datagram")
     testing.expect(queued == UdpPendingBytes / 1002, strings.format("held {} datagrams while opening", queued))
     testing.expect(udp_peer_offer(t, ia, d, now) == UdpOfferDropped, "past the pending limit datagrams are dropped")
-    over := #alloc([]u8, MaxUdpDatagram + 1)
+    over := #alloc_many(u8, MaxUdpDatagram + 1)
     testing.expect(udp_peer_offer(t, ib, over, now) == UdpOfferDropped, "an oversized datagram is dropped")
     testing.expect(udp_peer_offer(t, ib, "", now) == UdpOfferDropped, "an empty datagram is dropped")
     testing.expect(t.peers[#cast(usize, ib)].pending_len == 0 && t.peers[#cast(usize, ib)].pending_buf.data.len == 0, "dropped datagrams do not allocate pending buffer")
@@ -216,13 +217,13 @@ fn udp_echo_loop(e: *UdpEchoSrv) {
     reply: [2100]u8
     if #cast(str, buf[..n]) == "big" {
       // A reply over MaxUdpDatagram: the gateway must drop it.
-      _ = socket.send_to(e.fd, big[..], 0, from[..alen]) catch 0
+      _ = socket.send_to(e.fd, big[..], 0, from[..alen]) catch {}
       continue
     }
     pre := "UDP-ECHO:"
     for k in 0..pre.len { reply[k] = pre[k] }
     for k in 0..n { reply[pre.len + k] = buf[k] }
-    _ = socket.send_to(e.fd, reply[..pre.len + n], 0, from[..alen]) catch 0
+    _ = socket.send_to(e.fd, reply[..pre.len + n], 0, from[..alen]) catch {}
   }
   sync.lock(&e.lock)
   sync.unlock(&e.lock)
@@ -267,7 +268,7 @@ fn recv_frame(c: *net.Connection, ok: *bool) str in region {
   ok.* = false
   if !read_exact(c, hdr[..]) { return "" }
   n := (#cast(usize, hdr[0]) << 8) | #cast(usize, hdr[1])
-  body := #alloc([]u8, n)
+  body := #alloc_many(u8, n)
   if !read_exact(c, body) { return "" }
   ok.* = true
   return #cast(str, body)
@@ -335,7 +336,7 @@ fn test_live_udp_tunnel_direct_target() {
     testing.expect(recv_frame(&c, &ok) == "UDP-ECHO:one", "a datagram goes to the target and its reply comes back")
     // An oversized frame from the client is skipped; the frame after it still works.
     net.connection_write(&c, [0x50, 0x00]) catch {}
-    junk := #alloc([]u8, 0x5000)
+    junk := #alloc_many(u8, 0x5000)
     net.connection_write(&c, junk) catch {}
     send_frame(&c, "two")
     testing.expect(recv_frame(&c, &ok) == "UDP-ECHO:two", "framing stays in sync after an oversized frame")
@@ -370,7 +371,7 @@ fn test_live_udp_tunnel_direct_target() {
     udp_peer_table_init(t, lfd, MaxUdpPeers, 1)
     defer udp_peer_table_close(t)
     laddr := socket.ipv4(127, 0, 0, 1, listening_port(lfd, 0))
-    _ = socket.send_to(pfd, "four", 0, laddr.bytes[..]) catch 0
+    _ = socket.send_to(pfd, "four", 0, laddr.bytes[..]) catch {}
     rb: [64]u8
     from := socket.Address{}
     r := udp_local_recv(lfd, rb[..], &from, 2 * time.Second)

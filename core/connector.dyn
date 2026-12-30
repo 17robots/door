@@ -54,6 +54,7 @@ use "std/net/socket"
 use "std/sync"
 use "std/thread/posix"
 use "std/time"
+use "core/mem"
 use sq "vendor/sqlite"
 
 pub const MaxConnectorLinks: usize = 64
@@ -198,7 +199,7 @@ pub fn split_via(via_csv: str) []str in region {
     if trim_ascii(via_csv[pos..e]).len > 0 { count += 1 }
     pos = e + 1
   }
-  out := #try_alloc([]str, count) catch []
+  out := #try_alloc_many(str, count) catch []
   if out.len == 0 { return out }
   idx: usize = 0
   pos = 0
@@ -223,7 +224,7 @@ pub fn connector_candidates(hub: *ConnectorHub, via_csv: str) []str in region {
     empty: []str
     return empty
   }
-  live := #alloc([]str, names.len)
+  live := #alloc_many(str, names.len)
   live_n: usize = 0
   sync.lock(&hub.lock)
   for n in names {
@@ -243,7 +244,7 @@ pub fn connector_candidates(hub: *ConnectorHub, via_csv: str) []str in region {
   }
   sync.unlock(&hub.lock)
   if start == 0 { return live[..live_n] }
-  out := #alloc([]str, live_n)
+  out := #alloc_many(str, live_n)
   for k in 0..live_n {
     out[k] = live[(start + k) % live_n]
   }
@@ -273,8 +274,8 @@ pub fn hub_link_status(hub: *ConnectorHub, name: str) ConnectorLinkStatus in reg
   }
   sync.unlock(&hub.lock)
   if st.connected {
-    st.version = #clone(fixed_str(ver_buf[..], ver_len))
-    st.remote = #clone(fixed_str(rem_buf[..], rem_len))
+    st.version = mem.clone(fixed_str(ver_buf[..], ver_len))
+    st.remote = mem.clone(fixed_str(rem_buf[..], rem_len))
   }
   return st
 }
@@ -705,7 +706,7 @@ pub fn connector_open(hub: *ConnectorHub, subject: str, target: str, sid: str, v
     for p.state == PendingWaiting || p.state == PendingAcking {
       left := ConnectorOpenTimeout - (time.monotonic_ns() - start)
       if left <= 0 { break }
-      _ = sync.condition_wait_timeout(&p.cond, &hub.lock, left) catch .TimedOut
+      _ = sync.condition_wait_timeout(&p.cond, &hub.lock, left) catch {}
     }
     if p.state == PendingDelivered {
       s := p.data
@@ -920,6 +921,7 @@ fn hub_control(hub: *ConnectorHub, s: *DoorStream, args: str, remote: str) in re
     last_db_touch := now
     lb := #alloc(LineBuf)
     defer cryptocore.zeroize_value(lb)
+    req := region(label: "door.connector.client_req", limit: 256 * 1024, zero_on_exit: true)
     for atomic.load_u32(&hub.running, atomic.SeqCst) != 0 {
       lr := line_buf_read(s, lb, hb_ns)
       if lr.timed_out {
@@ -951,7 +953,8 @@ fn hub_control(hub: *ConnectorHub, s: *DoorStream, args: str, remote: str) in re
       } else if strings.starts_with(line, "REFUSED ") {
         hub_refused(hub, rec.name, line[8..])
       } else if strings.starts_with(line, "CLIENT ") {
-        region req(label: "door.connector.client_req", limit: 256 * 1024, zero_on_exit: true) {
+        #clear(&req)
+        in req {
           hub_client_request(hub, s, rec.name, line[7..])
         }
       }
@@ -963,7 +966,7 @@ fn hub_control(hub: *ConnectorHub, s: *DoorStream, args: str, remote: str) in re
   revoked_or_replaced := l.closing
   l.closing = true
   for l.users > 0 {
-    _ = sync.condition_wait_timeout(&hub.cond, &hub.lock, 100 * time.Millisecond) catch .TimedOut
+    _ = sync.condition_wait_timeout(&hub.cond, &hub.lock, 100 * time.Millisecond) catch {}
   }
   l.in_use = false
   l.stream = nil
@@ -1075,7 +1078,7 @@ fn hub_data(hub: *ConnectorHub, s: *DoorStream, args: str) {
   sync.condition_broadcast(&p.cond)
   // The tunnel handler splices this stream; keep it open until it is done with it.
   for !p.done {
-    _ = sync.condition_wait_timeout(&p.cond, &hub.lock, 5 * time.Second) catch .TimedOut
+    _ = sync.condition_wait_timeout(&p.cond, &hub.lock, 5 * time.Second) catch {}
   }
   p.claiming = false
   cryptocore.zeroize(p.nonce[..])

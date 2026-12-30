@@ -17,6 +17,7 @@ use "std/net/http/evented"
 use "std/net/socket"
 use "std/sync"
 use "std/time"
+use "core/mem"
 use kittls "../deps/kit/tls"
 
 // Initial and maximum wait slices on a blocking TLS read: starts responsive (25ms) after
@@ -32,7 +33,7 @@ pub fn tls_server_supported() bool {
 }
 
 fn c_z(s: str) *const u8 in region {
-  buf := #alloc([]u8, s.len + 1)
+  buf := #alloc_many(u8, s.len + 1)
   if s.len > 0 { _ = slice.copy(buf[..s.len], s) }
   buf[s.len] = 0
   return #cast(*const u8, &buf[0])
@@ -43,7 +44,7 @@ fn c_text(p: *const u8) str in region {
   raw := #slice(p, 512)
   n: usize = 0
   for n < 512 && raw[n] != 0 { n += 1 }
-  return #clone(#cast(str, raw[..n]))
+  return mem.clone(#cast(str, raw[..n]))
 }
 
 fn is_ipv4_literal(s: str) bool {
@@ -104,7 +105,7 @@ fn spki_sha256_hex(x509: rawptr) str in region out {
     }
   } else {
     region scratch(label: "door.tls.spki", limit: 128 * 1024) {
-      buf := #try_alloc([]u8, un) catch { return "" }
+      buf := #try_alloc_many(u8, un) catch { return "" }
       p: rawptr = #cast(rawptr, &buf[0])
       if kittls.i2d_x509_pubkey(pk, &p) == n {
         _ = sha256_hex_buf(&hex_buf, buf)
@@ -114,7 +115,7 @@ fn spki_sha256_hex(x509: rawptr) str in region out {
   }
   if !ok { return "" }
   in out {
-    return #clone(#cast(str, hex_buf[..]))
+    return mem.clone(#cast(str, hex_buf[..]))
   }
 }
 
@@ -151,7 +152,7 @@ pub fn tls_stream_accept(s: *DoorStream, ctx: rawptr, timeout_ns: i64) str in re
     }
     ev := socket.PollReadable
     if w == .Write { ev = socket.PollWritable }
-    _ = socket.wait(fd, ev, left) catch 0
+    _ = socket.wait(fd, ev, left) catch {}
   }
   s.tls = ssl
   return ""
@@ -323,7 +324,7 @@ pub fn tls_stream_connect(s: *DoorStream, opts: *const ClientTlsOpts, host: str,
     }
     ev := socket.PollReadable
     if e == kittls.SslErrorWantWrite { ev = socket.PollWritable }
-    _ = socket.wait(fd, ev, left) catch 0
+    _ = socket.wait(fd, ev, left) catch {}
   }
   chk := client_ssl_check(&cs, opts)
   if chk.len > 0 {

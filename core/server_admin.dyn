@@ -283,7 +283,7 @@ fn d_token_revoke(res: *http.Response, req: *const http.Request, st: *DoorServer
     sq.checkout(&st.lock)
     found := revoke_door_token(st.store, tid) catch false
     if found {
-      _ = terminate_sessions_for_token(st.store, tid, now_unix_secs()) catch 0
+      _ = terminate_sessions_for_token(st.store, tid, now_unix_secs()) catch {}
       record_door_audit(st.store, sub.subject, "token_revoke", tid, "ok", "revoked") catch {}
     }
     sq.checkin(&st.lock)

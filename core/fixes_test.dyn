@@ -22,6 +22,7 @@ use "std/testing"
 use tasks "std/thread/pool"
 use "std/thread/posix"
 use "std/time"
+use "core/mem"
 use sq "vendor/sqlite"
 
 fn open_mem_store() DoorStore in region {
@@ -105,7 +106,7 @@ fn handshake(port: u16, sid: str, grant: str) net.Connection in region {
 fn read_reply(c: *net.Connection) str in region {
   lbuf: [128]u8
   n := read_line_conn(c, lbuf[..])
-  return #clone(#cast(str, lbuf[..n]))
+  return mem.clone(#cast(str, lbuf[..n]))
 }
 
 fn wait_status(store: *DoorStore, slock: *sq.Gate, sid: str, want: str) bool {
@@ -313,7 +314,7 @@ fn insert_legacy_row(store: *const DoorStore, prev: str, ts: i64, subject: str, 
   sq.bind_i64(&q.statement, 3, ts) catch {}
   sq.bind_str(&q.statement, 4, prev) catch {}
   sq.bind_str(&q.statement, 5, eh) catch {}
-  _ = sq.next(&q.statement) catch false
+  _ = sq.next(&q.statement) catch {}
   return eh
 }
 
@@ -536,14 +537,14 @@ fn api(st: *DoorServerState, handler: fn(*http.Response, *const http.Request, *D
     req.params[0] = .{ name: "id", value: id }
     req.param_count = 1
   }
-  storage := #alloc([]u8, 64 * 1024)
+  storage := #alloc_many(u8, 64 * 1024)
   buf := fmt.buffer(storage)
   res := http.Response{ output: io.buffer_writer(&buf) }
   handler(&res, &req, st) catch { testing.expect(false, "handler failed") }
   out := fmt.text(&buf)
   sep := strings.find(out, "\r\n\r\n") catch out.len
   resp_body := ""
-  if sep + 4 <= out.len { resp_body = #clone(out[sep + 4..]) }
+  if sep + 4 <= out.len { resp_body = mem.clone(out[sep + 4..]) }
   return .{ status: res.status, body: resp_body }
 }
 
@@ -617,7 +618,7 @@ fn test_jit_pickup_bound_to_requesting_credential() {
     rid2 := jstr(r2.body, "request_id")
     ap2 := api(&st, d_request_approve, "POST", "/v1/requests/:id/approve", adm, rid2, "{}")
     testing.expect(ap2.status == 200, ap2.body)
-    _ = revoke_door_token(&store, "dtok_b1") catch false
+    _ = revoke_door_token(&store, "dtok_b1") catch {}
     gone := api(&st, d_request_get, "GET", "/v1/requests/:id", b1, rid2, "")
     testing.expect(gone.status == 401, gone.body)
     sib := api(&st, d_request_get, "GET", "/v1/requests/:id", b2, rid2, "")
@@ -808,7 +809,7 @@ fn test_admin_token_revocation_survives_restart() {
     testing.expect(i1, "admin token installed")
     t1 := lookup_door_token(&store, "s3cret") catch .{}
     testing.expect(t1.id == "admin" && t1.subject == "root", "admin token authenticates")
-    _ = revoke_door_token(&store, "admin") catch false
+    _ = revoke_door_token(&store, "admin") catch {}
     i2 := install_admin_token(&store, "s3cret") catch true
     testing.expect(!i2, "restart with the revoked admin token is refused")
     upsert_door_token(&store, "admin", "root", "admin", "s3cret", 0) catch {}
@@ -1027,7 +1028,7 @@ fn test_audit_hardening_rbac_tokens_certs_and_peek() {
     peek_req := http.Request{ raw: peek_req_raw, method: "GET", target: strings.format("/v1/requests/{}?peek=1", rid), path: strings.format("/v1/requests/{}", rid), query: "peek=1", header_length: peek_req_raw.len }
     peek_req.params[0] = .{ name: "id", value: rid }
     peek_req.param_count = 1
-    pbuf_mem := #alloc([]u8, 4096)
+    pbuf_mem := #alloc_many(u8, 4096)
     pbuf := fmt.buffer(pbuf_mem)
     pres := http.Response{ output: io.buffer_writer(&pbuf) }
     d_request_get(&pres, &peek_req, &st) catch { testing.expect(false, "peek failed") }
@@ -1079,7 +1080,7 @@ fn test_audit_hardening_rbac_tokens_certs_and_peek() {
 
     lo_raw := strings.format("POST /v1/ui/logout HTTP/1.1\r\nHost: localhost\r\n{}\r\n", adm)
     lo_req := http.Request{ raw: lo_raw, method: "POST", target: "/v1/ui/logout", path: "/v1/ui/logout", header_length: lo_raw.len }
-    lo_buf_mem := #alloc([]u8, 4096)
+    lo_buf_mem := #alloc_many(u8, 4096)
     lo_buf := fmt.buffer(lo_buf_mem)
     lo_res := http.Response{ output: io.buffer_writer(&lo_buf) }
     d_ui_session_logout(&lo_res, &lo_req, &st) catch { testing.expect(false, "logout failed") }

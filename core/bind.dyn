@@ -6,6 +6,7 @@ use "core/strings"
 use "std/net"
 use dns "std/net/dns"
 use "std/net/socket"
+use "core/mem"
 
 /// A parsed --bind address: an IPv4 or an IPv6 literal.
 pub struct BindAddr {
@@ -64,7 +65,7 @@ pub fn bind_url_host(b: *const BindAddr) str in region {
   buf: [64]u8
   t := socket.ip_text(buf[..], b.ip)
   if b.ipv6 { return strings.format("[{}]", t) }
-  return #clone(t)
+  return mem.clone(t)
 }
 
 /// The IPv4 socket address of an IPv4 bind.

@@ -11,6 +11,7 @@ use "std/process/signal"
 use "std/terminal"
 use "std/thread/posix"
 use "std/time"
+use "core/mem"
 use core "../core"
 use kit "../deps/kit"
 
@@ -87,7 +88,7 @@ pub fn discover_default_config(explicit_cfg: str, has_config_flag: bool, candida
 pub fn format_aligned_table(headers: []const str, rows: []const []str) str in region {
   cols := headers.len
   if cols == 0 { return "" }
-  widths := #alloc([]usize, cols)
+  widths := #alloc_many(usize, cols)
   for c in 0..cols {
     widths[c] = headers[c].len
   }
@@ -132,7 +133,7 @@ pub fn format_targets_table(body: []const u8) str in region {
   if !json.is_array(arr) { return strings.format("{}\n", #cast(str, body)) }
   headers := ["NAME", "PROTOCOL", "ADDRESS", "ROLES", "JIT", "VIA"]
   n := json.count(arr)
-  rows := #alloc([][]str, n)
+  rows := #alloc_many([]str, n)
   for i in 0..n {
     it := json.at(arr, i)
     name := json.get<str>(it, "name") catch ""
@@ -143,7 +144,7 @@ pub fn format_targets_table(body: []const u8) str in region {
     via := json.get<str>(it, "via") catch ""
     jit_s := "no"
     if jit { jit_s = "yes" }
-    row := #alloc([]str, 6)
+    row := #alloc_many(str, 6)
     row[0] = name
     row[1] = proto
     row[2] = str_or(addr, "-")
@@ -163,7 +164,7 @@ pub fn format_sessions_table(body: []const u8) str in region {
   if !json.is_array(arr) { return strings.format("{}\n", #cast(str, body)) }
   headers := ["ID", "SUBJECT", "TARGET", "PROTOCOL", "STATUS", "IN", "OUT", "CONNECTOR"]
   n := json.count(arr)
-  rows := #alloc([][]str, n)
+  rows := #alloc_many([]str, n)
   for i in 0..n {
     it := json.at(arr, i)
     id := json.get<str>(it, "id") catch ""
@@ -174,7 +175,7 @@ pub fn format_sessions_table(body: []const u8) str in region {
     bin := json.get<i64>(it, "bytes_in") catch 0
     bout := json.get<i64>(it, "bytes_out") catch 0
     conn := json.get<str>(it, "connector") catch ""
-    row := #alloc([]str, 8)
+    row := #alloc_many(str, 8)
     row[0] = id
     row[1] = subj
     row[2] = tgt
@@ -196,7 +197,7 @@ pub fn format_requests_table(body: []const u8) str in region {
   if !json.is_array(arr) { return strings.format("{}\n", #cast(str, body)) }
   headers := ["ID", "SUBJECT", "TARGET", "STATUS", "REVIEWER", "REASON"]
   n := json.count(arr)
-  rows := #alloc([][]str, n)
+  rows := #alloc_many([]str, n)
   for i in 0..n {
     it := json.at(arr, i)
     id := json.get<str>(it, "id") catch ""
@@ -205,7 +206,7 @@ pub fn format_requests_table(body: []const u8) str in region {
     st := json.get<str>(it, "status") catch ""
     rev := json.get<str>(it, "reviewer") catch ""
     reason := json.get<str>(it, "reason") catch ""
-    row := #alloc([]str, 6)
+    row := #alloc_many(str, 6)
     row[0] = id
     row[1] = subj
     row[2] = tgt
@@ -225,7 +226,7 @@ pub fn format_tokens_table(body: []const u8) str in region {
   if !json.is_array(arr) { return strings.format("{}\n", #cast(str, body)) }
   headers := ["ID", "SUBJECT", "ROLES", "STATUS", "EXPIRES_AT"]
   n := json.count(arr)
-  rows := #alloc([][]str, n)
+  rows := #alloc_many([]str, n)
   for i in 0..n {
     it := json.at(arr, i)
     id := json.get<str>(it, "id") catch ""
@@ -237,7 +238,7 @@ pub fn format_tokens_table(body: []const u8) str in region {
     if rev { rev_s = "revoked" }
     exp_s := "never"
     if exp > 0 { exp_s = strings.format("{}", exp) }
-    row := #alloc([]str, 5)
+    row := #alloc_many(str, 5)
     row[0] = id
     row[1] = subj
     row[2] = roles
@@ -256,7 +257,7 @@ pub fn format_connectors_table(body: []const u8) str in region {
   if !json.is_array(arr) { return strings.format("{}\n", #cast(str, body)) }
   headers := ["NAME", "STATUS", "ROLES", "CLIENT_SESS", "VERSION", "REMOTE"]
   n := json.count(arr)
-  rows := #alloc([][]str, n)
+  rows := #alloc_many([]str, n)
   for i in 0..n {
     it := json.at(arr, i)
     name := json.get<str>(it, "name") catch ""
@@ -265,7 +266,7 @@ pub fn format_connectors_table(body: []const u8) str in region {
     cs := json.get<i64>(it, "client_sessions") catch 0
     ver := json.get<str>(it, "version") catch ""
     rem := json.get<str>(it, "remote_addr") catch ""
-    row := #alloc([]str, 6)
+    row := #alloc_many(str, 6)
     row[0] = name
     row[1] = st
     row[2] = str_or(roles, "-")
@@ -294,7 +295,7 @@ pub fn format_audit_table(body: []const u8) str in region {
   if !json.is_array(arr) { return strings.format("{}\n", #cast(str, body)) }
   headers := ["ID", "SUBJECT", "ACTION", "TARGET", "OUTCOME", "DETAIL"]
   n := json.count(arr)
-  rows := #alloc([][]str, n)
+  rows := #alloc_many([]str, n)
   for i in 0..n {
     it := json.at(arr, i)
     id := json.get<i64>(it, "id") catch 0
@@ -303,7 +304,7 @@ pub fn format_audit_table(body: []const u8) str in region {
     tgt := json.get<str>(it, "target") catch ""
     outc := json.get<str>(it, "outcome") catch ""
     det := json.get<str>(it, "detail") catch ""
-    row := #alloc([]str, 6)
+    row := #alloc_many(str, 6)
     row[0] = strings.format("{}", id)
     row[1] = str_or(subj, "-")
     row[2] = str_or(act, "-")
@@ -656,7 +657,7 @@ fn cmd_server(args: []const str) i32 in region out {
         return 1
       }
       in out {
-        cfg_roles = #clone(loaded.config.roles)
+        cfg_roles = mem.clone(loaded.config.roles)
       }
       console.println("door: loaded {} target(s) from '{}' ({} changed, {} unchanged, {} removed)", loaded.config.targets.len, cfg_file, sync_res.upserted, sync_res.unchanged, sync_res.deleted)
     }
@@ -1237,7 +1238,7 @@ fn read_connector_token(args: []const str) str in region out {
       return ""
     }
     in out {
-      return #clone(fr.value)
+      return mem.clone(fr.value)
     }
   }
   t := env_or("DOOR_CONNECTOR_TOKEN", "")

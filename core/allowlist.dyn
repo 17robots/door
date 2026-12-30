@@ -7,6 +7,7 @@ use "core/bytes"
 use "core/parse"
 use "core/strings"
 use "std/net/dns"
+use "core/mem"
 
 pub struct AllowRule {
   // CIDR rule (net/mask) when is_cidr, an IPv6 CIDR rule (net6/bits6) when is_v6, else a host
@@ -106,7 +107,7 @@ pub fn ipv6_text(ip: [16]u8) str in region {
       shift -= 4
     }
   }
-  return #clone(#cast(str, buf[..n]))
+  return mem.clone(#cast(str, buf[..n]))
 }
 
 fn parse_ipv4_u32(s: str) u32! {
@@ -248,7 +249,7 @@ pub fn parse_allowlist(text: str) Allowlist in region {
         r.mask = ~(#cast(u32, 0))
         r.net = ip
       } else if valid_host_name(addr) {
-        r.host = #clone(addr)
+        r.host = mem.clone(addr)
       } else {
         return .{ error: strings.format("allow entry '{}': '{}' is not an IPv4 address, CIDR, [IPv6] or host name", entry, addr) }
       }

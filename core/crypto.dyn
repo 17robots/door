@@ -14,6 +14,7 @@ use "std/crypto/random"
 use "std/net/http"
 use "std/sync"
 use "std/time"
+use "core/mem"
 use kit "../deps/kit"
 
 pub fn now_unix_secs() i64 {
@@ -99,12 +100,12 @@ pub fn mint_door_token(key: *const [32]u8, token_id: str, subject: str) str!io.I
   sec_buf: [2048]u8
   if 5 + token_id.len + 1 + subject.len + 1 + 24 + 1 + 32 <= 1024 {
     region sec(sec_buf[..], label: "door.crypto.mint_token", zero_on_exit: true) {
-      nonce_buf := #alloc([]u8, 24)
+      nonce_buf := #alloc_many(u8, 24)
       nonce := random_hex_buf(nonce_buf, 12)
       if nonce.len == 0 { fail .Unsupported }
       body := strings.format("drt1.{}.{}.{}", token_id, subject, nonce)
-      mac := #alloc([]u8, 32)
-      mac_hex := #alloc([]u8, 32)
+      mac := #alloc_many(u8, 32)
+      mac_hex := #alloc_many(u8, 32)
       _ = hmac.sha256(mac, key.*[..], body)
       in out {
         return strings.format("{}.{}", body, hex_encode_buf(mac_hex, mac[..16]))
@@ -112,12 +113,12 @@ pub fn mint_door_token(key: *const [32]u8, token_id: str, subject: str) str!io.I
     }
   }
   region sec_big(label: "door.crypto.mint_token", limit: 64 * 1024, zero_on_exit: true) {
-    nonce_buf := #alloc([]u8, 24)
+    nonce_buf := #alloc_many(u8, 24)
     nonce := random_hex_buf(nonce_buf, 12)
     if nonce.len == 0 { fail .Unsupported }
     body := strings.format("drt1.{}.{}.{}", token_id, subject, nonce)
-    mac := #alloc([]u8, 32)
-    mac_hex := #alloc([]u8, 32)
+    mac := #alloc_many(u8, 32)
+    mac_hex := #alloc_many(u8, 32)
     _ = hmac.sha256(mac, key.*[..], body)
     in out {
       return strings.format("{}.{}", body, hex_encode_buf(mac_hex, mac[..16]))
@@ -217,7 +218,7 @@ pub fn verify_dial_access_cert(cert_json: []const u8, ca_pub_b64: str, now_secs:
       }
     }
     in out {
-      targets := #try_alloc([]str, tcount) catch {
+      targets := #try_alloc_many(str, tcount) catch {
         return .{ ok: false, error: "too many targets in access certificate" }
       }
       if tcount > 0 {
@@ -225,7 +226,7 @@ pub fn verify_dial_access_cert(cert_json: []const u8, ca_pub_b64: str, now_secs:
         idx: usize = 0
         for ti != nil {
           if json.is_string(ti) && ti.text.len > 0 {
-            targets[idx] = #clone(ti.text)
+            targets[idx] = mem.clone(ti.text)
             idx += 1
           }
           ti = ti.next
@@ -233,8 +234,8 @@ pub fn verify_dial_access_cert(cert_json: []const u8, ca_pub_b64: str, now_secs:
       }
       return .{
         ok: true,
-        subject: #clone(subj),
-        principal: #clone(princ),
+        subject: mem.clone(subj),
+        principal: mem.clone(princ),
         targets: targets,
         expires_at: exp,
       }
@@ -306,7 +307,7 @@ pub fn get_client_tls_options() ClientTlsOpts in region {
   has_pin = st.has_pin
   sync.release(&client_tls_state)
   ca_copy := ""
-  if ca_len > 0 { ca_copy = #clone(fixed_str(ca_buf[..], ca_len)) }
+  if ca_len > 0 { ca_copy = mem.clone(fixed_str(ca_buf[..], ca_len)) }
   return .{
     ca_file: ca_copy,
     pin: pin,
@@ -386,7 +387,7 @@ pub fn fetch_dial_ca_pubkey_tls(dial_addr: str, ca_file: str) str in region out 
     pk := json.get<str>(parsed, "pub_key_b64") catch ""
     if pk.len == 0 { return "" }
     in out {
-      return #clone(pk)
+      return mem.clone(pk)
     }
   }
 }
@@ -449,7 +450,7 @@ pub fn mint_dial_access_cert_tls(
     if !resp.ok {
       err_msg := strings.format("dial access-cert mint failed (HTTP {}): {}", resp.status, trim_ascii(#cast(str, resp.body)))
       in out {
-        return .{ ok: false, error: #clone(err_msg) }
+        return .{ ok: false, error: mem.clone(err_msg) }
       }
     }
     in out {

@@ -11,6 +11,7 @@ use "std/sync"
 use "std/testing"
 use "std/thread/posix"
 use "std/time"
+use "core/mem"
 use sq "vendor/sqlite"
 
 fn test_client_tunnel_specs() {
@@ -89,11 +90,11 @@ fn test_connector_client_policy_and_config() {
     // Config sync stores roles and the limit, and a change is re-applied.
     store := open_mem_store()
     defer close_door_store(&store)
-    _ = sync_config_connectors(&store, res.config.connectors, "door.dcf") catch []
+    _ = sync_config_connectors(&store, res.config.connectors, "door.dcf") catch {}
     got := get_connector(&store, "ship") catch .{}
     testing.expect(got.roles == "shipper" && got.max_client_sessions == 4, got.roles)
     res2 := parse_door_config_source("connectors { ship { roles = [\"a\", \"b\"] } }\n")
-    _ = sync_config_connectors(&store, res2.config.connectors, "door.dcf") catch []
+    _ = sync_config_connectors(&store, res2.config.connectors, "door.dcf") catch {}
     got2 := get_connector(&store, "ship") catch .{}
     testing.expect(got2.roles == "a,b" && got2.max_client_sessions == DefaultConnectorClientSessions, got2.roles)
     testing.expect(set_connector_roles(&store, "ship", "") catch false, "roles can be cleared")
@@ -179,7 +180,7 @@ fn tunnel_echo(port: u16, msg: str, out: *net.Connection) str in region {
   } else {
     net.connection_close(&c)
   }
-  return #clone(#cast(str, buf[..n]))
+  return mem.clone(#cast(str, buf[..n]))
 }
 
 fn ship_sessions(store: *DoorStore, slock: *sq.Gate) []SessionRecord in region {
@@ -231,9 +232,9 @@ fn test_live_connector_client_tunnels() {
     store := open_mem_store()
     defer close_door_store(&store)
     slock := sq.gate()
-    _ = issue_connector_token(&store, "srv", "tok-srv") catch false
-    _ = issue_connector_token(&store, "ship", "tok-ship") catch false
-    _ = set_connector_roles(&store, "ship", "shipper") catch false
+    _ = issue_connector_token(&store, "srv", "tok-srv") catch {}
+    _ = issue_connector_token(&store, "ship", "tok-ship") catch {}
+    _ = set_connector_roles(&store, "ship", "shipper") catch {}
     exec_test_sql(&store, "UPDATE connectors SET max_client_sessions = 2 WHERE name = 'ship';")
     upsert_target(&store, &TargetRecord{ name: "siem", protocol: "tcp", address: echo_addr, max_session_secs: 600, record_session: true, allowed_roles: "shipper" }) catch {}
     upsert_target(&store, &TargetRecord{ name: "remote", protocol: "tcp", address: echo_addr, max_session_secs: 600, allowed_roles: "shipper", via: "srv" }) catch {}
@@ -293,7 +294,7 @@ fn test_live_connector_client_tunnels() {
     lfd := socket.open(socket.AddressFamilyIpv4, socket.SocketDatagram, 0) catch -1
     dst := socket.ipv4(127, 0, 0, 1, p_syslog)
     socket.connect_ipv4(lfd, &dst) catch { testing.expect(false, "udp connect") }
-    _ = socket.send(lfd, "hello", 0) catch 0
+    _ = socket.send(lfd, "hello", 0) catch {}
     ubuf: [128]u8
     ev: i16 = socket.wait(lfd, socket.PollReadable, 10 * time.Second) catch -1
     un: usize = 0
@@ -339,7 +340,7 @@ fn test_live_connector_client_tunnels() {
     // Revoking the role cuts the live sessions (TCP and UDP) and refuses new ones.
     sa1 := ship_session_with(&store, &slock, "siem", "active")
     sq.checkout(&slock)
-    _ = set_connector_roles(&store, "ship", "") catch false
+    _ = set_connector_roles(&store, "ship", "") catch {}
     sq.checkin(&slock)
     testing.expect(tunnel_recheck_connector_sessions(ts) == 2, "role removal cuts both client sessions")
     tb: [16]u8
@@ -352,13 +353,13 @@ fn test_live_connector_client_tunnels() {
 
     // Revoking the connector cuts its client sessions; it exits with 3 and closes its listeners.
     sq.checkout(&slock)
-    _ = set_connector_roles(&store, "ship", "shipper") catch false
+    _ = set_connector_roles(&store, "ship", "shipper") catch {}
     sq.checkin(&slock)
     b := net.Connection{}
     testing.expect(tunnel_echo(p_siem, "b", &b) == "ECHO:b", "session before revoke")
     sb := ship_session_with(&store, &slock, "siem", "active")
     sq.checkout(&slock)
-    _ = revoke_connector(&store, "ship") catch false
+    _ = revoke_connector(&store, "ship") catch {}
     sq.checkin(&slock)
     testing.expect(hub_drop_connector(hub, "ship"), "revoke drops the link")
     _ = tunnel_recheck_connector_sessions(ts)
